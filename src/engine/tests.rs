@@ -1,0 +1,829 @@
+//! Engine behaviour against the in-memory backend.
+
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use super::plan::parse_run_args;
+use super::*;
+use crate::backend::fake::{FakeBackend, FakeEl, FakeState};
+use crate::backend::{AppInfo, Check, Interruption};
+use crate::cancel::CancelToken;
+use crate::lock::InputLock;
+
+fn engine(fake: FakeBackend, name: &str) -> Engine<FakeBackend> {
+    engine_with(fake, name, |_| {})
+}
+
+fn engine_with(
+    fake: FakeBackend,
+    name: &str,
+    tweak: impl FnOnce(&mut EngineConfig),
+) -> Engine<FakeBackend> {
+    let mut cfg = EngineConfig {
+        lock_path: std::env::temp_dir()
+            .join(format!("dax-engine-test-{}-{name}", std::process::id()))
+            .join("input.lock"),
+        lock_timeout: Duration::from_millis(200),
+        default_settle: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(2),
+        ..EngineConfig::default()
+    };
+    tweak(&mut cfg);
+    Engine::new(fake, cfg)
+}
+
+/// The `eN` reference printed on the first line of `tree` that contains `needle`.
+fn ref_of(tree: &str, needle: &str) -> String {
+    tree.lines()
+        .find(|l| l.contains(needle))
+        .and_then(|l| l.split("[ref=").nth(1))
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| panic!("no line with {needle} in:\n{tree}"))
+        .to_string()
+}
+
+/// Window with a display and a few buttons. Returns (window, display, buttons).
+struct Calc {
+    window: usize,
+    display: usize,
+    plus: usize,
+    other: usize,
+}
+
+fn calc(fake: &FakeBackend) -> Calc {
+    let window = fake.add_app_window(
+        "Calculator",
+        Some("com.apple.calculator"),
+        "Calculator",
+        "Calculator",
+    );
+    fake.with(|s| {
+        let group = s.add_node(Some(window), "group", None);
+        let display = s.add_node(Some(group), "statictext", Some("Display"));
+        s.nodes[display].value = Some("0".into());
+        let plus = s.add_button(group, "plus");
+        let other = s.add_button(group, "other");
+        Calc {
+            window,
+            display,
+            plus,
+            other,
+        }
+    })
+}
+
+/// Pressing `plus` increments the display.
+fn make_counter(fake: &FakeBackend, c: &Calc) {
+    let (display, plus) = (c.display, c.plus);
+    fake.on_perform(move |s: &mut FakeState, node, _| {
+        if node == plus {
+            let n: i64 = s.nodes[display]
+                .value
+                .as_deref()
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            s.nodes[display].value = Some((n + 1).to_string());
+        }
+    });
+}
+
+fn first_window(e: &Engine<FakeBackend>) -> String {
+    e.windows(None).unwrap().windows[0].id.clone()
+}
+
+fn run(e: &Engine<FakeBackend>, args: serde_json::Value) -> RunReport {
+    let args = parse_run_args(&args).unwrap();
+    e.run(&args, &CancelToken::new()).unwrap()
+}
+
+#[test]
+fn forbidden_apps_are_hidden_and_refused() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.add_app_window(
+        "1Password",
+        Some("com.1password.1password"),
+        "1Password",
+        "Vault",
+    );
+    let e = engine(fake, "forbidden");
+
+    let report = e.windows(None).unwrap();
+    assert_eq!(report.windows.len(), 1);
+    assert_eq!(report.windows[0].app, "Calculator");
+    assert_eq!(report.hidden_apps, 1);
+    assert_eq!(
+        e.windows(Some("1password")).unwrap_err().code,
+        "forbidden_app"
+    );
+
+    // A window id that was registered before the policy applied is refused too.
+    let forbidden = AppInfo {
+        name: "Passwords".into(),
+        bundle_id: Some("com.apple.Passwords".into()),
+        process: "Passwords".into(),
+        pid: 1,
+        aliases: Vec::new(),
+        handle: String::new(),
+    };
+    let id = e.windows.lock().unwrap().upsert(WindowInfo {
+        element: FakeEl(1),
+        app: forbidden,
+        title: "x".into(),
+    });
+    let w = format!("w{id}");
+    assert_eq!(
+        e.observe(&w, None, false).unwrap_err().code,
+        "forbidden_app"
+    );
+    assert_eq!(e.screenshot(&w).unwrap_err().code, "forbidden_app");
+    let args =
+        parse_run_args(&json!({"window": w, "items": [{"steps": [{"op": "press", "ref": "e1"}]}]}))
+            .unwrap();
+    assert_eq!(
+        e.run(&args, &CancelToken::new()).unwrap_err().code,
+        "forbidden_app"
+    );
+}
+
+#[test]
+fn window_ids_are_stable_and_validated() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "windows");
+    let first = e.windows(None).unwrap().windows[0].id.clone();
+    let second = e.windows(None).unwrap().windows[0].id.clone();
+    assert_eq!(first, second);
+
+    assert_eq!(
+        e.observe("calculator", None, false).unwrap_err().code,
+        "invalid_window"
+    );
+    assert_eq!(
+        e.observe("w99", None, false).unwrap_err().code,
+        "unknown_window"
+    );
+    e.backend.with(|s| s.nodes[c.window].dead = true);
+    assert_eq!(
+        e.observe(&first, None, false).unwrap_err().code,
+        "window_gone"
+    );
+}
+
+#[test]
+fn observe_renders_refs_and_keeps_them_across_reads() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "observe");
+    let w = first_window(&e);
+    let a = e.observe(&w, None, false).unwrap();
+    let b = e.observe(&w, None, false).unwrap();
+    assert_eq!(a, b);
+    assert!(a.contains("- window \"Calculator\" [ref=e1]"), "{a}");
+    assert!(a.contains("  - group [ref=e2]"), "{a}");
+    assert!(
+        a.contains("    - statictext \"Display\" [ref=e3]: \"0\""),
+        "{a}"
+    );
+    assert!(
+        a.contains("    - button \"plus\" [ref=e4] actions=press"),
+        "{a}"
+    );
+}
+
+#[test]
+fn observe_limits_depth_and_nodes() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "limits");
+    let w = first_window(&e);
+    let shallow = e.observe(&w, Some(1), false).unwrap();
+    assert!(shallow.contains("- group"), "{shallow}");
+    assert!(shallow.contains("+3 more children not shown"), "{shallow}");
+    assert!(!shallow.contains("statictext"), "{shallow}");
+
+    let fake2 = FakeBackend::new();
+    calc(&fake2);
+    let e2 = engine_with(fake2, "limits-nodes", |cfg| cfg.max_nodes = 3);
+    let w2 = first_window(&e2);
+    let out = e2.observe(&w2, None, false).unwrap();
+    assert!(out.contains("truncated at 3 nodes"), "{out}");
+    assert!(out.contains("more children not shown"), "{out}");
+}
+
+#[test]
+fn observe_diff_reports_added_removed_and_changed_lines() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "diff");
+    let w = first_window(&e);
+
+    let first = e.observe(&w, None, true).unwrap();
+    assert!(first.contains("no previous observation"), "{first}");
+
+    let unchanged = e.observe(&w, None, true).unwrap();
+    assert!(unchanged.contains("no changes"), "{unchanged}");
+
+    e.backend.with(|s| {
+        s.nodes[c.display].value = Some("42".into());
+        s.nodes[c.other].name = Some("renamed".into());
+        let g = s.nodes[c.window].children[0];
+        s.add_button(g, "fresh");
+    });
+    let d = e.observe(&w, None, true).unwrap();
+    assert!(d.contains("+ button \"fresh\""), "{d}");
+    assert!(
+        d.contains("~ statictext \"Display\" [ref=e3]: \"42\""),
+        "{d}"
+    );
+    // A renamed element gets a new reference: the old line disappears, the new one appears.
+    assert!(d.contains("+ button \"renamed\""), "{d}");
+    assert!(d.contains("- button \"other\""), "{d}");
+    // Only changes are listed, not the whole tree.
+    assert!(!d.contains("button \"plus\""), "{d}");
+}
+
+#[test]
+fn secure_field_values_never_leave_the_engine() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let field = fake.with(|s| {
+        let f = s.add_node(Some(c.window), "securetextfield", Some("Password"));
+        s.nodes[f].value = Some("hunter2".into());
+        s.nodes[f].secure = true;
+        s.leak_secure_values = true; // a misbehaving backend hands the value over
+        f
+    });
+    let e = engine(fake, "secure");
+    let w = first_window(&e);
+    let out = e.observe(&w, None, false).unwrap();
+    assert!(out.contains("securetextfield \"Password\""), "{out}");
+    assert!(!out.contains("hunter2"), "{out}");
+
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "write", "steps": [{"op": "setValue", "target": {"role": "securetextfield"}, "value": "x"}]},
+            {"id": "insert", "steps": [{"op": "insertText", "target": {"role": "securetextfield"}, "text": "x"}]},
+            {"id": "read", "expect": {"target": {"role": "securetextfield"}, "equals": "hunter2"}},
+        ]}),
+    );
+    assert_eq!(r.done, 0);
+    assert!(
+        r.failures.iter().all(|f| f.reason == "secure_field"),
+        "{:?}",
+        r.failures
+    );
+    assert_eq!(r.failures.len(), 3);
+    assert!(
+        e.backend.log().is_empty(),
+        "nothing may be written: {:?}",
+        e.backend.log()
+    );
+    assert_eq!(
+        e.backend.with(|s| s.nodes[field].value.clone()),
+        Some("hunter2".into())
+    );
+}
+
+#[test]
+fn run_presses_and_checks_expectations() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "run");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "a", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}],
+             "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "1"}},
+            {"id": "b", "steps": [
+                {"op": "press", "target": {"role": "AXButton", "name": "plus"}},
+                {"op": "press", "target": {"role": "button", "name": "plus"}}],
+             "expect": {"target": {"role": "statictext", "name": "Display"}, "pattern": "^3$"}},
+        ]}),
+    );
+    assert_eq!((r.done, r.total), (2, 2));
+    assert!(r.failures.is_empty());
+    assert!(r.stopped.is_none());
+    assert_eq!(e.backend.log().len(), 3);
+}
+
+#[test]
+fn run_walks_the_window_once_for_many_query_targets() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "snapshot");
+    let w = first_window(&e);
+    let steps: Vec<_> = (0..12)
+        .map(|_| json!({"op": "press", "target": {"role": "button", "name": "plus"}}))
+        .collect();
+    let before = e.backend.with(|s| s.children_calls);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": 1, "steps": steps}]}),
+    );
+    assert_eq!(r.done, 1);
+    // One breadth-first walk asks every node (5) for its children exactly once.
+    assert_eq!(e.backend.with(|s| s.children_calls) - before, 5);
+}
+
+#[test]
+fn mismatch_is_reported_with_expected_and_actual_and_the_run_continues() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "mismatch");
+    let w = first_window(&e);
+    let items = json!([
+        {"id": "wrong", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}],
+         "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "99"}},
+        {"id": "right", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}],
+         "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "2"}},
+    ]);
+    let started = Instant::now();
+    let r = run(&e, json!({"window": w, "items": items, "settleMs": 50}));
+    assert!(
+        started.elapsed() >= Duration::from_millis(50),
+        "the failing expect waits out settleMs"
+    );
+    assert_eq!((r.done, r.total), (1, 2));
+    assert_eq!(r.failures.len(), 1);
+    let f = &r.failures[0];
+    assert_eq!(f.id, json!("wrong"));
+    assert_eq!(f.reason, "expect_mismatch");
+    assert_eq!(f.expected.as_deref(), Some("99"));
+    assert_eq!(f.actual.as_deref(), Some("1"));
+    assert_eq!(f.step, None);
+
+    // stopOnMismatch halts at the first failing item.
+    let r = run(
+        &e,
+        json!({"window": w, "items": items, "settleMs": 20, "stopOnMismatch": true}),
+    );
+    assert_eq!((r.done, r.failures.len()), (0, 1));
+    assert_eq!(r.to_json()["notRun"], json!(1));
+}
+
+#[test]
+fn expectation_that_becomes_true_while_waiting_passes() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = Arc::new(engine(fake, "settle"));
+    let w = first_window(&e);
+    let flipper = {
+        let e = Arc::clone(&e);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            e.backend
+                .with(|s| s.nodes[c.display].value = Some("late".into()));
+        })
+    };
+    let args = parse_run_args(&json!({"window": w, "settleMs": 1000, "items": [
+        {"id": 1, "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "late"}}
+    ]}))
+    .unwrap();
+    let r = e.run(&args, &CancelToken::new()).unwrap();
+    flipper.join().unwrap();
+    assert_eq!(r.done, 1, "{:?}", r.failures);
+}
+
+#[test]
+fn stale_ref_is_refused_without_sending_anything() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "stale");
+    let w = first_window(&e);
+    let tree = e.observe(&w, None, false).unwrap();
+    let plus_ref = ref_of(&tree, "button \"plus\"");
+    let other_ref = ref_of(&tree, "button \"other\"");
+
+    // The app relabels the button after the observation.
+    e.backend
+        .with(|s| s.nodes[c.plus].name = Some("minus".into()));
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "x", "steps": [{"op": "press", "target": plus_ref}]}]}),
+    );
+    assert_eq!(r.done, 0);
+    assert_eq!(r.failures[0].reason, "stale_ref");
+    assert_eq!(r.failures[0].step, Some(0));
+    assert_eq!(r.failures[0].op.as_deref(), Some("press"));
+    assert!(e.backend.log().is_empty());
+
+    // Destroyed elements are stale too.
+    e.backend.with(|s| s.nodes[c.other].dead = true);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [{"op": "press", "target": other_ref}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "stale_ref");
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn unknown_and_foreign_refs_are_refused() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.add_app_window("Other", None, "other", "Other window");
+    let e = engine(fake, "foreign");
+    let ws = e.windows(None).unwrap().windows;
+    let (w1, w2) = (ws[0].id.clone(), ws[1].id.clone());
+    e.observe(&w1, None, false).unwrap();
+    let r = run(
+        &e,
+        json!({"window": w1, "items": [{"id": 1, "steps": [{"op": "press", "target": "e999"}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "unknown_ref");
+    let r = run(
+        &e,
+        json!({"window": w2, "items": [{"id": 1, "steps": [{"op": "press", "target": "e4"}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "wrong_window");
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn query_targets_must_match_exactly_one_element() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let g = s.nodes[c.window].children[0];
+        s.add_button(g, "plus");
+    });
+    let e = engine(fake, "query");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "dup", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]},
+            {"id": "none", "steps": [{"op": "press", "target": {"role": "button", "name": "minus"}}]},
+        ]}),
+    );
+    assert_eq!(r.failures.len(), 2);
+    assert_eq!(r.failures[0].reason, "ambiguous");
+    assert!(r.failures[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("2 elements match"));
+    assert_eq!(r.failures[1].reason, "not_found");
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn query_targets_follow_a_relabelled_element_but_old_refs_do_not() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let play = c.plus;
+    fake.on_perform(move |s: &mut FakeState, node, _| {
+        if node == play {
+            let n = &mut s.nodes[node];
+            n.name = Some(
+                if n.name.as_deref() == Some("Play") {
+                    "Pause"
+                } else {
+                    "Play"
+                }
+                .into(),
+            );
+        }
+    });
+    fake.with(|s| s.nodes[play].name = Some("Play".into()));
+    let e = engine(fake, "relabel");
+    let w = first_window(&e);
+    // The second step names the button by its new label; the walk is refreshed on the miss.
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "toggle", "steps": [
+            {"op": "press", "target": {"role": "button", "name": "Play"}},
+            {"op": "press", "target": {"role": "button", "name": "Pause"}},
+        ]}]}),
+    );
+    assert_eq!((r.done, r.failures.len()), (1, 0), "{:?}", r.failures);
+    assert_eq!(e.backend.log().len(), 2);
+}
+
+#[test]
+fn disabled_elements_are_not_pressed() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| s.nodes[c.plus].disabled = true);
+    let e = engine(fake, "disabled");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": 1, "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "disabled");
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn unsupported_actions_report_action_unsupported() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "unsupported");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": 1, "steps": [
+            {"op": "perform", "target": {"role": "button", "name": "plus"}, "action": "showmenu"}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "action_unsupported");
+}
+
+#[test]
+fn set_value_insert_text_and_focus_reach_the_backend() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let field = fake.with(|s| s.add_node(Some(c.window), "textfield", Some("Name")));
+    let e = engine(fake, "text");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": 1,
+            "steps": [
+                {"op": "focus", "target": {"role": "textfield", "name": "Name"}},
+                {"op": "setValue", "target": {"role": "textfield", "name": "Name"}, "value": "ab"},
+                {"op": "insertText", "target": {"role": "textfield", "name": "Name"}, "text": "cd"},
+            ],
+            "expect": {"target": {"role": "textfield", "name": "Name"}, "equals": "abcd"}}]}),
+    );
+    assert_eq!(r.done, 1, "{:?}", r.failures);
+    assert_eq!(
+        e.backend.log(),
+        vec![
+            format!("focus:{field}"),
+            format!("set:{field}:ab"),
+            format!("insert:{field}:cd")
+        ]
+    );
+}
+
+#[test]
+fn state_expectations_use_checked_selected_and_focus_states() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let boxn = fake.with(|s| {
+        let b = s.add_node(Some(c.window), "checkbox", Some("Item 1"));
+        s.nodes[b].actions = vec!["press".into()];
+        s.nodes[b].checked = Some(Check::Off);
+        b
+    });
+    fake.on_perform(move |s: &mut FakeState, node, _| {
+        if node == boxn {
+            s.nodes[node].checked = Some(Check::On);
+        }
+    });
+    let e = engine(fake, "state");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "settleMs": 30, "items": [
+            {"id": "before", "expect": {"target": {"role": "checkbox", "name": "Item 1"}, "state": "unchecked"}},
+            {"id": "toggle", "steps": [{"op": "press", "target": {"role": "checkbox", "name": "Item 1"}}],
+             "expect": {"target": {"role": "checkbox", "name": "Item 1"}, "state": "checked"}},
+            {"id": "never", "expect": {"target": {"role": "checkbox", "name": "Item 1"}, "state": "focused"}},
+        ]}),
+    );
+    assert_eq!(r.done, 2);
+    assert_eq!(r.failures.len(), 1);
+    assert_eq!(r.failures[0].id, json!("never"));
+    assert_eq!(r.failures[0].expected.as_deref(), Some("focused"));
+    assert_eq!(r.failures[0].actual.as_deref(), Some("checked, enabled"));
+}
+
+#[test]
+fn wait_steps_sleep_and_wait_for_conditions() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = Arc::new(engine(fake, "wait"));
+    let w = first_window(&e);
+    let flipper = {
+        let e = Arc::clone(&e);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            e.backend
+                .with(|s| s.nodes[c.display].value = Some("go".into()));
+        })
+    };
+    let args = parse_run_args(&json!({"window": w, "items": [
+        {"id": "sleep", "steps": [{"op": "wait", "ms": 30}]},
+        {"id": "until", "steps": [{"op": "wait", "until": {"target": {"role": "statictext", "name": "Display"}, "equals": "go"}, "timeoutMs": 1000}]},
+        {"id": "timeout", "steps": [{"op": "wait", "until": {"target": {"role": "statictext", "name": "Display"}, "equals": "never"}, "timeoutMs": 30}]},
+    ]}))
+    .unwrap();
+    let r = e.run(&args, &CancelToken::new()).unwrap();
+    flipper.join().unwrap();
+    assert_eq!(r.done, 2, "{:?}", r.failures);
+    assert_eq!(r.failures[0].id, json!("timeout"));
+    assert_eq!(r.failures[0].reason, "wait_timeout");
+    assert_eq!(r.failures[0].expected.as_deref(), Some("never"));
+}
+
+#[test]
+fn cancellation_stops_before_the_next_step() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let token = CancelToken::new();
+    let hook_token = token.clone();
+    let plus = c.plus;
+    fake.on_perform(move |_: &mut FakeState, node, _| {
+        if node == plus {
+            hook_token.cancel();
+        }
+    });
+    let e = engine(fake, "cancel");
+    let w = first_window(&e);
+    let step = json!({"op": "press", "target": {"role": "button", "name": "plus"}});
+    let args = parse_run_args(&json!({"window": w, "items": [
+        {"id": "first", "steps": [step.clone(), step.clone(), step.clone()]},
+        {"id": "second", "steps": [step]},
+    ]}))
+    .unwrap();
+    let r = e.run(&args, &token).unwrap();
+    assert_eq!(e.backend.log().len(), 1, "no action after the cancel");
+    let stopped = r.stopped.clone().expect("stopped");
+    assert_eq!(stopped.reason, StopReason::Cancelled);
+    assert_eq!(stopped.item, Some(json!("first")));
+    assert_eq!(stopped.step, Some(1));
+    assert_eq!(r.done, 0);
+    assert_eq!(r.to_json()["stopped"]["reason"], json!("cancelled"));
+}
+
+#[test]
+fn cancellation_interrupts_a_sleep() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "cancel-sleep");
+    let w = first_window(&e);
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        t2.cancel();
+    });
+    let args =
+        parse_run_args(&json!({"window": w, "items": [{"steps": [{"op": "wait", "ms": 10000}]}]}))
+            .unwrap();
+    let started = Instant::now();
+    let r = e.run(&args, &token).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(r.stopped.unwrap().reason, StopReason::Cancelled);
+}
+
+#[test]
+fn user_input_stops_the_run() {
+    for (interruption, expected) in [
+        (Interruption::UserIntervened, StopReason::UserIntervened),
+        (Interruption::UserAbort, StopReason::UserAbort),
+    ] {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        make_counter(&fake, &c);
+        fake.script_guard(3, interruption);
+        let e = engine(fake, "guard");
+        let w = first_window(&e);
+        let steps: Vec<_> = (0..6)
+            .map(|_| json!({"op": "press", "target": {"role": "button", "name": "plus"}}))
+            .collect();
+        let r = run(
+            &e,
+            json!({"window": w, "items": [{"id": "x", "steps": steps}]}),
+        );
+        assert_eq!(
+            e.backend.log().len(),
+            3,
+            "three steps ran before the interruption"
+        );
+        assert_eq!(r.stopped.as_ref().unwrap().reason, expected);
+        assert_eq!(r.stopped.as_ref().unwrap().step, Some(3));
+    }
+}
+
+#[test]
+fn a_busy_input_lock_stops_the_run_before_any_action() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "lock");
+    let w = first_window(&e);
+    let other = InputLock::new(e.cfg.lock_path.clone());
+    let held = other.acquire(Duration::from_millis(100), || false).unwrap();
+
+    let args = parse_run_args(&json!({"window": w, "items": [
+        {"id": 1, "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]}]}))
+    .unwrap();
+    let started = Instant::now();
+    let r = e.run(&args, &CancelToken::new()).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(190));
+    assert_eq!(r.stopped.unwrap().reason, StopReason::InputBusy);
+    assert!(e.backend.log().is_empty());
+
+    drop(held);
+    let r = e.run(&args, &CancelToken::new()).unwrap();
+    assert_eq!(r.done, 1);
+}
+
+#[test]
+fn the_lock_is_released_when_the_run_ends() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "lock-release");
+    let w = first_window(&e);
+    let args = parse_run_args(
+        &json!({"window": w, "items": [{"id": 1, "steps": [{"op": "wait", "ms": 1}]}]}),
+    )
+    .unwrap();
+    e.run(&args, &CancelToken::new()).unwrap();
+    let probe = InputLock::new(e.cfg.lock_path.clone());
+    assert!(probe.acquire(Duration::from_millis(50), || false).is_ok());
+}
+
+#[test]
+fn a_slow_app_cannot_hold_an_observation_beyond_the_walk_budget() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let g = s.nodes[c.window].children[0];
+        for i in 0..30 {
+            s.add_button(g, &format!("b{i}"));
+        }
+        s.read_delay = Duration::from_millis(20);
+    });
+    let e = engine_with(fake, "budget", |cfg| {
+        cfg.walk_budget = Duration::from_millis(150)
+    });
+    let w = first_window(&e);
+    let started = Instant::now();
+    let out = e.observe(&w, None, false).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.contains("truncated at"), "{out}");
+    assert!(out.matches("button").count() < 30, "{out}");
+}
+
+#[test]
+fn cancelling_while_the_window_is_being_walked_stops_before_any_action() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let g = s.nodes[c.window].children[0];
+        for i in 0..40 {
+            s.add_button(g, &format!("b{i}"));
+        }
+    });
+    let e = engine(fake, "cancel-walk");
+    let w = first_window(&e);
+    e.backend.with(|s| s.read_delay = Duration::from_millis(15));
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        t2.cancel();
+    });
+    let args = parse_run_args(&json!({"window": w, "items": [
+        {"id": "x", "steps": [{"op": "press", "target": {"role": "button", "name": "b39"}}]}]}))
+    .unwrap();
+    let started = Instant::now();
+    let r = e.run(&args, &token).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(r.stopped.unwrap().reason, StopReason::Cancelled);
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn run_report_json_contains_only_what_happened() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "json");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "ok", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]}]}),
+    );
+    let j = r.to_json();
+    assert_eq!(j["done"], json!(1));
+    assert_eq!(j["total"], json!(1));
+    assert_eq!(j["failures"], json!([]));
+    assert!(j.get("stopped").is_none());
+    assert!(j.get("notRun").is_none());
+    assert!(j.get("warnings").is_none());
+    assert!(j["ms"].is_u64());
+}

@@ -1,0 +1,416 @@
+//! Thin, safe wrapper over the macOS Accessibility (AX) C API.
+
+use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
+use std::ptr;
+
+use core_foundation::array::CFArray;
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
+use core_foundation_sys::array::CFArrayRef;
+use core_foundation_sys::base::{
+    CFEqual, CFGetTypeID, CFHash, CFIndex, CFRelease, CFRetain, CFTypeID, CFTypeRef,
+};
+use core_foundation_sys::string::CFStringRef;
+
+use crate::backend::{BackendError, ErrorKind};
+
+pub type AxError = i32;
+
+pub const AX_ERROR_FAILURE: AxError = -25200;
+pub const AX_ERROR_ILLEGAL_ARGUMENT: AxError = -25201;
+pub const AX_ERROR_INVALID_UI_ELEMENT: AxError = -25202;
+pub const AX_ERROR_CANNOT_COMPLETE: AxError = -25204;
+pub const AX_ERROR_ATTRIBUTE_UNSUPPORTED: AxError = -25205;
+pub const AX_ERROR_ACTION_UNSUPPORTED: AxError = -25206;
+pub const AX_ERROR_NOT_IMPLEMENTED: AxError = -25208;
+pub const AX_ERROR_API_DISABLED: AxError = -25211;
+pub const AX_ERROR_NO_VALUE: AxError = -25212;
+
+/// `kAXValueTypeCFRange`, `kAXValueTypeAXError`.
+const AX_VALUE_TYPE_CF_RANGE: u32 = 4;
+const AX_VALUE_TYPE_AX_ERROR: u32 = 5;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AxError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: CFTypeRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> AxError;
+    fn AXUIElementCopyAttributeValues(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        index: CFIndex,
+        max_values: CFIndex,
+        values: *mut CFArrayRef,
+    ) -> AxError;
+    fn AXUIElementGetAttributeValueCount(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        count: *mut CFIndex,
+    ) -> AxError;
+    fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFArrayRef) -> AxError;
+    fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> AxError;
+    fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AxError;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> AxError;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_seconds: f32) -> AxError;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetType(value: CFTypeRef) -> u32;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
+    /// Private but long stable: the CGWindowID behind a window element.
+    fn _AXUIElementGetWindow(element: CFTypeRef, window: *mut u32) -> AxError;
+}
+
+pub fn is_process_trusted() -> bool {
+    // SAFETY: plain query with no arguments.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Maps an AX error code to a backend error.
+pub fn backend_error(code: AxError, context: &str) -> BackendError {
+    let (kind, why) = match code {
+        AX_ERROR_INVALID_UI_ELEMENT => (ErrorKind::Stale, "the element no longer exists"),
+        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_ACTION_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => {
+            (ErrorKind::Unsupported, "not supported by this element")
+        }
+        AX_ERROR_API_DISABLED => (
+            ErrorKind::Permission,
+            "Accessibility access is not granted to the app that launched this server (System Settings > Privacy & Security > Accessibility)",
+        ),
+        AX_ERROR_CANNOT_COMPLETE => (ErrorKind::Busy, "the app did not answer (busy, hung, or the call timed out)"),
+        AX_ERROR_ILLEGAL_ARGUMENT => (ErrorKind::Failed, "the app rejected the argument"),
+        AX_ERROR_NO_VALUE => (ErrorKind::Failed, "the element has no value for it"),
+        AX_ERROR_FAILURE => (ErrorKind::Failed, "the app reported a failure"),
+        _ => (ErrorKind::Failed, "unexpected AX error"),
+    };
+    BackendError::new(kind, format!("{context}: {why} (AXError {code})"))
+}
+
+/// An owned `AXUIElementRef`. Equality and hashing follow `CFEqual`/`CFHash`,
+/// which identify the same UI element across separate reads.
+pub struct AxElement(CFTypeRef);
+
+// SAFETY: AXUIElementRef is an immutable CF object; the AX API may be called
+// from any thread.
+unsafe impl Send for AxElement {}
+unsafe impl Sync for AxElement {}
+
+impl AxElement {
+    /// Retains a borrowed reference (get rule).
+    ///
+    /// # Safety
+    /// `raw` must be a valid CF object.
+    unsafe fn from_borrowed(raw: CFTypeRef) -> Self {
+        CFRetain(raw);
+        Self(raw)
+    }
+
+    pub fn application(pid: u32) -> Self {
+        // SAFETY: returns an owned reference (never null for a valid call).
+        let raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+        Self(raw)
+    }
+
+    pub fn system_wide() -> Self {
+        // SAFETY: returns an owned reference.
+        Self(unsafe { AXUIElementCreateSystemWide() })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        let mut pid: i32 = 0;
+        // SAFETY: `self.0` is a valid element, `pid` a valid out pointer.
+        let err = unsafe { AXUIElementGetPid(self.0, &mut pid) };
+        (err == 0).then_some(pid as u32)
+    }
+
+    /// Bounds how long a call to this element's app may block.
+    pub fn set_timeout(&self, seconds: f32) {
+        // SAFETY: valid element.
+        unsafe { AXUIElementSetMessagingTimeout(self.0, seconds) };
+    }
+
+    /// The CGWindowID of a window element.
+    pub fn window_number(&self) -> Option<u32> {
+        let mut id: u32 = 0;
+        // SAFETY: valid element and out pointer.
+        let err = unsafe { _AXUIElementGetWindow(self.0, &mut id) };
+        (err == 0 && id != 0).then_some(id)
+    }
+
+    /// Reads one attribute. `Ok(None)` means the element has no such value.
+    pub fn attribute(&self, name: &str) -> Result<Option<CFType>, AxError> {
+        let key = CFString::new(name);
+        let mut out: CFTypeRef = ptr::null();
+        // SAFETY: valid element, key and out pointer.
+        let err =
+            unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut out) };
+        match err {
+            0 if !out.is_null() => {
+                // SAFETY: the Copy function returned an owned reference.
+                Ok(Some(unsafe { CFType::wrap_under_create_rule(out) }))
+            }
+            0 | AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => {
+                Ok(None)
+            }
+            e => Err(e),
+        }
+    }
+
+    /// Reads several attributes in one round trip. Attributes the element does
+    /// not have come back as `None`.
+    pub fn attributes(&self, names: &[&str]) -> Result<Vec<Option<CFType>>, AxError> {
+        let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
+        let array = CFArray::from_CFTypes(&keys);
+        let mut out: CFArrayRef = ptr::null();
+        // SAFETY: valid element, array and out pointer; options 0 reports
+        // per-attribute failures as AXValue error objects instead of stopping.
+        let err = unsafe {
+            AXUIElementCopyMultipleAttributeValues(self.0, array.as_concrete_TypeRef(), 0, &mut out)
+        };
+        if err != 0 {
+            return Err(err);
+        }
+        if out.is_null() {
+            return Ok(vec![None; names.len()]);
+        }
+        // SAFETY: owned array returned by the Copy function.
+        let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
+        Ok(values
+            .iter()
+            .map(|item| {
+                let v: CFType = (*item).clone();
+                if is_ax_error_value(&v) {
+                    None
+                } else {
+                    Some(v)
+                }
+            })
+            .collect())
+    }
+
+    /// Up to `limit` elements of a list attribute such as `AXChildren`, plus the
+    /// total number of elements.
+    pub fn element_list(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<(Vec<AxElement>, usize), AxError> {
+        let key = CFString::new(name);
+        let mut total: CFIndex = 0;
+        if limit == 0 {
+            // SAFETY: valid element, key and out pointer.
+            let err = unsafe {
+                AXUIElementGetAttributeValueCount(self.0, key.as_concrete_TypeRef(), &mut total)
+            };
+            return match err {
+                0 => Ok((Vec::new(), total.max(0) as usize)),
+                AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => {
+                    Ok((Vec::new(), 0))
+                }
+                e => Err(e),
+            };
+        }
+        let mut out: CFArrayRef = ptr::null();
+        // Ask for one more than `limit` to learn whether the list was cut.
+        // SAFETY: valid element, key and out pointer.
+        let err = unsafe {
+            AXUIElementCopyAttributeValues(
+                self.0,
+                key.as_concrete_TypeRef(),
+                0,
+                (limit + 1) as CFIndex,
+                &mut out,
+            )
+        };
+        match err {
+            0 => {}
+            // Asking an empty list for elements from index 0 is reported as an illegal argument.
+            AX_ERROR_ILLEGAL_ARGUMENT
+            | AX_ERROR_NO_VALUE
+            | AX_ERROR_ATTRIBUTE_UNSUPPORTED
+            | AX_ERROR_NOT_IMPLEMENTED => return Ok((Vec::new(), 0)),
+            e => return Err(e),
+        }
+        if out.is_null() {
+            return Ok((Vec::new(), 0));
+        }
+        // SAFETY: owned array returned by the Copy function.
+        let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
+        let fetched = values.len() as usize;
+        let items: Vec<AxElement> = values
+            .iter()
+            .take(limit)
+            // SAFETY: array items are valid CF objects borrowed from the array.
+            .map(|item| unsafe { AxElement::from_borrowed(item.as_CFTypeRef()) })
+            .collect();
+        if fetched <= limit {
+            return Ok((items, fetched));
+        }
+        // SAFETY: valid element, key and out pointer.
+        let err = unsafe {
+            AXUIElementGetAttributeValueCount(self.0, key.as_concrete_TypeRef(), &mut total)
+        };
+        let total = if err == 0 {
+            (total.max(0) as usize).max(fetched)
+        } else {
+            fetched
+        };
+        Ok((items, total))
+    }
+
+    /// Reads a single element valued attribute (e.g. `AXFocusedApplication`).
+    pub fn element_attribute(&self, name: &str) -> Result<Option<AxElement>, AxError> {
+        Ok(self.attribute(name)?.map(|cf| {
+            // SAFETY: the attribute holds a CF object that outlives `cf`; retain it.
+            unsafe { AxElement::from_borrowed(cf.as_CFTypeRef()) }
+        }))
+    }
+
+    pub fn action_names(&self) -> Result<Vec<String>, AxError> {
+        let mut out: CFArrayRef = ptr::null();
+        // SAFETY: valid element and out pointer.
+        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut out) };
+        if err != 0 {
+            return Err(err);
+        }
+        if out.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: owned array returned by the Copy function.
+        let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
+        Ok(values
+            .iter()
+            .filter_map(|item| (*item).downcast::<CFString>().map(|s| s.to_string()))
+            .collect())
+    }
+
+    pub fn perform(&self, action: &str) -> Result<(), AxError> {
+        let name = CFString::new(action);
+        // SAFETY: valid element and action string.
+        let err = unsafe { AXUIElementPerformAction(self.0, name.as_concrete_TypeRef()) };
+        if err == 0 {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn set_attribute(&self, name: &str, value: &CFType) -> Result<(), AxError> {
+        let key = CFString::new(name);
+        // SAFETY: valid element, key and value.
+        let err = unsafe {
+            AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), value.as_CFTypeRef())
+        };
+        if err == 0 {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
+impl Clone for AxElement {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.0` is a valid CF object.
+        unsafe { Self::from_borrowed(self.0) }
+    }
+}
+
+impl Drop for AxElement {
+    fn drop(&mut self) {
+        // SAFETY: balances the retain or create that made this value.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+impl PartialEq for AxElement {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: both are valid CF objects.
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
+impl Eq for AxElement {}
+
+impl Hash for AxElement {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // SAFETY: valid CF object.
+        state.write_usize(unsafe { CFHash(self.0) });
+    }
+}
+
+impl std::fmt::Debug for AxElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AxElement({:p})", self.0)
+    }
+}
+
+fn is_ax_error_value(v: &CFType) -> bool {
+    // SAFETY: type queries on a valid CF object.
+    unsafe {
+        let raw = v.as_CFTypeRef();
+        CFGetTypeID(raw) == AXValueGetTypeID() && AXValueGetType(raw) == AX_VALUE_TYPE_AX_ERROR
+    }
+}
+
+/// An attribute value reduced to what the backend uses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scalar {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+}
+
+pub fn scalar(v: &CFType) -> Option<Scalar> {
+    if let Some(s) = v.downcast::<CFString>() {
+        return Some(Scalar::Text(s.to_string()));
+    }
+    if let Some(b) = v.downcast::<CFBoolean>() {
+        return Some(Scalar::Bool(b.into()));
+    }
+    if let Some(n) = v.downcast::<CFNumber>() {
+        return n.to_f64().map(Scalar::Number);
+    }
+    None
+}
+
+pub fn text(v: &Option<CFType>) -> Option<String> {
+    match v.as_ref().and_then(scalar) {
+        Some(Scalar::Text(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// An `AXValue` holding a `CFRange` (UTF-16 units), as `AXSelectedTextRange` takes.
+pub fn range_value(location: isize, length: isize) -> Option<CFType> {
+    #[repr(C)]
+    struct CfRange {
+        location: isize,
+        length: isize,
+    }
+    let range = CfRange { location, length };
+    // SAFETY: `range` matches the layout of CFRange; the result is an owned AXValue.
+    let raw = unsafe { AXValueCreate(AX_VALUE_TYPE_CF_RANGE, (&range as *const CfRange).cast()) };
+    if raw.is_null() {
+        None
+    } else {
+        // SAFETY: AXValueCreate follows the create rule.
+        Some(unsafe { CFType::wrap_under_create_rule(raw) })
+    }
+}

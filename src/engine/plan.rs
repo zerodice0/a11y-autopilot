@@ -1,0 +1,508 @@
+//! Plan model for `desktop_run` and its JSON parser.
+//!
+//! The parser is hand written so that every mistake in a plan produces an
+//! error message that names the offending path (`items[2].steps[0].op`), which
+//! lets the calling model correct the plan on its own.
+
+use regex::Regex;
+use serde_json::{Map, Value};
+
+use super::refs::parse_ref;
+use crate::backend::ValueArg;
+
+/// Upper bound for a single `wait`, to keep the input lock from being held forever.
+pub const MAX_WAIT_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Ref(u32),
+    Query {
+        role: Option<String>,
+        name: Option<String>,
+    },
+}
+
+impl Target {
+    pub fn describe(&self) -> String {
+        match self {
+            Target::Ref(n) => format!("e{n}"),
+            Target::Query { role, name } => match (role, name) {
+                (Some(r), Some(n)) => format!("{r} {n:?}"),
+                (Some(r), None) => r.clone(),
+                (None, Some(n)) => format!("{n:?}"),
+                (None, None) => "<empty target>".to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateCheck {
+    Checked,
+    Unchecked,
+    Selected,
+    Unselected,
+    Enabled,
+    Disabled,
+    Focused,
+    Unfocused,
+}
+
+impl StateCheck {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_lowercase().as_str() {
+            "checked" => Self::Checked,
+            "unchecked" => Self::Unchecked,
+            "selected" => Self::Selected,
+            "unselected" => Self::Unselected,
+            "enabled" => Self::Enabled,
+            "disabled" => Self::Disabled,
+            "focused" => Self::Focused,
+            "unfocused" => Self::Unfocused,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::Unchecked => "unchecked",
+            Self::Selected => "selected",
+            Self::Unselected => "unselected",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Focused => "focused",
+            Self::Unfocused => "unfocused",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Condition {
+    /// The element's value must equal this text exactly.
+    Equals(String),
+    /// The element's value must match this regular expression (unanchored).
+    Pattern(Regex),
+    State(StateCheck),
+}
+
+#[derive(Debug, Clone)]
+pub struct Expect {
+    pub target: Target,
+    pub cond: Condition,
+}
+
+impl Expect {
+    /// Text for the `expected` field of a failure.
+    pub fn describe_expected(&self) -> String {
+        match &self.cond {
+            Condition::Equals(s) => s.clone(),
+            Condition::Pattern(re) => format!("/{}/", re.as_str()),
+            Condition::State(s) => s.name().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Op {
+    Press,
+    Perform(String),
+    SetValue(ValueArg),
+    InsertText(String),
+    Focus,
+    Sleep(u64),
+    Until {
+        expect: Expect,
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub op: Op,
+    /// `None` for `wait` steps.
+    pub target: Option<Target>,
+}
+
+impl Step {
+    pub fn op_name(&self) -> &'static str {
+        match self.op {
+            Op::Press => "press",
+            Op::Perform(_) => "perform",
+            Op::SetValue(_) => "setValue",
+            Op::InsertText(_) => "insertText",
+            Op::Focus => "focus",
+            Op::Sleep(_) | Op::Until { .. } => "wait",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    /// Echoed back in failures. Defaults to the item's index.
+    pub id: Value,
+    pub steps: Vec<Step>,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunArgs {
+    pub window: String,
+    pub items: Vec<Item>,
+    pub settle_ms: Option<u64>,
+    pub stop_on_mismatch: bool,
+}
+
+fn as_ms(v: &Value, path: &str) -> Result<u64, String> {
+    let n = v
+        .as_u64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        })
+        .ok_or_else(|| format!("{path}: expected a non-negative integer number of milliseconds"))?;
+    if n > MAX_WAIT_MS {
+        return Err(format!("{path}: at most {MAX_WAIT_MS} ms"));
+    }
+    Ok(n)
+}
+
+fn parse_target_fields(o: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
+    let reference = o.get("ref");
+    let role = o.get("role");
+    let name = o.get("name");
+    if reference.is_some() && (role.is_some() || name.is_some()) {
+        return Err(format!("{path}: use either ref or role/name, not both"));
+    }
+    if let Some(r) = reference {
+        let s = r
+            .as_str()
+            .ok_or_else(|| format!("{path}.ref: expected a string like \"e12\""))?;
+        let n =
+            parse_ref(s).ok_or_else(|| format!("{path}.ref: '{s}' is not a reference like e12"))?;
+        return Ok(Some(Target::Ref(n)));
+    }
+    let text = |v: Option<&Value>, key: &str| -> Result<Option<String>, String> {
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("{path}.{key}: expected a string")),
+        }
+    };
+    let role = text(role, "role")?;
+    let name = text(name, "name")?;
+    if role.is_none() && name.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Target::Query { role, name }))
+}
+
+/// Reads the target of a step or expectation: `target` (a ref string or an
+/// object with `ref` or `role`/`name`), or the same fields directly on `obj`.
+fn parse_target(obj: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
+    match obj.get("target") {
+        None | Some(Value::Null) => parse_target_fields(obj, path),
+        Some(Value::String(s)) => parse_ref(s).map(|n| Some(Target::Ref(n))).ok_or_else(|| {
+            format!(
+                "{path}.target: '{s}' is not a reference like e12; use {{role, name}} for a query"
+            )
+        }),
+        Some(Value::Object(o)) => parse_target_fields(o, &format!("{path}.target")),
+        Some(_) => Err(format!("{path}.target: expected a ref string or an object")),
+    }
+}
+
+fn require_target(obj: &Map<String, Value>, path: &str) -> Result<Target, String> {
+    parse_target(obj, path)?
+        .ok_or_else(|| format!("{path}: a target is required (target: {{ref}} or {{role, name}})"))
+}
+
+fn scalar_text(v: &Value, path: &str) -> Result<String, String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        _ => Err(format!("{path}: expected a string, number or boolean")),
+    }
+}
+
+pub fn parse_expect(v: &Value, path: &str) -> Result<Expect, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected an object"))?;
+    let target = require_target(obj, path)?;
+    let equals = obj.get("equals").or_else(|| obj.get("value"));
+    let pattern = obj.get("pattern");
+    let state = obj.get("state");
+    let given = [equals.is_some(), pattern.is_some(), state.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if given != 1 {
+        return Err(format!(
+            "{path}: give exactly one of equals (or value), pattern, state"
+        ));
+    }
+    let cond = if let Some(e) = equals {
+        Condition::Equals(scalar_text(e, &format!("{path}.equals"))?)
+    } else if let Some(p) = pattern {
+        let s = p
+            .as_str()
+            .ok_or_else(|| format!("{path}.pattern: expected a string"))?;
+        Condition::Pattern(
+            Regex::new(s)
+                .map_err(|e| format!("{path}.pattern: invalid regular expression: {e}"))?,
+        )
+    } else {
+        let s = state
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{path}.state: expected a string"))?;
+        Condition::State(StateCheck::parse(s).ok_or_else(|| {
+            format!("{path}.state: '{s}' is not one of checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused")
+        })?)
+    };
+    Ok(Expect { target, cond })
+}
+
+fn parse_step(v: &Value, path: &str) -> Result<Step, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected an object"))?;
+    let op = obj.get("op").and_then(Value::as_str).ok_or_else(|| {
+        format!("{path}.op: required (press, perform, setValue, insertText, focus, wait)")
+    })?;
+    match op.to_lowercase().as_str() {
+        "press" => Ok(Step {
+            op: Op::Press,
+            target: Some(require_target(obj, path)?),
+        }),
+        "focus" => Ok(Step {
+            op: Op::Focus,
+            target: Some(require_target(obj, path)?),
+        }),
+        "perform" => {
+            let action = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{path}.action: required string (e.g. \"showmenu\")"))?;
+            Ok(Step {
+                op: Op::Perform(action.to_string()),
+                target: Some(require_target(obj, path)?),
+            })
+        }
+        "setvalue" => {
+            let value = match obj.get("value") {
+                Some(Value::String(s)) => ValueArg::Text(s.clone()),
+                Some(Value::Number(n)) => ValueArg::Number(n.as_f64().unwrap_or(0.0)),
+                Some(Value::Bool(b)) => ValueArg::Bool(*b),
+                _ => return Err(format!("{path}.value: required string, number or boolean")),
+            };
+            Ok(Step {
+                op: Op::SetValue(value),
+                target: Some(require_target(obj, path)?),
+            })
+        }
+        "inserttext" => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{path}.text: required string"))?;
+            Ok(Step {
+                op: Op::InsertText(text.to_string()),
+                target: Some(require_target(obj, path)?),
+            })
+        }
+        "wait" => {
+            if let Some(until) = obj.get("until") {
+                let expect = parse_expect(until, &format!("{path}.until"))?;
+                let timeout = obj
+                    .get("timeoutMs")
+                    .or_else(|| obj.get("ms"))
+                    .map(|t| as_ms(t, &format!("{path}.timeoutMs")))
+                    .transpose()?;
+                return Ok(Step {
+                    op: Op::Until {
+                        expect,
+                        timeout_ms: timeout,
+                    },
+                    target: None,
+                });
+            }
+            let ms = obj
+                .get("ms")
+                .ok_or_else(|| format!("{path}: wait needs ms (a pause) or until (a condition)"))?;
+            Ok(Step {
+                op: Op::Sleep(as_ms(ms, &format!("{path}.ms"))?),
+                target: None,
+            })
+        }
+        other => Err(format!(
+            "{path}.op: unknown op '{other}' (expected press, perform, setValue, insertText, focus, wait)"
+        )),
+    }
+}
+
+fn parse_item(v: &Value, index: usize) -> Result<Item, String> {
+    let path = format!("items[{index}]");
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected an object"))?;
+    let id = match obj.get("id") {
+        None | Some(Value::Null) => Value::from(index as u64),
+        Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
+        Some(_) => return Err(format!("{path}.id: expected a string or number")),
+    };
+    let steps = match obj.get("steps") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, s)| parse_step(s, &format!("{path}.steps[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(format!("{path}.steps: expected an array")),
+    };
+    let expect = match obj.get("expect") {
+        None | Some(Value::Null) => None,
+        Some(e) => Some(parse_expect(e, &format!("{path}.expect"))?),
+    };
+    Ok(Item { id, steps, expect })
+}
+
+pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
+    let obj = v.as_object().ok_or("arguments must be an object")?;
+    let window = obj
+        .get("window")
+        .and_then(Value::as_str)
+        .ok_or("window: required string (an id from desktop_windows, e.g. \"w1\")")?
+        .to_string();
+    let items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("items: required array")?
+        .iter()
+        .enumerate()
+        .map(|(i, it)| parse_item(it, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let settle_ms = match obj.get("settleMs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(as_ms(v, "settleMs")?),
+    };
+    let stop_on_mismatch = match obj.get("stopOnMismatch") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("stopOnMismatch: expected a boolean".to_string()),
+    };
+    Ok(RunArgs {
+        window,
+        items,
+        settle_ms,
+        stop_on_mismatch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_all_target_spellings() {
+        let args = parse_run_args(&json!({
+            "window": "w1",
+            "items": [{
+                "id": "a",
+                "steps": [
+                    {"op": "press", "target": {"role": "button", "name": "7"}},
+                    {"op": "press", "target": "e12"},
+                    {"op": "press", "target": {"ref": "e3"}},
+                    {"op": "press", "ref": "e4"},
+                    {"op": "press", "role": "AXButton", "name": "8"},
+                ],
+                "expect": {"target": {"role": "statictext", "name": "x"}, "equals": "56"}
+            }]
+        }))
+        .unwrap();
+        let steps = &args.items[0].steps;
+        assert_eq!(
+            steps[0].target,
+            Some(Target::Query {
+                role: Some("button".into()),
+                name: Some("7".into())
+            })
+        );
+        assert_eq!(steps[1].target, Some(Target::Ref(12)));
+        assert_eq!(steps[2].target, Some(Target::Ref(3)));
+        assert_eq!(steps[3].target, Some(Target::Ref(4)));
+        assert!(matches!(steps[4].target, Some(Target::Query { .. })));
+        assert!(
+            matches!(&args.items[0].expect.as_ref().unwrap().cond, Condition::Equals(s) if s == "56")
+        );
+    }
+
+    #[test]
+    fn errors_name_the_offending_path() {
+        let e = parse_run_args(
+            &json!({"window": "w1", "items": [{"steps": [{"op": "click", "target": "e1"}]}]}),
+        )
+        .unwrap_err();
+        assert!(e.contains("items[0].steps[0].op"), "{e}");
+        let e = parse_run_args(&json!({"window": "w1", "items": [{"steps": [{"op": "press"}]}]}))
+            .unwrap_err();
+        assert!(e.contains("target is required"), "{e}");
+        let e = parse_run_args(&json!({"window": "w1", "items": [{"expect": {"target": "e1"}}]}))
+            .unwrap_err();
+        assert!(e.contains("exactly one"), "{e}");
+        let e = parse_run_args(
+            &json!({"window": "w1", "items": [{"expect": {"target": "e1", "state": "glowing"}}]}),
+        )
+        .unwrap_err();
+        assert!(e.contains("glowing"), "{e}");
+        let e = parse_run_args(
+            &json!({"window": "w1", "items": [{"expect": {"target": "e1", "pattern": "("}}]}),
+        )
+        .unwrap_err();
+        assert!(e.contains("regular expression"), "{e}");
+    }
+
+    #[test]
+    fn wait_forms_and_limits() {
+        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
+            {"op": "wait", "ms": 50},
+            {"op": "wait", "until": {"target": "e1", "state": "checked"}, "timeoutMs": 200},
+        ]}]}))
+        .unwrap();
+        assert!(matches!(args.items[0].steps[0].op, Op::Sleep(50)));
+        assert!(matches!(
+            args.items[0].steps[1].op,
+            Op::Until {
+                timeout_ms: Some(200),
+                ..
+            }
+        ));
+        assert!(parse_run_args(
+            &json!({"window": "w1", "items": [{"steps": [{"op": "wait", "ms": 999999}]}]})
+        )
+        .is_err());
+        assert!(
+            parse_run_args(&json!({"window": "w1", "items": [{"steps": [{"op": "wait"}]}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn item_id_defaults_to_its_index() {
+        let args = parse_run_args(&json!({"window": "w1", "items": [{}, {"id": 7}]})).unwrap();
+        assert_eq!(args.items[0].id, json!(0));
+        assert_eq!(args.items[1].id, json!(7));
+    }
+
+    #[test]
+    fn ref_and_query_cannot_be_mixed() {
+        let e = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
+            {"op": "press", "target": {"ref": "e1", "name": "x"}}
+        ]}]}))
+        .unwrap_err();
+        assert!(e.contains("either ref or role/name"), "{e}");
+    }
+}

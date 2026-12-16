@@ -175,6 +175,13 @@ extern "C" fn tap_callback(
     event
 }
 
+/// Whether this process may observe keyboard and mouse input. Only asks; never
+/// shows the permission prompt.
+pub fn input_monitoring_granted() -> bool {
+    // SAFETY: plain permission query; it does not prompt.
+    unsafe { CGPreflightListenEventAccess() }
+}
+
 /// An event tap that exists for the duration of one run.
 struct TapSession {
     shared: Arc<Shared>,
@@ -196,8 +203,7 @@ impl TapSession {
 
     /// Creates the tap on its own thread with its own run loop.
     fn start() -> Result<TapSession, String> {
-        // SAFETY: plain permission query; it does not prompt.
-        if !unsafe { CGPreflightListenEventAccess() } {
+        if !input_monitoring_granted() {
             return Err(
                 "Input Monitoring access is not granted to the app that launched this server \
                         (System Settings > Privacy & Security > Input Monitoring)"

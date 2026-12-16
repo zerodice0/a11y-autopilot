@@ -38,6 +38,37 @@ const IDENTITY_ATTRIBUTES: [&str; 7] = [
     "AXSelected",
 ];
 
+/// A privacy permission that macOS grants to the app that launched this process.
+pub struct Permission {
+    /// Its name under System Settings > Privacy & Security.
+    pub name: &'static str,
+    /// What stops working without it.
+    pub needed_for: &'static str,
+    pub granted: bool,
+}
+
+/// The permissions this process inherited from the app that launched it. Only
+/// checks them; no permission prompt is shown.
+pub fn permissions() -> [Permission; 3] {
+    [
+        Permission {
+            name: "Accessibility",
+            needed_for: "every tool",
+            granted: ax::is_process_trusted(),
+        },
+        Permission {
+            name: "Screen & System Audio Recording",
+            needed_for: "desktop_screenshot",
+            granted: capture::screen_recording_granted(),
+        },
+        Permission {
+            name: "Input Monitoring",
+            needed_for: "noticing keys and clicks of the user while a plan runs (without it plans run unguarded and report a warning)",
+            granted: input::input_monitoring_granted(),
+        },
+    ]
+}
+
 pub struct MacBackend;
 
 impl MacBackend {

@@ -20,7 +20,7 @@ cargo clippy --all-targets -- -D warnings
 
 `Cargo.toml`에는 `rust-version = "1.85"`를 선언했습니다. 실제로 빌드하고 시험한 도구 모음은 macOS의 Rust 1.100과 Linux의 Rust 1.99입니다.
 
-서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`만 따로 처리합니다. 로그는 stderr로만 나갑니다.
+서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 권한을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다.
 
 사용 순서는 다음과 같습니다.
 
@@ -166,7 +166,7 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 창의 PNG 이미지를 돌려줍니다.
 
 - macOS는 그 창 하나만 캡처합니다. 창이 뒤에 있어도 됩니다. 1배율(포인트당 픽셀 1개)로 캡처해서 이미지를 작게 유지합니다.
-- Linux는 xdg-desktop-portal의 Screenshot 인터페이스를 비대화형으로 호출합니다. 데스크톱이 이 프로세스의 스크린샷을 이미 허용해야 합니다. 포털이 거절하면 이유를 담은 오류를 돌려주고, 15초 안에 응답하지 않으면 요청을 취소하고 오류를 돌려줍니다. Wayland에서는 창을 잘라낼 수 없어서 전체 화면을 돌려주고 그 사실을 글로 덧붙입니다. X11에서는 AT-SPI가 알려 주는 창 좌표로 잘라냅니다.
+- Linux는 xdg-desktop-portal의 Screenshot 인터페이스를 비대화형으로 호출합니다. 호출하기 전에 이 서버의 앱 ID를 포털에 등록하며, 데스크톱이 그 앱 ID의 스크린샷을 이미 허용해야 합니다(`a11y-autopilot install`로 한 번 등록합니다. 아래 「필요한 권한」). 포털이 거절하면 이유를 담은 오류를 돌려주고, 15초 안에 응답하지 않으면 요청을 취소하고 오류를 돌려줍니다. 응답하지 않는 포털에서는 요청 취소를 기다리는 시간까지 합쳐 약 17초가 걸립니다. 확인 창이 원인일 수 있는 상태(앱 ID가 등록되지 않았거나 저장된 권한이 없는 상태)이면 그 오류에 `install`을 안내하는 문장이 붙습니다. Wayland에서는 창을 잘라낼 수 없어서 전체 화면을 돌려주고 그 사실을 글로 덧붙입니다. X11에서는 AT-SPI가 알려 주는 창 좌표로 잘라냅니다.
 
 ## 안전 장치
 
@@ -197,6 +197,8 @@ omp는 `~/.omp/agent/mcp.json`의 `mcpServers`에 등록합니다(기존 항목�
 
 pi는 MCP 클라이언트를 내장하지 않으므로 MCP 어댑터 확장이 필요합니다. 어댑터가 읽는 설정 파일의 위치와 키 이름은 어댑터마다 다를 수 있어서 이 저장소에서는 확인하지 않았습니다. 일반적인 `mcpServers` 형식은 위 예시와 같습니다.
 
+Linux에서 `desktop_screenshot`을 쓰려면 등록한 바이너리로 `a11y-autopilot install`을 한 번 실행합니다(아래 「필요한 권한」).
+
 ## 필요한 권한
 
 권한은 서버를 띄운 앱(터미널이나 omp를 실행한 앱)에 부여합니다.
@@ -207,7 +209,34 @@ pi는 MCP 클라이언트를 내장하지 않으므로 MCP 어댑터 확장이 �
 | macOS | 화면 및 시스템 오디오 녹화 | `desktop_screenshot`에 필요합니다. |
 | macOS | 입력 모니터링 | 사용자 개입 감지에 필요합니다. 없으면 감지 없이 실행하고 결과에 경고를 넣습니다. |
 | Linux | 세션 D-Bus와 AT-SPI 버스 접근 | 데스크톱 세션 안에서 실행해야 합니다. `DBUS_SESSION_BUS_ADDRESS`와 `XDG_RUNTIME_DIR`가 필요합니다. |
-| Linux | 포털 스크린샷 허용 | `desktop_screenshot`에 필요합니다. |
+| Linux | 포털 스크린샷 허용 | `desktop_screenshot`에 필요합니다. `a11y-autopilot install`로 한 번 등록합니다(아래). |
+
+### Linux: `install`로 스크린샷 권한을 등록합니다
+
+서버를 MCP 클라이언트에 등록한 뒤 Linux에서는 한 번 `install`을 실행합니다. 데스크톱 세션 안에서(`DBUS_SESSION_BUS_ADDRESS`가 있는 셸에서) 실행해야 합니다.
+
+```sh
+a11y-autopilot install     # 등록합니다. 다시 실행해도 결과가 같습니다.
+a11y-autopilot status      # 등록 상태와 저장된 권한 값을 보여 줍니다. 빠진 것이 있으면 종료 코드가 1입니다.
+a11y-autopilot uninstall   # install이 만든 것을 모두 지웁니다. 이미 없어도 오류가 아닙니다.
+```
+
+`install`은 두 가지를 만듭니다.
+
+- 데스크톱 항목 `~/.local/share/applications/io.github.zerodice0.A11yAutopilot.desktop`입니다. `$XDG_DATA_HOME`이 있으면 그 아래 `applications`에 만듭니다. 사용자에게 보이지 않는 항목(`NoDisplay=true`)이며, `Exec`는 `install`을 실행한 파일의 절대 경로입니다.
+- 포털 권한 저장소(`org.freedesktop.impl.portal.PermissionStore`)의 `screenshot` 표 안 `screenshot` 항목에, 앱 ID `io.github.zerodice0.A11yAutopilot`의 값 `yes`입니다.
+
+서버는 스크린샷을 요청하기 전에 같은 D-Bus 연결에서 `org.freedesktop.host.portal.Registry.Register`로 이 앱 ID를 포털에 밝힙니다. 포털은 앱 ID와 같은 이름의 데스크톱 항목을 찾고, 그 항목의 `Exec` 프로그램이 있어야 등록을 받아 줍니다. 등록된 앱 ID의 권한은 권한 저장소에서 찾습니다. `install`이 끝나면 포털에 직접 등록해 보고 결과를 보여 줍니다.
+
+**왜 필요한가**: 앱 ID를 밝히지 않은 프로세스는 포털에게 신원 불명의 프로그램입니다. 이런 프로그램이 비대화형으로 스크린샷을 요청하면 최신 xdg-desktop-portal은 사용자에게 접근 확인 창을 띄우도록 데스크톱 백엔드에 요청합니다. MCP 클라이언트가 서버를 부릴 때는 그 창에 답하는 사람이 없어서 15초 시간 제한에 걸립니다. 확인 창이 열려 있는 동안에는 포털이 다른 호출에도 답하지 않으므로, 한 번의 시도가 포털을 멈추게 만들기도 합니다. 그렇다고 빈 앱 ID(앱 ID를 밝히지 않은 요청)에 권한을 줄 수는 없습니다. 그 권한은 앱 ID를 밝히지 않는 모든 프로그램에 열리기 때문입니다. 그래서 서버에 고정 앱 ID를 주고, 그 ID에만 권한을 기록합니다.
+
+- 서버 파일을 옮기거나 지웠다면 새 위치에서 `install`을 다시 실행합니다. 데스크톱 항목의 `Exec` 프로그램이 없으면 포털이 등록을 거절하고, 그러면 확인 창이 다시 뜹니다. `status`는 포털이 거절한 이유를 그대로 보여 줍니다.
+- 포털에 `Registry` 인터페이스가 없는 오래된 xdg-desktop-portal에서는 서버가 등록을 건너뛰고 예전처럼 요청합니다. 이때 `install`은 아무 효과가 없으며, `status`는 그 사실을 알려 줍니다.
+- 확인 창이 열려 있는 동안 포털이 멈춰 있으면 `install`의 포털 확인도 5초 뒤에 답을 얻지 못하고 종료 코드 1로 끝납니다. 창에 답하거나 `systemctl --user restart xdg-desktop-portal`로 포털을 다시 시작한 뒤 `status`로 확인합니다.
+
+### macOS: `status`로 물려받은 권한을 확인합니다
+
+macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자가 시스템 설정에서만 줄 수 있습니다. 그래서 `install`과 `status`는 같은 일을 합니다. 이 프로세스가 물려받은 권한(손쉬운 사용, 화면 및 시스템 오디오 녹화, 입력 모니터링)을 확인해서 보여 주고, 없는 권한은 시스템 설정에서 어느 앱에 줘야 하는지 안내합니다. 권한을 요청하는 창은 띄우지 않으며, 하나라도 없으면 종료 코드가 1입니다. `uninstall`은 지울 것이 없습니다.
 
 ## 플랫폼별 차이와 한계
 
@@ -229,7 +258,7 @@ pi는 MCP 클라이언트를 내장하지 않으므로 MCP 어댑터 확장이 �
 - 동작 이름은 툴킷이 번역한 이름이 아니라 번역하지 않은 이름(`click`, `activate` 등)으로 보여 줍니다. `perform`은 두 이름을 모두 받습니다.
 - 값은 Text 인터페이스(없으면 Value 인터페이스)에서 읽고, 4096자까지만 읽습니다.
 - `insertText`는 툴킷마다 캐럿 위치가 달라서(GTK는 값을 설정한 뒤에도 0을 보고합니다) 항상 끝에 덧붙입니다. macOS도 같은 규칙을 씁니다.
-- 스크린샷은 xdg-desktop-portal에 의존합니다. 개발에 쓴 CachyOS KDE Plasma(Wayland) 환경에서는 성공한 스크린샷 시험이 없습니다. 첫 시도에서는 38일 동안 떠 있던 KDE 포털 백엔드가 그 사이 패키지 업그레이드로 바이너리가 교체된 상태에서 QML을 불러오다 SEGV로 종료했습니다. 두 포털 서비스를 재시작한 뒤의 시도에서는 포털이 비대화형 Screenshot 요청에 응답하지 않았습니다. 서버가 이 경우 15초 안에 원인을 설명하는 오류를 돌려주는 것까지만 확인했습니다. 포털이 멈췄다면 `systemctl --user restart xdg-desktop-portal`로 복구할 수 있습니다.
+- 스크린샷은 xdg-desktop-portal에 의존합니다. 개발에 쓴 CachyOS KDE Plasma(Wayland) 환경의 첫 시도에서는 38일 동안 떠 있던 KDE 포털 백엔드가 그 사이 패키지 업그레이드로 바이너리가 교체된 상태에서 QML을 불러오다 SEGV로 종료했습니다. 두 포털 서비스를 재시작한 뒤의 시도에서는 포털이 비대화형 Screenshot 요청에 응답하지 않았습니다. 원인은 서버가 앱 ID를 밝히지 않아 포털이 접근 확인 창을 요청한 것이었고, 서버가 앱 ID를 등록하고 `install`로 권한을 기록하도록 바꾸었습니다. 이 방식은 CachyOS(xdg-desktop-portal 1.22.1, xdg-desktop-portal-kde 6.8.3)에 격리한 KDE Wayland 세션(가상 kwin)을 만들어 시험했습니다. `install` 전에는 위 시도와 같이 15초 시간 제한에 걸렸고(요청 취소까지 17초), 그 오류는 `install`을 안내했습니다. `install` 뒤에는 확인 창 없이 약 0.1초 만에 전체 화면 PNG(1280×800)가 돌아왔고, `uninstall`하면 다시 시간 제한에 걸렸습니다. KDE 포털 백엔드는 스크린샷 파일을 `~/Pictures`에 저장하며, 이 시험에서는 그 폴더가 없을 때 요청이 실패했습니다. 포털이 멈췄다면 `systemctl --user restart xdg-desktop-portal`로 복구할 수 있습니다.
 
 ## 측정 결과
 
@@ -261,7 +290,7 @@ scripts/verify_live.py --scenario guard       # macOS: 사용자 개입 감지(�
 
 - 실제 검증은 모두 서버를 stdio로 실행하는 MCP 클라이언트(`scripts/mcp_client.py`)를 통해 진행합니다. 시험 앱은 검증이 끝나면 종료합니다.
 - `guard` 시나리오는 계산기와 시험 앱을 잠깐 맨 앞으로 가져온 뒤 원래 앱을 복원하므로 기본 실행에 포함하지 않습니다.
-- Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다.
+- Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다. 스크린샷 확인까지 통과하려면 시험에 쓰는 바이너리로 먼저 `install`을 실행합니다. 하지 않으면 확인 창 때문에 포털 오류가 나며, 스크립트는 이를 문서화된 동작으로 처리합니다.
 - 임시 서버 하나로 호출해 보려면 `scripts/mcp_client.py windows '{"app":"Calculator"}'`처럼 실행합니다.
 
 ## 저장소 구조
@@ -287,7 +316,8 @@ src/
     mod.rs                Backend trait과 공통 타입
     fake.rs               테스트용 메모리 백엔드
     macos/                AX FFI, 앱 탐색, 입력 감시(이벤트 탭), 창 캡처
-    linux/                AT-SPI D-Bus 클라이언트, xdg-desktop-portal 스크린샷
+    linux/                AT-SPI D-Bus 클라이언트, xdg-desktop-portal 스크린샷과 앱 ID 등록, 포털 권한 저장소 클라이언트
+  setup/                  install, uninstall, status 명령(Linux: 데스크톱 항목과 권한 저장, macOS: 권한 확인)
 tests/
   stdio.rs                실제 바이너리를 stdio로 띄우는 테스트
   fixtures/               시험 앱(AppKit, GTK3)과 합성 키 입력 도구

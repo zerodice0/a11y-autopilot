@@ -14,4 +14,5 @@ pub mod lock;
 pub mod mcp;
 pub mod roles;
 pub mod safety;
+pub mod setup;
 pub mod tools;

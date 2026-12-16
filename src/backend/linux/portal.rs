@@ -3,26 +3,109 @@
 //! The request is non-interactive: the desktop must already allow this
 //! process to take screenshots. When the portal refuses (or asks a question
 //! nobody answers), the failure is reported with its reason instead of waiting.
+//!
+//! The portal keys that permission by application id. A process that does not
+//! say who it is counts as an unidentified program, and the desktop then asks
+//! the user for every request, which nobody can answer while an MCP client
+//! drives the server. So the server first registers [`APP_ID`] with the portal;
+//! `a11y-autopilot install` sets up the desktop entry and the stored permission
+//! that go with that id.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
-use futures_lite::future::{block_on, or};
+use futures_lite::future::{block_on, or, zip};
 use futures_lite::StreamExt;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
+use super::permission_store::{self, Access};
+use super::APP_ID;
 use crate::backend::{BackendError, ErrorKind};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 
 fn failed(message: impl Into<String>) -> BackendError {
     BackendError::failed(message)
+}
+
+/// How the portal knows this process after [`register_app_id`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// The portal knows this process as [`APP_ID`].
+    Registered,
+    /// The portal has no `Registry` interface (an older xdg-desktop-portal) or is
+    /// not running. There is nothing to register with; the request goes out the
+    /// way it did before registration existed.
+    Unavailable,
+    /// The portal turned the registration down and keeps treating this process as
+    /// an unidentified program. Holds the portal's reason, for example that no
+    /// desktop entry for [`APP_ID`] exists.
+    Refused(String),
+}
+
+/// Errors that mean the portal does not offer the `Registry` interface.
+fn registry_missing(error_name: &str) -> bool {
+    matches!(
+        error_name,
+        "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.ServiceUnknown"
+    )
+}
+
+/// Tells the portal that this process is [`APP_ID`]. The portal accepts the id
+/// once per connection, and only as the first portal call on it.
+pub async fn register_app_id(conn: &Connection) -> zbus::Result<Registration> {
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let reply = conn
+        .call_method(
+            Some(PORTAL_BUS),
+            PORTAL_PATH,
+            Some(REGISTRY_IFACE),
+            "Register",
+            &(APP_ID, options),
+        )
+        .await;
+    match reply {
+        Ok(_) => Ok(Registration::Registered),
+        Err(zbus::Error::MethodError(name, _, _)) if registry_missing(name.as_str()) => {
+            Ok(Registration::Unavailable)
+        }
+        Err(zbus::Error::MethodError(name, detail, _)) => Ok(Registration::Refused(
+            detail.unwrap_or_else(|| name.to_string()),
+        )),
+        Err(other) => Err(other),
+    }
+}
+
+/// What to tell the user when a request ran out of time, given how the
+/// registration went and what the permission store holds for [`APP_ID`]
+/// (`None` when that could not be read). Returns `None` when missing setup
+/// does not explain the delay.
+fn setup_advice(registration: &Registration, access: Option<&Access>) -> Option<String> {
+    match registration {
+        // Without a registry the portal never asks local programs about this.
+        Registration::Unavailable => None,
+        Registration::Registered if access == Some(&Access::Allowed) => None,
+        Registration::Registered => Some(
+            "This server has no stored screenshot permission, so the desktop asks for confirmation. \
+             Run `a11y-autopilot install` once to allow it, then try again."
+                .to_string(),
+        ),
+        Registration::Refused(reason) => Some(format!(
+            "The portal did not accept this server's application id ({reason}), so the desktop treats it as \
+             an unidentified program and asks for confirmation. Run `a11y-autopilot install` once to fix that, \
+             then try again."
+        )),
+    }
 }
 
 /// Takes a full-screen screenshot and returns the PNG bytes. `wait` bounds the
@@ -125,8 +208,9 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
         .await;
         let message = match next {
             None => {
-                // Withdraw the request so a pending permission prompt goes away.
-                let _ = within(
+                // Withdraw the request so a pending permission prompt goes away, and
+                // meanwhile find out whether missing setup explains the prompt.
+                let withdraw = within(
                     Duration::from_secs(2),
                     "the request withdrawal",
                     conn.call_method(
@@ -136,13 +220,28 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
                         "Close",
                         &(),
                     ),
-                )
-                .await;
-                return Err(failed(format!(
+                );
+                let stored = async {
+                    within(
+                        Duration::from_secs(2),
+                        "the permission lookup",
+                        permission_store::access(&conn, APP_ID),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                };
+                let (_, access) = zip(withdraw, stored).await;
+                let mut message = format!(
                     "the screenshot portal did not answer within {} s (a permission prompt may be waiting on the desktop); \
                      the request was cancelled",
                     wait.as_secs()
-                )));
+                );
+                if let Some(advice) = setup_advice(&registration, access.as_ref()) {
+                    message.push_str(". ");
+                    message.push_str(&advice);
+                }
+                return Err(failed(message));
             }
             Some(None) => {
                 return Err(failed(
@@ -253,7 +352,40 @@ pub fn crop_png(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::super::test_peer::{run, serving};
     use super::*;
+
+    /// The portal's `Registry` interface, recording the registrations it receives.
+    struct Registry {
+        seen: Arc<Mutex<Vec<(String, usize)>>>,
+        refusal: Option<&'static str>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+    impl Registry {
+        fn register(
+            &self,
+            app_id: String,
+            options: HashMap<String, OwnedValue>,
+        ) -> zbus::fdo::Result<()> {
+            self.seen.lock().unwrap().push((app_id, options.len()));
+            match self.refusal {
+                Some(reason) => Err(zbus::fdo::Error::Failed(reason.to_string())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// An object at the portal's path that is not the registry, like a portal
+    /// that predates `Registry`.
+    struct Settings;
+
+    #[zbus::interface(name = "org.freedesktop.portal.Settings")]
+    impl Settings {
+        fn read_all(&self) {}
+    }
 
     #[test]
     fn file_uris_are_decoded() {

@@ -7,7 +7,10 @@
 //! stopped by cancelling the MCP request.
 
 mod atspi;
-mod portal;
+pub mod permission_store;
+pub mod portal;
+#[cfg(test)]
+mod test_peer;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +24,12 @@ use crate::backend::{
     InputGuard, NoGuard, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
 };
 use crate::roles::{normalize_atspi_role, role_carries_value};
+
+/// The application id under which this server introduces itself to
+/// xdg-desktop-portal. The portal keys its permissions by application id and
+/// only accepts an id that has a desktop entry of the same name (see
+/// `a11y-autopilot install`).
+pub const APP_ID: &str = "io.github.zerodice0.A11yAutopilot";
 
 /// Longest text read from a text element, in characters.
 const MAX_TEXT_CHARS: i32 = 4096;

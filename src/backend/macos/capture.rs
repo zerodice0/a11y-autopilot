@@ -79,10 +79,16 @@ fn create_image_fn() -> Option<CreateImageFn> {
     }
 }
 
+/// Whether this process may capture the screen. Only asks; never shows the
+/// permission prompt.
+pub fn screen_recording_granted() -> bool {
+    // SAFETY: plain permission query; it does not prompt.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 /// Captures one window as PNG.
 pub fn capture_window(window_number: u32) -> BackendResult<Vec<u8>> {
-    // SAFETY: plain permission query; it does not prompt.
-    if !unsafe { CGPreflightScreenCaptureAccess() } {
+    if !screen_recording_granted() {
         return Err(BackendError::new(
             ErrorKind::Permission,
             "Screen Recording access is not granted to the app that launched this server \

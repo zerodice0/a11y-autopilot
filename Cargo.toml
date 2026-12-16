@@ -32,6 +32,10 @@ png = "0.17"
 futures-lite = "2"
 async-io = "2"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Peer-to-peer connections let tests stand in for the portal without a bus.
+zbus = { version = "5", features = ["p2p"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

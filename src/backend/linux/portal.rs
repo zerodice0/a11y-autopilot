@@ -142,6 +142,15 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
         .await?
         .map_err(|e| failed(format!("cannot connect to the D-Bus session bus: {e}")))?;
 
+    // This has to be the first portal call on the connection.
+    let registration = within(
+        left(),
+        "the application id registration",
+        register_app_id(&conn),
+    )
+    .await?
+    .map_err(|e| failed(format!("the screenshot portal call failed: {e}")))?;
+
     // Listen for every Response signal before asking, so a fast answer is not missed.
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
@@ -385,6 +394,88 @@ mod tests {
     #[zbus::interface(name = "org.freedesktop.portal.Settings")]
     impl Settings {
         fn read_all(&self) {}
+    }
+
+    #[test]
+    fn registration_sends_the_fixed_application_id() {
+        run(async {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let registry = Registry {
+                seen: Arc::clone(&seen),
+                refusal: None,
+            };
+            let (_server, client) = serving(|b| b.serve_at(PORTAL_PATH, registry)).await;
+
+            assert_eq!(
+                register_app_id(&client).await.unwrap(),
+                Registration::Registered
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [("io.github.zerodice0.A11yAutopilot".to_string(), 0)]
+            );
+        });
+    }
+
+    #[test]
+    fn a_portal_without_a_registry_is_skipped_without_an_error() {
+        run(async {
+            // The portal object exists but offers no Registry interface.
+            let (_server, client) = serving(|b| b.serve_at(PORTAL_PATH, Settings)).await;
+            assert_eq!(
+                register_app_id(&client).await.unwrap(),
+                Registration::Unavailable
+            );
+
+            // Nothing at the portal's path at all.
+            let (_server, client) = serving(|b| b.serve_at("/somewhere/else", Settings)).await;
+            assert_eq!(
+                register_app_id(&client).await.unwrap(),
+                Registration::Unavailable
+            );
+        });
+    }
+
+    #[test]
+    fn a_refused_registration_keeps_the_portals_reason() {
+        run(async {
+            let registry = Registry {
+                seen: Arc::default(),
+                refusal: Some("App info not found for 'io.github.zerodice0.A11yAutopilot'"),
+            };
+            let (_server, client) = serving(|b| b.serve_at(PORTAL_PATH, registry)).await;
+
+            match register_app_id(&client).await.unwrap() {
+                Registration::Refused(reason) => assert!(reason.contains("App info not found")),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn setup_advice_points_to_install_only_when_setup_explains_the_prompt() {
+        // A portal without a registry never asks local programs.
+        assert_eq!(setup_advice(&Registration::Unavailable, None), None);
+        // Registered and allowed: the delay has another cause.
+        assert_eq!(
+            setup_advice(&Registration::Registered, Some(&Access::Allowed)),
+            None
+        );
+        // Registered without a stored permission, or one that cannot be read.
+        for access in [
+            None,
+            Some(&Access::Unset),
+            Some(&Access::Ask),
+            Some(&Access::Denied),
+        ] {
+            let advice = setup_advice(&Registration::Registered, access).unwrap();
+            assert!(advice.contains("a11y-autopilot install"), "{advice}");
+        }
+        // Not registered: the stored permission does not help, whatever it says.
+        let refused = Registration::Refused("App info not found".to_string());
+        let advice = setup_advice(&refused, Some(&Access::Allowed)).unwrap();
+        assert!(advice.contains("App info not found"), "{advice}");
+        assert!(advice.contains("a11y-autopilot install"), "{advice}");
     }
 
     #[test]

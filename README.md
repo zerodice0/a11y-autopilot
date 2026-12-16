@@ -1,4 +1,4 @@
-# desktop-ax-mcp
+# a11y-autopilot
 
 접근성(AX) API만으로 데스크톱 앱을 조작하는 MCP 서버입니다. omp와 pi가 같은 바이너리를 MCP stdio 서버로 등록해서 함께 쓰도록 만들었습니다. macOS(AX)와 Linux(AT-SPI2)를 지원하고, Linux에서는 Wayland와 X11을 같은 방식으로 다룹니다.
 
@@ -13,7 +13,7 @@ omp 내장 `computer` 기능은 입력 호출 하나마다 0.5초 안팎의 고�
 ## 빌드와 실행
 
 ```sh
-cargo build --release          # target/release/desktop-ax-mcp
+cargo build --release          # target/release/a11y-autopilot
 cargo test                     # GUI 없이 도는 테스트
 cargo clippy --all-targets -- -D warnings
 ```
@@ -174,7 +174,7 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 - **금지 앱**: 비밀번호 관리자와 시스템 보안 프로세스(Passwords, 1Password, Bitwarden, KeePassXC, Keychain Access, SecurityAgent, polkit·kwallet·pinentry 대화창 등)는 관찰과 조작을 모두 거절합니다. 창 목록에서 빼고, 이름으로 직접 지정하면 `forbidden_app` 오류를 돌려줍니다. 앱은 번들 ID, 프로세스 이름, 표시 이름으로 판정합니다.
 - **비밀번호 필드**: 필드의 역할이 `securetextfield`이면 값을 읽지 않습니다. macOS는 subrole을 확인한 뒤에만 값을 요청하고, 백엔드가 값을 돌려주더라도 엔진이 버립니다. 이런 필드에는 `setValue`와 `insertText`도 보내지 않습니다.
 - **사용자 개입 감지(macOS)**: `desktop_run`이 도는 동안에만 listen-only CGEventTap으로 키 입력과 클릭을 셉니다. 이벤트를 막거나 바꾸지 않습니다. 대상 앱이 맨 앞에 있는 상태에서 입력이 들어오면 남은 단계를 멈추고 `user_intervened`를 돌려줍니다. Esc를 1초 안에 두 번 누르면 어느 앱에서든 `user_abort`로 멈춥니다. 탭은 실행이 시작될 때 만들고 끝날 때 없앱니다.
-- **프로세스 간 입력 잠금**: `desktop_run`은 `~/.cache/desktop-ax-mcp/input.lock`에 `flock`을 걸고 실행합니다. 최대 5초 기다려도 잠그지 못하면 `input_busy`로 멈춥니다. omp와 pi가 각자 띄운 서버가 같은 화면에서 동시에 조작하지 못하게 하는 장치입니다. `DESKTOP_AX_MCP_LOCK_FILE`로 경로를 바꿀 수 있습니다.
+- **프로세스 간 입력 잠금**: `desktop_run`은 `~/.cache/a11y-autopilot/input.lock`에 `flock`을 걸고 실행합니다. 최대 5초 기다려도 잠그지 못하면 `input_busy`로 멈춥니다. omp와 pi가 각자 띄운 서버가 같은 화면에서 동시에 조작하지 못하게 하는 장치입니다. `A11Y_AUTOPILOT_LOCK_FILE`로 경로를 바꿀 수 있습니다.
 - **Linux의 중단 수단**: Wayland는 전역 키 감시를 허용하지 않으므로 사용자 개입 감지가 없습니다. 실행 중인 계획은 MCP 취소로만 멈출 수 있습니다.
 
 ## MCP 클라이언트에 등록하기
@@ -186,9 +186,9 @@ omp는 `~/.omp/agent/mcp.json`의 `mcpServers`에 등록합니다(기존 항목�
 ```json
 {
   "mcpServers": {
-    "desktop-ax": {
+    "a11y-autopilot": {
       "type": "stdio",
-      "command": "/절대/경로/desktop-ax-mcp",
+      "command": "/절대/경로/a11y-autopilot",
       "args": []
     }
   }
@@ -298,4 +298,4 @@ scripts/
 
 ## 라이선스
 
-아직 정해지지 않았습니다.
+MIT 라이선스입니다. 전문은 [LICENSE](LICENSE)에 있습니다.

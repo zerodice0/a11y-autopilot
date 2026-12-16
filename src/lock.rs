@@ -48,16 +48,16 @@ impl InputLock {
         Self { path: path.into() }
     }
 
-    /// `$DESKTOP_AX_MCP_LOCK_FILE` if set, otherwise `~/.cache/desktop-ax-mcp/input.lock`.
+    /// `$A11Y_AUTOPILOT_LOCK_FILE` if set, otherwise `~/.cache/a11y-autopilot/input.lock`.
     pub fn default_path() -> PathBuf {
-        if let Some(p) = std::env::var_os("DESKTOP_AX_MCP_LOCK_FILE") {
+        if let Some(p) = std::env::var_os("A11Y_AUTOPILOT_LOCK_FILE") {
             return PathBuf::from(p);
         }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         home.join(".cache")
-            .join("desktop-ax-mcp")
+            .join("a11y-autopilot")
             .join("input.lock")
     }
 

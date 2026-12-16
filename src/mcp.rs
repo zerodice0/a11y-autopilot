@@ -19,7 +19,7 @@ use crate::cancel::CancelToken;
 use crate::engine::Engine;
 use crate::tools::{self, ToolOutput};
 
-pub const SERVER_NAME: &str = "desktop-ax-mcp";
+pub const SERVER_NAME: &str = "a11y-autopilot";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Protocol revisions this server speaks, newest first. The tools surface used

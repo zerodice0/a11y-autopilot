@@ -1,4 +1,4 @@
-//! `desktop-ax-mcp`: an MCP server that operates desktop applications through
+//! `a11y-autopilot`: an MCP server that operates desktop applications through
 //! accessibility APIs only (macOS AX, Linux AT-SPI2).
 //!
 //! The crate is split into a platform independent engine (plan execution,

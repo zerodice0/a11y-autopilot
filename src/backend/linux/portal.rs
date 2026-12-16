@@ -75,7 +75,7 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
     .map_err(|e| failed(format!("cannot subscribe to portal responses: {e}")))?;
 
     let token = format!(
-        "desktop_ax_mcp_{}_{}",
+        "a11y_autopilot_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

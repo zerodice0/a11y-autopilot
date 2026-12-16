@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal MCP stdio client for desktop-ax-mcp.
+"""Minimal MCP stdio client for a11y-autopilot.
 
 Used by the live verification scripts and handy for ad-hoc calls:
 
@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-DEFAULT_BIN = os.path.join(os.path.dirname(__file__), "..", "target", "debug", "desktop-ax-mcp")
+DEFAULT_BIN = os.path.join(os.path.dirname(__file__), "..", "target", "debug", "a11y-autopilot")
 
 
 class McpError(RuntimeError):
@@ -27,7 +27,7 @@ class McpError(RuntimeError):
 
 class McpClient:
     def __init__(self, binary=None, env=None, stderr=None):
-        binary = binary or os.environ.get("DESKTOP_AX_MCP_BIN") or DEFAULT_BIN
+        binary = binary or os.environ.get("A11Y_AUTOPILOT_BIN") or DEFAULT_BIN
         full_env = dict(os.environ)
         if env:
             full_env.update(env)
@@ -98,7 +98,7 @@ class McpClient:
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "desktop-ax-mcp-scripts", "version": "0"},
+                "clientInfo": {"name": "a11y-autopilot-scripts", "version": "0"},
             },
         )
         self.notify("notifications/initialized")

@@ -9,13 +9,13 @@ use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_desktop-ax-mcp");
+const BIN: &str = env!("CARGO_BIN_EXE_a11y-autopilot");
 
 /// Sends every request, closes stdin and returns the server's replies in order.
 fn converse(requests: &[Value]) -> Vec<Value> {
     let lock_dir = std::env::temp_dir().join(format!("dax-stdio-test-{}", std::process::id()));
     let mut child = Command::new(BIN)
-        .env("DESKTOP_AX_MCP_LOCK_FILE", lock_dir.join("input.lock"))
+        .env("A11Y_AUTOPILOT_LOCK_FILE", lock_dir.join("input.lock"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -67,7 +67,7 @@ fn the_binary_speaks_mcp_over_stdio() {
 
     let init = &reply(&replies, 1)["result"];
     assert_eq!(init["protocolVersion"], "2025-06-18");
-    assert_eq!(init["serverInfo"]["name"], "desktop-ax-mcp");
+    assert_eq!(init["serverInfo"]["name"], "a11y-autopilot");
     assert!(init["capabilities"]["tools"].is_object());
 
     assert_eq!(reply(&replies, 2)["result"], json!({}));
@@ -107,7 +107,7 @@ fn version_and_help_do_not_start_the_server() {
         .output()
         .expect("run --version");
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("desktop-ax-mcp "));
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("a11y-autopilot "));
 
     let help = Command::new(BIN)
         .arg("--help")

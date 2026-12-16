@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live verification of desktop-ax-mcp through its MCP stdio interface.
+"""Live verification of a11y-autopilot through its MCP stdio interface.
 
 Scenarios (all run a whole plan with one desktop_run call):
 
@@ -23,7 +23,7 @@ frontmost app did not change.
 
     scripts/verify_live.py                      # every scenario of this platform
     scripts/verify_live.py --scenario calculator
-    scripts/verify_live.py --bin target/release/desktop-ax-mcp --json results.json
+    scripts/verify_live.py --bin target/release/a11y-autopilot --json results.json
 
 The frontmost app check compares the app in front before and after a scenario.
 It also fails when the person at the keyboard switches apps meanwhile.
@@ -50,7 +50,7 @@ from mcp_client import McpClient  # noqa: E402
 
 IS_MAC = platform.system() == "Darwin"
 FIXTURE_TITLE = "AX Checkbox Fixture"
-FIXTURE_BUNDLE_ID = "dev.desktop-ax-mcp.fixture"
+FIXTURE_BUNDLE_ID = "dev.a11y-autopilot.fixture"
 KEY_Z = "6"  # virtual keycode of the letter z (macOS ANSI layout)
 
 
@@ -527,7 +527,7 @@ class Report:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--bin", help="server binary (default: target/debug/desktop-ax-mcp)")
+    parser.add_argument("--bin", help="server binary (default: target/debug/a11y-autopilot)")
     parser.add_argument("--scenario", action="append", choices=["calculator", "checkboxes", "extras", "guard"])
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")

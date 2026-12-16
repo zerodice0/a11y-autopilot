@@ -21,7 +21,7 @@ pub type PlatformBackend = linux::LinuxBackend;
 pub type PlatformBackend = macos::MacBackend;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("desktop-ax-mcp supports macOS and Linux only");
+compile_error!("a11y-autopilot supports macOS and Linux only");
 
 /// A running application that can own windows.
 #[derive(Clone, Debug, PartialEq, Eq)]

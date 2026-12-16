@@ -1,17 +1,19 @@
 [package]
-name = "desktop-ax-mcp"
+name = "a11y-autopilot"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 description = "MCP server that drives desktop apps through accessibility APIs (macOS AX, Linux AT-SPI2)"
+license = "MIT"
+repository = "https://github.com/zerodice0/a11y-autopilot"
 publish = false
 
 [lib]
-name = "desktop_ax_mcp"
+name = "a11y_autopilot"
 path = "src/lib.rs"
 
 [[bin]]
-name = "desktop-ax-mcp"
+name = "a11y-autopilot"
 path = "src/main.rs"
 
 [dependencies]

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use a11y_autopilot::backend::PlatformBackend;
+use a11y_autopilot::banner;
 use a11y_autopilot::browser;
 use a11y_autopilot::engine::{Engine, EngineConfig};
 use a11y_autopilot::mcp;
@@ -11,7 +12,7 @@ use a11y_autopilot::setup::{self, Command};
 const USAGE: &str =
     "a11y-autopilot: MCP server (stdio) that drives desktop apps through accessibility APIs.
 
-Usage: a11y-autopilot [install | uninstall | status | native-host | --help | --version]
+Usage: a11y-autopilot [install | uninstall | status | native-host | banner | --help | --version]
 
 Without arguments the server speaks MCP (JSON-RPC 2.0, one message per line) on
 stdin/stdout. Register it in an MCP client as a stdio server; see README.md.
@@ -27,6 +28,9 @@ Commands:
   native-host The browser relay: the process Chrome starts for the a11y-autopilot extension.
               Chrome runs it; there is no need to run it by hand. install and uninstall also
               register and remove it with Chrome (the native messaging host manifest).
+  banner      Internal: the server starts this to show the takeover banner on every screen
+              while a plan sends real keyboard and pointer input. It runs until its stdin
+              closes. Not meant to be started by hand.
 
 Environment:
   A11Y_AUTOPILOT_LOCK_FILE            input lock path (default ~/.cache/a11y-autopilot/input.lock)
@@ -57,6 +61,7 @@ fn main() -> ExitCode {
         Some("install") => Some(Command::Install),
         Some("uninstall") => Some(Command::Uninstall),
         Some("status") => Some(Command::Status),
+        Some(banner::SUBCOMMAND) => return banner::run_child(),
         Some(other) => {
             eprintln!("unknown argument '{other}'\n\n{USAGE}");
             return ExitCode::from(2);

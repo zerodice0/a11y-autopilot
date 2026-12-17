@@ -9,9 +9,14 @@ use serde_json::{Map, Value};
 
 use super::refs::parse_ref;
 use crate::backend::ValueArg;
+use crate::keys::KeyCombo;
 
 /// Upper bound for a single `wait`, to keep the input lock from being held forever.
 pub const MAX_WAIT_MS: u64 = 60_000;
+
+/// Upper bound for the text of a single `type` step, to keep the user's keyboard
+/// from being taken over for minutes.
+pub const MAX_TYPE_CHARS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -115,6 +120,19 @@ pub enum Op {
         expect: Expect,
         timeout_ms: Option<u64>,
     },
+    /// Takeover: left click in the middle of the target's frame.
+    Click,
+    /// Takeover: press a key combination.
+    Key(KeyCombo),
+    /// Takeover: type text with keyboard events.
+    Type(String),
+}
+
+impl Op {
+    /// Whether the step sends real pointer or keyboard events (takeover).
+    pub fn needs_takeover(&self) -> bool {
+        matches!(self, Op::Click | Op::Key(_) | Op::Type(_))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +151,9 @@ impl Step {
             Op::InsertText(_) => "insertText",
             Op::Focus => "focus",
             Op::Sleep(_) | Op::Until { .. } => "wait",
+            Op::Click => "click",
+            Op::Key(_) => "key",
+            Op::Type(_) => "type",
         }
     }
 }
@@ -160,6 +181,15 @@ pub struct RunArgs {
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
+}
+
+impl RunArgs {
+    /// Whether any step sends real pointer or keyboard events.
+    pub fn uses_takeover(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.steps.iter().any(|s| s.op.needs_takeover()))
+    }
 }
 
 fn as_ms(v: &Value, path: &str) -> Result<u64, String> {
@@ -274,14 +304,104 @@ pub fn parse_expect(v: &Value, path: &str) -> Result<Expect, String> {
     Ok(Expect { target, cond })
 }
 
+/// The step may send real pointer and keyboard events only when it says so.
+fn require_takeover(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
+    match obj.get("takeover") {
+        Some(Value::Bool(true)) => Ok(()),
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Err(format!(
+            "{path}.takeover: {op} sends real mouse/keyboard events and takes over the user's pointer and keyboard; set \"takeover\": true to allow it (use press, setValue, insertText or focus when accessibility can do the job)"
+        )),
+        Some(_) => Err(format!("{path}.takeover: expected a boolean")),
+    }
+}
+
+/// Steps that work through accessibility have no use for `takeover: true`.
+fn reject_takeover(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
+    match obj.get("takeover") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(format!(
+            "{path}.takeover: only click, key and type take over the pointer and keyboard; {op} works through accessibility"
+        )),
+        Some(_) => Err(format!("{path}.takeover: expected a boolean")),
+    }
+}
+
+/// `key` and `type` go to whatever has the keyboard focus; a target would only
+/// suggest that they act on it.
+fn reject_target(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
+    let has_target = parse_target(obj, path)?.is_some();
+    if has_target {
+        return Err(format!(
+            "{path}: {op} goes to whatever has the keyboard focus and takes no target; use a focus or click step on the element first"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_step(v: &Value, path: &str) -> Result<Step, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{path}: expected an object"))?;
     let op = obj.get("op").and_then(Value::as_str).ok_or_else(|| {
-        format!("{path}.op: required (press, perform, setValue, insertText, focus, wait)")
+        format!(
+            "{path}.op: required (press, perform, setValue, insertText, focus, wait, click, key, type)"
+        )
     })?;
-    match op.to_lowercase().as_str() {
+    let op_lower = op.to_lowercase();
+    if !matches!(op_lower.as_str(), "click" | "key" | "type") {
+        reject_takeover(obj, path, op)?;
+    }
+    match op_lower.as_str() {
+        "click" => {
+            require_takeover(obj, path, "click")?;
+            Ok(Step {
+                op: Op::Click,
+                target: Some(require_target(obj, path)?),
+            })
+        }
+        "key" => {
+            require_takeover(obj, path, "key")?;
+            reject_target(obj, path, "key")?;
+            let text = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{path}.key: required string such as \"return\" or \"cmd+shift+g\""))?;
+            let combo =
+                KeyCombo::parse(text).map_err(|e| format!("{path}.key: {e}"))?;
+            Ok(Step {
+                op: Op::Key(combo),
+                target: None,
+            })
+        }
+        "type" => {
+            require_takeover(obj, path, "type")?;
+            reject_target(obj, path, "type")?;
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{path}.text: required string"))?;
+            if text.is_empty() {
+                return Err(format!("{path}.text: must not be empty"));
+            }
+            if text.chars().count() > MAX_TYPE_CHARS {
+                return Err(format!(
+                    "{path}.text: at most {MAX_TYPE_CHARS} characters per type step"
+                ));
+            }
+            if let Some(c) = text
+                .chars()
+                .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            {
+                return Err(format!(
+                    "{path}.text: control character U+{:04X} cannot be typed (only newline and tab can)",
+                    c as u32
+                ));
+            }
+            Ok(Step {
+                op: Op::Type(text.to_string()),
+                target: None,
+            })
+        }
         "press" => Ok(Step {
             op: Op::Press,
             target: Some(require_target(obj, path)?),
@@ -347,7 +467,7 @@ fn parse_step(v: &Value, path: &str) -> Result<Step, String> {
             })
         }
         other => Err(format!(
-            "{path}.op: unknown op '{other}' (expected press, perform, setValue, insertText, focus, wait)"
+            "{path}.op: unknown op '{other}' (expected press, perform, setValue, insertText, focus, wait, click, key, type)"
         )),
     }
 }
@@ -484,7 +604,7 @@ mod tests {
     #[test]
     fn errors_name_the_offending_path() {
         let e = parse_run_args(
-            &json!({"window": "w1", "items": [{"steps": [{"op": "click", "target": "e1"}]}]}),
+            &json!({"window": "w1", "items": [{"steps": [{"op": "jump", "target": "e1"}]}]}),
         )
         .unwrap_err();
         assert!(e.contains("items[0].steps[0].op"), "{e}");
@@ -545,5 +665,116 @@ mod tests {
         ]}]}))
         .unwrap_err();
         assert!(e.contains("either ref or role/name"), "{e}");
+    }
+
+    fn one_step(step: Value) -> Result<RunArgs, String> {
+        parse_run_args(&json!({"window": "w1", "items": [{"steps": [step]}]}))
+    }
+
+    #[test]
+    fn synthetic_steps_are_refused_without_takeover_true() {
+        for step in [
+            json!({"op": "click", "target": {"role": "button", "name": "OK"}}),
+            json!({"op": "key", "key": "return"}),
+            json!({"op": "type", "text": "hi"}),
+        ] {
+            for takeover in [None, Some(json!(false)), Some(Value::Null)] {
+                let mut step = step.clone();
+                if let Some(t) = takeover {
+                    step["takeover"] = t;
+                }
+                let e = one_step(step.clone()).unwrap_err();
+                assert!(e.contains("items[0].steps[0].takeover"), "{step}: {e}");
+                assert!(e.contains("\"takeover\": true"), "{e}");
+            }
+            let mut step = step;
+            step["takeover"] = json!("true");
+            let e = one_step(step).unwrap_err();
+            assert!(e.contains("expected a boolean"), "{e}");
+        }
+    }
+
+    #[test]
+    fn synthetic_steps_parse_with_takeover_true() {
+        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
+            {"op": "click", "target": {"role": "button", "name": "OK"}, "takeover": true},
+            {"op": "click", "ref": "e7", "takeover": true},
+            {"op": "key", "key": "cmd+shift+g", "takeover": true},
+            {"op": "type", "text": "한글 abc\n", "takeover": true},
+        ]}]}))
+        .unwrap();
+        let steps = &args.items[0].steps;
+        assert!(matches!(steps[0].op, Op::Click));
+        assert_eq!(
+            steps[0].target,
+            Some(Target::Query {
+                role: Some("button".into()),
+                name: Some("OK".into())
+            })
+        );
+        assert_eq!(steps[1].target, Some(Target::Ref(7)));
+        assert!(matches!(&steps[2].op, Op::Key(c) if c.to_string() == "cmd+shift+g"));
+        assert!(steps[2].target.is_none());
+        assert!(matches!(&steps[3].op, Op::Type(t) if t == "한글 abc\n"));
+        assert_eq!(
+            steps.iter().map(Step::op_name).collect::<Vec<_>>(),
+            ["click", "click", "key", "type"]
+        );
+        assert!(args.uses_takeover());
+    }
+
+    #[test]
+    fn takeover_is_only_for_synthetic_steps() {
+        for step in [
+            json!({"op": "press", "target": "e1", "takeover": true}),
+            json!({"op": "wait", "ms": 5, "takeover": true}),
+            json!({"op": "focus", "target": "e1", "takeover": true}),
+        ] {
+            let e = one_step(step.clone()).unwrap_err();
+            assert!(e.contains("only click, key and type"), "{step}: {e}");
+        }
+        // false is the same as absent.
+        let args = one_step(json!({"op": "press", "target": "e1", "takeover": false})).unwrap();
+        assert!(!args.uses_takeover());
+        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
+            {"op": "press", "target": "e1"}, {"op": "wait", "ms": 1}]}]}))
+        .unwrap();
+        assert!(!args.uses_takeover());
+    }
+
+    #[test]
+    fn key_and_type_take_no_target_and_need_their_text() {
+        for step in [
+            json!({"op": "key", "key": "return", "target": "e1", "takeover": true}),
+            json!({"op": "type", "text": "x", "role": "textfield", "takeover": true}),
+        ] {
+            let e = one_step(step.clone()).unwrap_err();
+            assert!(e.contains("takes no target"), "{step}: {e}");
+        }
+        let e = one_step(json!({"op": "key", "takeover": true})).unwrap_err();
+        assert!(e.contains("items[0].steps[0].key"), "{e}");
+        let e = one_step(json!({"op": "key", "key": "hyper+a", "takeover": true})).unwrap_err();
+        assert!(
+            e.contains("items[0].steps[0].key") && e.contains("not a modifier"),
+            "{e}"
+        );
+        let e = one_step(json!({"op": "type", "takeover": true})).unwrap_err();
+        assert!(e.contains("items[0].steps[0].text"), "{e}");
+        let e = one_step(json!({"op": "click", "takeover": true})).unwrap_err();
+        assert!(e.contains("target is required"), "{e}");
+    }
+
+    #[test]
+    fn typed_text_is_bounded_and_printable() {
+        let e = one_step(json!({"op": "type", "text": "", "takeover": true})).unwrap_err();
+        assert!(e.contains("must not be empty"), "{e}");
+        let long = "a".repeat(MAX_TYPE_CHARS + 1);
+        let e = one_step(json!({"op": "type", "text": long, "takeover": true})).unwrap_err();
+        assert!(e.contains("at most"), "{e}");
+        let exact = "a".repeat(MAX_TYPE_CHARS);
+        assert!(one_step(json!({"op": "type", "text": exact, "takeover": true})).is_ok());
+        let e = one_step(json!({"op": "type", "text": "a\u{1b}b", "takeover": true})).unwrap_err();
+        assert!(e.contains("U+001B"), "{e}");
+        assert!(one_step(json!({"op": "type", "text": "a\tb\nc", "takeover": true})).is_ok());
     }
 }

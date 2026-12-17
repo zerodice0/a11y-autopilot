@@ -334,6 +334,7 @@ mod tests {
 
     #[test]
     fn a_dead_socket_file_is_unavailable() {
+        let _children = crate::banner::child_process_guard();
         let path = temp_socket("dead");
         drop(UnixListener::bind(&path).unwrap());
         let err = Client::new(&path)

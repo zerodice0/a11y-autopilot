@@ -9,7 +9,7 @@ use serde_json::json;
 use super::plan::parse_run_args;
 use super::*;
 use crate::backend::fake::{FakeBackend, FakeEl, FakeState};
-use crate::backend::{AppInfo, Check, Interruption};
+use crate::backend::{AppInfo, Check, Interruption, Rect};
 use crate::cancel::CancelToken;
 use crate::lock::InputLock;
 
@@ -989,4 +989,609 @@ fn run_by_app_refuses_hidden_apps() {
         assert_eq!(err.code, "forbidden_app", "{app}");
     }
     assert!(e.backend.log().is_empty());
+}
+
+// --- takeover: click, key and type --------------------------------------------------------
+
+fn calc_with_frames(fake: &FakeBackend) -> Calc {
+    let c = calc(fake);
+    fake.with(|s| {
+        s.nodes[c.plus].frame = Some(Rect::new(100.0, 100.0, 40.0, 20.0));
+        s.nodes[c.other].frame = Some(Rect::new(200.0, 100.0, 40.0, 20.0));
+    });
+    c
+}
+
+fn click_plus() -> serde_json::Value {
+    json!({"op": "click", "target": {"role": "button", "name": "plus"}, "takeover": true})
+}
+
+fn failure_reasons(r: &RunReport) -> Vec<(String, String)> {
+    r.failures
+        .iter()
+        .map(|f| (f.id.to_string(), f.reason.clone()))
+        .collect()
+}
+
+#[test]
+fn a_takeover_starts_with_the_first_synthetic_step_and_ends_once_with_the_run() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-once");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "a", "steps": [{"op": "wait", "ms": 1}, click_plus()]},
+            {"id": "b", "steps": [{"op": "type", "text": "한글 abc", "takeover": true}]},
+            {"id": "c", "steps": [{"op": "key", "key": "Cmd+Shift+G", "takeover": true},
+                                  {"op": "key", "key": "escape", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!((r.done, r.total), (3, 3), "{:?}", r.failures);
+    assert_eq!(
+        e.backend.takeover_events(),
+        [
+            "banner:start",
+            "activate:Calculator",
+            "banner:stop",
+            "restore:front",
+            "restore:cursor"
+        ]
+    );
+    assert_eq!(
+        e.backend.inputs(),
+        [
+            "click:120,110",
+            "type:한글 abc",
+            "key:cmd+shift+g",
+            "key:escape"
+        ]
+    );
+    assert!(r.warnings.is_empty());
+}
+
+#[test]
+fn a_run_without_synthetic_steps_never_touches_the_pointer_or_the_banner() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "takeover-none");
+    let w = first_window(&e);
+    let r = run(&e, press_plus_plan(json!({ "window": w })));
+    assert_eq!(r.done, 1);
+    assert!(e.backend.takeover_events().is_empty());
+    assert!(e.backend.inputs().is_empty());
+}
+
+#[test]
+fn a_synthetic_step_without_takeover_true_runs_nothing() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-flag");
+    let w = first_window(&e);
+    let out = crate::tools::call(
+        &e,
+        "desktop_run",
+        &json!({"window": w, "items": [
+            {"steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]},
+            {"steps": [{"op": "click", "target": {"role": "button", "name": "plus"}}]}]}),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(out.is_error);
+    let v = out.structured.unwrap();
+    assert_eq!(v["error"], "invalid_arguments");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("items[1].steps[0].takeover"),
+        "{}",
+        v["message"]
+    );
+    // The whole plan is refused: not even the first, harmless item ran.
+    assert!(e.backend.log().is_empty());
+    assert!(e.backend.inputs().is_empty());
+    assert!(e.backend.takeover_events().is_empty());
+}
+
+#[test]
+fn typed_text_goes_out_in_short_pieces_in_order() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-chunks");
+    let w = first_window(&e);
+    let text = "가나다라마바사아자차카타파하 ABCDEFGHIJKLMNOPQRSTUVWXYZ 😀 end";
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [{"op": "type", "text": text, "takeover": true}]}]}),
+    );
+    assert_eq!(r.done, 1, "{:?}", r.failures);
+    let pieces: Vec<String> = e
+        .backend
+        .inputs()
+        .iter()
+        .map(|i| i.strip_prefix("type:").expect("only typing").to_string())
+        .collect();
+    assert!(pieces.len() >= 3, "{pieces:?}");
+    assert!(pieces
+        .iter()
+        .all(|p| p.chars().count() <= super::run::TYPE_CHUNK_CHARS));
+    assert_eq!(pieces.concat(), text, "no character lost or split");
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:start")), 1);
+}
+
+#[test]
+fn the_takeover_ends_when_an_item_fails_or_the_plan_has_more_failures() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-fail");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "ok", "steps": [{"op": "key", "key": "return", "takeover": true}]},
+            {"id": "missing", "steps": [{"op": "click", "target": {"role": "button", "name": "nope"}, "takeover": true}]},
+            {"id": "ok2", "steps": [{"op": "key", "key": "tab", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(
+        failure_reasons(&r),
+        [("\"missing\"".to_string(), "not_found".to_string())]
+    );
+    assert_eq!(e.backend.inputs(), ["key:return", "key:tab"]);
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:start")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:cursor")), 1);
+}
+
+#[test]
+fn stop_on_mismatch_still_ends_the_takeover() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-mismatch");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "stopOnMismatch": true, "settleMs": 10, "items": [
+            {"id": "first", "steps": [{"op": "key", "key": "return", "takeover": true}],
+             "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "never"}},
+            {"id": "second", "steps": [{"op": "key", "key": "tab", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.failures.len(), 1);
+    assert_eq!(e.backend.inputs(), ["key:return"]);
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+}
+
+#[test]
+fn the_takeover_ends_when_the_user_stops_the_run() {
+    for (interruption, expected) in [
+        (Interruption::UserAbort, StopReason::UserAbort),
+        (Interruption::UserIntervened, StopReason::UserIntervened),
+    ] {
+        let fake = FakeBackend::new();
+        calc_with_frames(&fake);
+        fake.script_guard(3, interruption);
+        let e = engine(fake, "takeover-user");
+        let w = first_window(&e);
+        let steps: Vec<_> = (0..6)
+            .map(|_| json!({"op": "key", "key": "tab", "takeover": true}))
+            .collect();
+        let r = run(
+            &e,
+            json!({"window": w, "items": [{"id": "x", "steps": steps}]}),
+        );
+        assert_eq!(r.stopped.as_ref().unwrap().reason, expected);
+        assert_eq!(
+            e.backend.inputs().len(),
+            3,
+            "three keys went out before the stop"
+        );
+        assert_eq!(
+            e.backend.takeover_events(),
+            [
+                "banner:start",
+                "activate:Calculator",
+                "banner:stop",
+                "restore:front",
+                "restore:cursor"
+            ],
+            "{expected:?}"
+        );
+    }
+}
+
+#[test]
+fn typing_stops_between_pieces_when_the_user_stops_the_run() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.script_guard(2, Interruption::UserAbort);
+    let e = engine(fake, "takeover-type-abort");
+    let w = first_window(&e);
+    let text = "x".repeat(100);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "t", "steps": [{"op": "type", "text": text, "takeover": true}]}]}),
+    );
+    assert_eq!(r.stopped.as_ref().unwrap().reason, StopReason::UserAbort);
+    assert_eq!(
+        e.backend.inputs().len(),
+        2,
+        "the stop came between pieces, not after the whole text"
+    );
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+}
+
+#[test]
+fn the_takeover_ends_when_the_request_is_cancelled() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let token = CancelToken::new();
+    let hook_token = token.clone();
+    fake.with(|s| {
+        s.takeover.on_input = Some(Box::new(move |input: &str| {
+            if input.starts_with("key:") {
+                hook_token.cancel();
+            }
+        }))
+    });
+    let e = engine(fake, "takeover-cancel");
+    let w = first_window(&e);
+    let steps: Vec<_> = (0..4)
+        .map(|_| json!({"op": "key", "key": "tab", "takeover": true}))
+        .collect();
+    let args =
+        parse_run_args(&json!({"window": w, "items": [{"id": "x", "steps": steps}]})).unwrap();
+    let r = e.run(&args, &token).unwrap();
+    assert_eq!(r.stopped.as_ref().unwrap().reason, StopReason::Cancelled);
+    assert_eq!(
+        e.backend.inputs().len(),
+        1,
+        "nothing is sent after the cancel"
+    );
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:cursor")), 1);
+}
+
+#[test]
+fn secure_input_refuses_every_synthetic_step_before_anything_is_shown() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| s.takeover.secure_input = true);
+    let e = engine(fake, "takeover-secure-input");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "click", "steps": [click_plus()]},
+            {"id": "key", "steps": [{"op": "key", "key": "return", "takeover": true}]},
+            {"id": "type", "steps": [{"op": "type", "text": "x", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.done, 0);
+    assert!(
+        r.failures.iter().all(|f| f.reason == "secure_input"),
+        "{:?}",
+        r.failures
+    );
+    assert_eq!(r.failures.len(), 3);
+    assert!(e.backend.inputs().is_empty());
+    assert!(
+        e.backend.takeover_events().is_empty(),
+        "no banner and no change of the app in front: {:?}",
+        e.backend.takeover_events()
+    );
+}
+
+#[test]
+fn secure_input_that_starts_during_the_run_stops_further_input() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    // A password field takes focus somewhere after the first key went out.
+    fake.with(|s| s.takeover.secure_input_after = Some(1));
+    let e = engine(fake, "takeover-secure-later");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "one", "steps": [{"op": "key", "key": "a", "takeover": true}]},
+            {"id": "two", "steps": [{"op": "key", "key": "b", "takeover": true}]},
+            {"id": "three", "steps": [{"op": "type", "text": "c", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.done, 1);
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"two\"".to_string(), "secure_input".to_string()),
+            ("\"three\"".to_string(), "secure_input".to_string())
+        ]
+    );
+    assert_eq!(e.backend.inputs(), ["key:a"]);
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+    assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+}
+
+#[test]
+fn a_focused_password_field_refuses_keys_and_text_but_not_clicks() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| s.takeover.focused_secure = true);
+    let e = engine(fake, "takeover-password");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "click", "steps": [click_plus()]},
+            {"id": "key", "steps": [{"op": "key", "key": "return", "takeover": true}]},
+            {"id": "type", "steps": [{"op": "type", "text": "hunter2", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.done, 1);
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"key\"".to_string(), "secure_field".to_string()),
+            ("\"type\"".to_string(), "secure_field".to_string())
+        ]
+    );
+    assert_eq!(e.backend.inputs(), ["click:120,110"]);
+}
+
+#[test]
+fn another_app_in_front_stops_input_from_going_astray() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| s.takeover.frontmost_other = true);
+    let e = engine(fake, "takeover-focus");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "click", "steps": [click_plus()]},
+            {"id": "type", "steps": [{"op": "type", "text": "x", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"click\"".to_string(), "focus_lost".to_string()),
+            ("\"type\"".to_string(), "focus_lost".to_string())
+        ]
+    );
+    assert!(e.backend.inputs().is_empty());
+}
+
+#[test]
+fn without_a_banner_nothing_is_sent_and_the_failure_is_not_retried() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| s.takeover.banner_error = Some("no window server".into()));
+    let e = engine(fake, "takeover-banner");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "click", "steps": [click_plus()]},
+            {"id": "key", "steps": [{"op": "key", "key": "return", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.done, 0);
+    assert!(
+        r.failures.iter().all(|f| f.reason == "banner_failed"),
+        "{:?}",
+        r.failures
+    );
+    assert!(r.failures[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("no window server"));
+    assert!(e.backend.inputs().is_empty());
+    assert!(
+        e.backend.takeover_events().is_empty(),
+        "the app in front was not touched: {:?}",
+        e.backend.takeover_events()
+    );
+}
+
+#[test]
+fn elements_that_are_not_on_a_screen_are_not_clicked() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[c.plus].frame = Some(Rect::new(5000.0, 100.0, 40.0, 20.0)); // off every screen
+        s.nodes[c.other].frame = None; // not shown at all
+        let g = s.nodes[c.window].children[0];
+        let empty = s.add_button(g, "empty");
+        s.nodes[empty].frame = Some(Rect::new(10.0, 10.0, 0.0, 0.0));
+        let ok = s.add_button(g, "fine");
+        s.nodes[ok].frame = Some(Rect::new(10.0, 10.0, 10.0, 10.0));
+    });
+    let e = engine(fake, "takeover-offscreen");
+    let w = first_window(&e);
+    let click = |name: &str| json!({"op": "click", "target": {"role": "button", "name": name}, "takeover": true});
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "off", "steps": [click("plus")]},
+            {"id": "hidden", "steps": [click("other")]},
+            {"id": "empty", "steps": [click("empty")]},
+            {"id": "fine", "steps": [click("fine")]},
+        ]}),
+    );
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"off\"".to_string(), "offscreen".to_string()),
+            ("\"hidden\"".to_string(), "offscreen".to_string()),
+            ("\"empty\"".to_string(), "offscreen".to_string()),
+        ]
+    );
+    assert_eq!(
+        e.backend.inputs(),
+        ["click:15,15"],
+        "only the visible element was clicked"
+    );
+    assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
+}
+
+#[test]
+fn disabled_and_changed_targets_are_not_clicked() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    let e = engine(fake, "takeover-click-checks");
+    let w = first_window(&e);
+    let tree = e.observe(&w, None, false).unwrap();
+    let plus_ref = ref_of(&tree, "button \"plus\"");
+    e.backend.with(|s| {
+        s.nodes[c.plus].name = Some("renamed".into());
+        s.nodes[c.other].disabled = true;
+    });
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "stale", "steps": [{"op": "click", "target": plus_ref, "takeover": true}]},
+            {"id": "disabled", "steps": [{"op": "click", "target": {"role": "button", "name": "other"}, "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"stale\"".to_string(), "stale_ref".to_string()),
+            ("\"disabled\"".to_string(), "disabled".to_string())
+        ]
+    );
+    assert!(e.backend.inputs().is_empty());
+    assert!(
+        e.backend.takeover_events().is_empty(),
+        "a click that cannot go out does not start a takeover"
+    );
+}
+
+#[test]
+fn a_plan_that_needs_synthetic_input_is_refused_when_the_session_cannot_send_it() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    make_counter(&fake, &c);
+    fake.with(|s| s.takeover.unavailable = Some("a Wayland session".into()));
+    let e = engine(fake, "takeover-unavailable");
+    let w = first_window(&e);
+    let args = parse_run_args(&json!({"window": w, "items": [
+        {"id": "harmless", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]},
+        {"id": "needs-input", "steps": [click_plus()]},
+    ]}))
+    .unwrap();
+    let err = e.run(&args, &CancelToken::new()).unwrap_err();
+    assert_eq!(err.code, "takeover_unavailable");
+    assert!(err.message.contains("Wayland"), "{}", err.message);
+    assert!(
+        e.backend.log().is_empty(),
+        "not even the harmless item ran: {:?}",
+        e.backend.log()
+    );
+    assert!(e.backend.takeover_events().is_empty());
+
+    // A plan that works through accessibility only is not affected.
+    let r = run(&e, press_plus_plan(json!({ "window": w })));
+    assert_eq!(r.done, 1);
+}
+
+#[test]
+fn the_input_lock_is_held_until_the_takeover_has_ended() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let e = engine(fake, "takeover-lock");
+    let w = first_window(&e);
+    let lock_path = e.cfg.lock_path.clone();
+    e.backend.with(|s| s.takeover.lock_probe = Some(lock_path));
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [{"op": "key", "key": "return", "takeover": true}]}]}),
+    );
+    assert_eq!(r.done, 1);
+    assert_eq!(
+        e.backend.with(|s| s.takeover.lock_held_at_end),
+        Some(true),
+        "other servers must not start while the app in front and the pointer are being restored"
+    );
+    let probe = InputLock::new(e.cfg.lock_path.clone());
+    assert!(
+        probe.acquire(Duration::from_millis(50), || false).is_ok(),
+        "released afterwards"
+    );
+}
+
+#[test]
+fn a_forbidden_app_is_not_taken_over() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.add_app_window(
+        "1Password",
+        Some("com.1password.1password"),
+        "1Password",
+        "Vault",
+    );
+    let e = engine(fake, "takeover-forbidden");
+    for app in ["1Password", "com.1password.1password"] {
+        let args = parse_run_args(&json!({"app": app, "items": [
+            {"steps": [{"op": "type", "text": "x", "takeover": true}]}]}))
+        .unwrap();
+        let err = e.run(&args, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.code, "forbidden_app", "{app}");
+    }
+    assert!(e.backend.inputs().is_empty());
+    assert!(e.backend.takeover_events().is_empty());
+}
+
+#[test]
+fn press_without_a_default_action_fails_and_points_to_a_real_click() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    // A web-like element: not disabled, shown, but accessibility offers no press.
+    fake.with(|s| {
+        let g = s.nodes[c.window].children[0];
+        let link = s.add_node(Some(g), "link", Some("Docs"));
+        s.nodes[link].actions = vec!["showmenu".into()];
+    });
+    let e = engine(fake, "press-unsupported");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "p", "steps": [
+            {"op": "press", "target": {"role": "link", "name": "Docs"}}]}]}),
+    );
+    assert_eq!(r.done, 0);
+    let f = &r.failures[0];
+    assert_eq!(f.reason, "action_unsupported");
+    let detail = f.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("showmenu"),
+        "the available actions are listed: {detail}"
+    );
+    assert!(detail.contains("nothing was sent"), "{detail}");
+    assert!(
+        detail.contains("click") && detail.contains("\"takeover\": true"),
+        "{detail}"
+    );
+    assert!(e.backend.log().is_empty(), "nothing was sent");
+
+    // A named action that does not exist does not get the click hint.
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "n", "steps": [
+            {"op": "perform", "target": {"role": "link", "name": "Docs"}, "action": "nope"}]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "action_unsupported");
+    assert!(!r.failures[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("takeover"));
 }

@@ -9,6 +9,7 @@ omp 내장 `computer` 기능은 입력 호출 하나마다 0.5초 안팎의 고�
 - 모든 조작은 접근성 API의 action, value, text 인터페이스로만 합니다. CGEvent, XTEST, libei 같은 합성 키보드·포인터 입력은 쓰지 않습니다.
 - 대상 앱이 맨 앞에 있을 필요가 없으며, 사용자의 맨 앞 앱과 포인터를 건드리지 않습니다.
 - 공통 엔진(계획 실행, 조건 대기, 안전 정책, 잠금, ref 관리)과 플랫폼 백엔드 trait을 분리했습니다. 새 플랫폼은 `Backend` trait을 구현하면 추가할 수 있습니다.
+- 사용자의 실제 Chrome 탭은 이 저장소의 Chrome 확장을 거쳐 `browser_*` 도구로 조작합니다. 데스크톱 도구와 같은 방식으로 계획 전체를 서버 안에서 실행합니다(아래 「브라우저 릴레이」).
 
 ## 빌드와 실행
 
@@ -21,6 +22,8 @@ cargo clippy --all-targets -- -D warnings
 `Cargo.toml`에는 `rust-version = "1.85"`를 선언했습니다. 실제로 빌드하고 시험한 도구 모음은 macOS의 Rust 1.100과 Linux의 Rust 1.99입니다.
 
 서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 권한을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다.
+
+Chrome은 확장의 네이티브 호스트로 이 바이너리를 `a11y-autopilot chrome-extension://<확장 id>/`처럼 실행합니다. 이때는 MCP 서버가 아니라 브라우저 릴레이 호스트로 동작합니다(`native-host [origin]`으로도 실행할 수 있습니다. 아래 「브라우저 릴레이」).
 
 사용 순서는 다음과 같습니다.
 
@@ -237,6 +240,8 @@ a11y-autopilot uninstall   # install이 만든 것을 모두 지웁니다. 이�
 - 데스크톱 항목 `~/.local/share/applications/io.github.zerodice0.A11yAutopilot.desktop`입니다. `$XDG_DATA_HOME`이 있으면 그 아래 `applications`에 만듭니다. 사용자에게 보이지 않는 항목(`NoDisplay=true`)이며, `Exec`는 `install`을 실행한 파일의 절대 경로입니다.
 - 포털 권한 저장소(`org.freedesktop.impl.portal.PermissionStore`)의 `screenshot` 표 안 `screenshot` 항목에, 앱 ID `io.github.zerodice0.A11yAutopilot`의 값 `yes`입니다.
 
+이 두 가지는 스크린샷 권한을 위한 것입니다. 같은 명령이 Chrome 확장용 호스트 매니페스트도 다루며, 그 부분은 두 플랫폼에서 같습니다(아래 「브라우저 릴레이」).
+
 서버는 스크린샷을 요청하기 전에 같은 D-Bus 연결에서 `org.freedesktop.host.portal.Registry.Register`로 이 앱 ID를 포털에 밝힙니다. 포털은 앱 ID와 같은 이름의 데스크톱 항목을 찾고, 그 항목의 `Exec` 프로그램이 있어야 등록을 받아 줍니다. 등록된 앱 ID의 권한은 권한 저장소에서 찾습니다. `install`이 끝나면 포털에 직접 등록해 보고 결과를 보여 줍니다.
 
 **왜 필요한가**: 앱 ID를 밝히지 않은 프로세스는 포털에게 신원 불명의 프로그램입니다. 이런 프로그램이 비대화형으로 스크린샷을 요청하면 최신 xdg-desktop-portal은 사용자에게 접근 확인 창을 띄우도록 데스크톱 백엔드에 요청합니다. MCP 클라이언트가 서버를 부릴 때는 그 창에 답하는 사람이 없어서 15초 시간 제한에 걸립니다. 확인 창이 열려 있는 동안에는 포털이 다른 호출에도 답하지 않으므로, 한 번의 시도가 포털을 멈추게 만들기도 합니다. 그렇다고 빈 앱 ID(앱 ID를 밝히지 않은 요청)에 권한을 줄 수는 없습니다. 그 권한은 앱 ID를 밝히지 않는 모든 프로그램에 열리기 때문입니다. 그래서 서버에 고정 앱 ID를 주고, 그 ID에만 권한을 기록합니다.
@@ -247,7 +252,182 @@ a11y-autopilot uninstall   # install이 만든 것을 모두 지웁니다. 이�
 
 ### macOS: `status`로 물려받은 권한을 확인합니다
 
-macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자가 시스템 설정에서만 줄 수 있습니다. 그래서 `install`과 `status`는 같은 일을 합니다. 이 프로세스가 물려받은 권한(손쉬운 사용, 화면 및 시스템 오디오 녹화, 입력 모니터링)을 확인해서 보여 주고, 없는 권한은 시스템 설정에서 어느 앱에 줘야 하는지 안내합니다. 권한을 요청하는 창은 띄우지 않으며, 하나라도 없으면 종료 코드가 1입니다. `uninstall`은 지울 것이 없습니다.
+macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자가 시스템 설정에서만 줄 수 있습니다. 그래서 권한에 관해서는 `install`과 `status`가 같은 일을 합니다. 이 프로세스가 물려받은 권한(손쉬운 사용, 화면 및 시스템 오디오 녹화, 입력 모니터링)을 확인해서 보여 주고, 없는 권한은 시스템 설정에서 어느 앱에 줘야 하는지 안내합니다. 권한을 요청하는 창은 띄우지 않으며, 하나라도 없으면 종료 코드가 1입니다. `uninstall`은 권한에 관해 지울 것이 없습니다. Chrome 확장용 호스트 매니페스트는 별도로 다룹니다(아래 「브라우저 릴레이」).
+
+## 브라우저 릴레이 (Chrome 확장)
+
+사용자가 로그인해 둔 실제 Chrome의 탭을 읽고 조작하는 도구(`browser_tabs`, `browser_observe`, `browser_run`)입니다. Chrome 136부터 기본 프로필에서는 `--remote-debugging-port`가 무시되므로 CDP 포트로 접속하는 방식은 쓸 수 없습니다. 그래서 이 저장소의 Chrome 확장(`extension/`)이 `chrome.debugger`로 탭에 붙고, Native Messaging으로 이 바이너리와 이어집니다. `desktop_*` 도구와 달리 접근성 API가 아니라 Chrome의 디버거 인터페이스로 페이지에 입력 이벤트를 보냅니다. 운영체제의 키보드·포인터 입력은 쓰지 않으며, 대상 탭이 뒤에 있어도 됩니다. 이 도구들에는 손쉬운 사용 같은 운영체제 권한이 필요하지 않습니다.
+
+```
+MCP 서버 ──Unix 소켓──▶ 네이티브 호스트 ──stdio 프레임──▶ Chrome 확장 ──chrome.debugger──▶ 탭
+omp·pi가 실행            Chrome이 실행                      MV3 서비스 워커
+(browser_* 도구)         (같은 바이너리)
+```
+
+- MCP 서버와 네이티브 호스트는 같은 바이너리입니다. 도구를 호출할 때마다 소켓(`~/.cache/a11y-autopilot/relay.sock`, `A11Y_AUTOPILOT_RELAY_SOCKET`으로 바꿉니다)에 연결하고, 호스트가 요청을 확장에 전달합니다. 소켓은 권한이 0600이며, 연결한 프로세스의 uid가 같은 사용자일 때만 받습니다. TCP나 WebSocket 포트는 열지 않습니다.
+- 확장이 `connectNative`를 부르면 Chrome이 이 바이너리를 호스트로 실행합니다. 첫 인자의 확장 id가 고정 id와 다르면 아무것도 하지 않고 끝납니다.
+- 소켓 연결 하나가 탭 하나의 사용권입니다. 같은 탭을 두 서버가 동시에 조작하지 못하며, 나중에 온 호출은 최대 10초 기다린 뒤 `tab_busy`를 돌려줍니다. 연결이 끊기면 사용권이 풀리고 디버거가 탭에서 떨어집니다.
+- 소켓이 하나이므로 호스트도 하나만 서비스합니다. 먼저 뜬 호스트가 소켓을 쥐고, 나중에 뜬 호스트(다른 Chrome 프로필 등)는 기다리다가 먼저 뜬 호스트가 끝나면 이어받습니다.
+- 계획의 의미(대상 해석, 신원 확인, 조건 대기, 실패 보고)는 이 바이너리가 처리합니다. 확장이 하는 일은 탭 목록, 디버거 연결과 해제, 트리 읽기, 요소 하나에 대한 동작으로 정해져 있고, 임의의 CDP 명령이나 스크립트는 받지 않습니다.
+
+### 설치
+
+1. `a11y-autopilot install`을 실행합니다. Chrome이 네이티브 호스트 매니페스트를 찾는 폴더에 `io.github.zerodice0.a11y_autopilot.json`을 씁니다. macOS는 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts`, Linux는 `${XDG_CONFIG_HOME:-~/.config}/google-chrome/NativeMessagingHosts`입니다. Chromium이나 Edge처럼 다른 브라우저는 `A11Y_AUTOPILOT_NATIVE_HOSTS_DIR`로 그 브라우저의 폴더를 지정합니다. 매니페스트에는 이 바이너리의 절대 경로와, 고정 확장 id 하나만 허용하는 `allowed_origins`가 들어 있습니다. 바이너리를 옮겼다면 다시 실행합니다.
+2. Chrome에서 `chrome://extensions`를 열고 개발자 모드를 켠 뒤 「압축해제된 확장 프로그램을 로드합니다」로 이 저장소의 `extension/` 폴더를 고릅니다. `install`이 끝에 그 폴더의 경로를 안내합니다.
+3. `a11y-autopilot status`의 `relay` 줄이 `connected (extension …)`이면 연결된 것입니다.
+
+Chrome은 네이티브 메시징 연결이 열려 있는 동안 확장의 서비스 워커를 유지합니다. 호스트가 끊기면 확장이 1초부터 30초까지 간격을 늘려 가며 다시 연결하고, 서비스 워커가 멈춘 경우를 위해 30초마다 알람으로 깨어나 연결을 확인합니다. `uninstall`은 매니페스트만 지웁니다. 확장은 `chrome://extensions`에서 직접 제거합니다. `status`는 릴레이 상태를 보여 주지만 종료 코드에는 반영하지 않습니다. 종료 코드는 지금까지처럼 데스크톱 권한만 따릅니다.
+
+확장 id는 `djdflgmklcdpbbdgelhnkmjdncnpkfcb`로 고정되어 있습니다. `extension/manifest.json`의 `key`(공개키)에서 Chrome이 계산하는 값이며, `src/browser/protocol.rs`의 `EXTENSION_ID`와 같아야 합니다. 둘이 같은지는 테스트가 확인합니다. 저장소에는 공개키만 두고 비밀키는 두지 않습니다. 키를 새로 만들면 확장 id가 바뀌므로 `key`와 `EXTENSION_ID`를 함께 고칩니다.
+
+```sh
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out key.pem
+openssl rsa -in key.pem -pubout -outform DER | base64 | tr -d '\n'                                                    # manifest.json의 "key"
+openssl rsa -in key.pem -pubout -outform DER | openssl dgst -sha256 -binary | head -c 16 | xxd -p | tr '0-9a-f' 'a-p'    # 확장 id
+```
+
+### 도구 계약
+
+세 도구 모두 `tab`으로 탭을 고릅니다. `tab`은 `browser_tabs`가 돌려준 탭 id(정수)이거나 제목이나 URL에 포함된 글자입니다. 글자는 탭 하나에만 맞아야 하며, 둘 이상에 맞으면 `ambiguous_tab` 오류입니다.
+
+#### `browser_tabs {query?}`
+
+열려 있는 탭을 나열합니다. `query`는 제목이나 URL에 포함된 글자이며 대소문자를 구분하지 않습니다.
+
+```json
+{"tabs":[{"tab":1140900116,"title":"Media tester","url":"http://127.0.0.1:52309/browser_page.html","active":true,"window":1140899001}],"hiddenTabs":1}
+```
+
+비밀번호 관리자 웹앱의 탭은 목록에서 빼고 `hiddenTabs`에 개수만 적습니다.
+
+#### `browser_observe {tab, maxDepth?, diff?}`
+
+탭의 접근성 트리를 `desktop_observe`와 같은 형식으로 돌려줍니다. ref는 `[ref=b12]`처럼 `b`로 시작하고, 역할과 이름이 같은 요소에는 같은 ref가 유지됩니다.
+
+```
+tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html · 34 nodes
+- rootwebarea "Media tester" [ref=b1] (focused)
+  - heading "Media tester" [ref=b2] (level 1)
+  - button "이미지·영상 열기" [ref=b3]
+  - group "미리보기 모드" [ref=b6]
+    - button "원본" [ref=b7] (pressed)
+    - button "제거 결과" [ref=b8]
+  - spinbutton "재생 시각(초)" [ref=b10]: "0"
+  - securetextfield "비밀번호" [ref=b14]
+  - combobox "해상도" [ref=b22]: "720p" (collapsed)
+```
+
+- 상태는 `(checked)`, `(pressed)`, `(expanded)`, `(selected)`, `(disabled)`, `(focused)`, `(level N)` 등으로 나옵니다.
+- 이름 없는 구조용 요소와, 부모의 이름을 되풀이할 뿐인 글자, 입력란 안쪽의 글자는 뺍니다.
+- 노드는 800개까지 보여 줍니다. 더 큰 페이지에서는 긴 목록이 앞쪽 자식만 보여 주고 `- … +N more children not shown`으로 나머지 개수를 적어서 페이지의 어느 부분도 통째로 빠지지 않게 합니다. 이때 트리 끝에 안내 줄이 붙습니다. 확장이 읽는 노드는 10000개까지이고, 넘으면 페이지의 앞부분만 읽었다고 안내합니다.
+- `diff: true`는 직전에 읽은 같은 탭의 결과와 비교해서 추가(`+`), 삭제(`-`), 변경(`~`)된 줄만 돌려줍니다.
+- 비밀번호 입력란은 역할이 `securetextfield`이고 값이 없습니다.
+- `<iframe>` 안의 내용은 읽지 못합니다.
+
+#### `browser_run {tab, items, settleMs?, stopOnMismatch?}`
+
+계획 전체를 한 번에 실행하고 실패한 항목만 돌려받습니다. 항목, `expect`, `settleMs`, `stopOnMismatch`는 `desktop_run`과 같고, 단계의 `op`와 대상이 다릅니다. 사내 웹앱에서 파일을 열고, 미리보기 모드를 바꾸고, 재생 시각을 정하는 작업은 이렇게 한 번에 실행합니다.
+
+```json
+{
+  "tab": "Media tester",
+  "items": [
+    {
+      "id": "제거 결과 12초",
+      "steps": [
+        {"op": "setFiles", "target": {"role": "button", "name": "이미지·영상 열기"}, "files": "~/Downloads/clip.mp4"},
+        {"op": "click", "target": {"role": "button", "name": "제거 결과"}},
+        {"op": "fill", "target": {"role": "spinbutton", "name": "재생 시각(초)"}, "value": 12}
+      ],
+      "expect": {"target": {"role": "spinbutton", "name": "재생 시각(초)"}, "equals": "12"}
+    }
+  ]
+}
+```
+
+단계의 `op`는 다음과 같습니다.
+
+| op | 필드 | 동작 |
+| --- | --- | --- |
+| `activate` | 없음 | 탭을 맨 앞으로 가져오고 그 창에 포커스를 줍니다. |
+| `click` | `target` | 요소의 보이는 부분 가운데를 클릭합니다. 화면 밖이면 스크롤해서 보이게 합니다. 다른 요소가 그 지점을 덮고 있으면 `obscured`로 실패하고 누르지 않습니다. |
+| `fill` | `target`, `value` | 입력란, 텍스트 영역, 숫자 입력, 편집 가능한 요소의 내용을 바꿉니다. 문자열과 숫자를 받고, `input`과 `change` 이벤트가 일어납니다. 빈 문자열은 내용을 비웁니다. |
+| `type` | `text`, `target?` | `target`의 끝에 글자를 덧붙입니다. `target`이 없으면 포커스가 있는 요소에 넣습니다. |
+| `key` | `key`, `target?` | 키 하나를 누릅니다. `Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, `Space`, 방향키, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `F1`~`F12`, 글자 하나이고, `Control+a`처럼 `Control+`, `Shift+`, `Alt+`, `Meta+`를 앞에 붙일 수 있습니다. `target`을 주면 그 요소에 포커스를 준 뒤 누릅니다. |
+| `select` | `target`, `value` 또는 `label` 또는 `index` | `<select>`의 옵션을 고릅니다. `value`가 맞는 옵션이 없으면 보이는 글자(`label`)로도 찾습니다. |
+| `setFiles` | `target`, `files` | 파일 입력(`<input type=file>`)에 파일을 지정합니다. 파일 선택 창을 여는 버튼이면 그 버튼을 눌러, 열리려는 선택 창에 파일을 지정합니다. 선택 창은 화면에 나타나지 않습니다. 경로는 절대 경로이거나 `~/`로 시작하는 경로이고, 문자열 하나 또는 배열입니다. 파일이 없으면 아무것도 보내지 않고 `file_not_found`로 실패합니다. |
+| `wait` | `ms` 또는 `until`, `timeoutMs` | `desktop_run`과 같습니다. |
+
+대상(`target`)은 `{"ref": "b12"}`, `{"role": "button", "name": "제거 결과"}`, `{"selector": "input[type=file]"}` 중 하나입니다. 이름은 공백을 정리한 뒤 정확히 일치해야 하고, 여러 요소가 맞으면 `ambiguous`입니다. `selector`는 CSS 선택자이며 요소 하나에만 맞아야 합니다. 이름이 같은 요소가 여럿이거나 이름이 없는 요소는 `selector`나 ref로 지정합니다.
+
+`expect`는 `desktop_run`과 같은 조건(`equals`, `pattern`, `state`)에 `contains`(글자를 포함)를 더합니다. 비교하는 글자는 입력란이면 값이고, 그 밖의 요소이면 화면에 보이는 글자입니다. `state`에는 `pressed`, `unpressed`, `expanded`, `collapsed`, `mixed`, `exists`, `gone`도 쓸 수 있습니다.
+
+실행 전에 요소의 역할과 이름을 확장이 다시 읽어서 ref를 읽었을 때와 비교합니다. 다르면 `stale_ref`로 그 항목을 실패 처리하고 아무것도 보내지 않습니다.
+
+결과는 `desktop_run`과 같은 형식이며 `window` 대신 `tab`이 들어 있습니다.
+
+```json
+{"tab": 1140900116, "done": 1, "total": 1, "ms": 68, "failures": []}
+```
+
+| 실패 사유 | 의미 |
+| --- | --- |
+| `stale_ref` | 동작 직전에 읽은 역할이나 이름이 ref를 읽었을 때와 달라졌거나, 요소가 사라졌습니다. |
+| `not_found`, `ambiguous` | 대상에 맞는 요소가 없거나 둘 이상입니다. `detail`에 후보와 각 후보를 고르는 ref를 적습니다. 페이지가 읽는 한도(10000 노드)를 넘었으면 그 사실도 적습니다. |
+| `unknown_ref`, `wrong_tab` | 모르는 ref이거나 다른 탭에서 읽은 ref입니다. |
+| `disabled` | 비활성 요소입니다. |
+| `secure_field` | 비밀번호 입력란입니다. 값을 읽지도 쓰지도 않으며, `fill`, `type`, 글자 키를 거절합니다. |
+| `not_visible`, `obscured` | 클릭할 영역이 보이지 않거나, 다른 요소가 그 지점을 덮고 있습니다. |
+| `action_unsupported` | 요소가 그 동작을 지원하지 않습니다. 예: 읽기 전용 입력란, `<select>`가 아닌 요소에 `select`. |
+| `option_not_found` | `select`로 고를 옵션이 없습니다. 고를 수 있는 옵션을 `detail`에 적습니다. |
+| `file_not_found`, `chooser_timeout` | `setFiles`의 파일이 이 컴퓨터에 없거나, 요소를 눌러도 10초 안에 파일 선택 창이 열리지 않았습니다. |
+| `invalid_selector` | `selector`가 올바른 CSS 선택자가 아닙니다. |
+| `expect_mismatch`, `wait_timeout` | `settleMs`(또는 `timeoutMs`) 안에 조건이 참이 되지 않았습니다. 마지막으로 읽은 값이 `actual`입니다. |
+| `app_busy`, `backend_error` | 확장이 제때 응답하지 않았거나, Chrome이 명령을 거절했습니다. |
+
+실행이 중간에 멈추면 결과에 `stopped`가 붙고 도구 결과가 오류(`isError`)로 표시됩니다.
+
+| `stopped.reason` | 의미 |
+| --- | --- |
+| `cancelled` | 클라이언트가 `notifications/cancelled`를 보냈습니다. 다음 단계를 보내기 전에 멈춥니다. |
+| `user_abort` | 사용자가 Chrome의 「이 브라우저를 디버깅하고 있습니다」 막대에서 취소했습니다. |
+| `tab_closed` | 실행 중에 탭이 닫혔습니다. |
+| `debugger_detached` | 취소나 탭 닫힘이 아닌 다른 이유로 Chrome이 디버거를 탭에서 뗐습니다. |
+| `extension_disconnected` | 확장과의 연결이 끊겼습니다(Chrome 종료, 확장 비활성화 등). |
+
+계획을 시작하기 전에 실패하면 아무것도 실행하지 않고 도구 오류를 돌려줍니다.
+
+| 오류 | 의미 |
+| --- | --- |
+| `browser_unavailable` | 확장이 연결되어 있지 않습니다. Chrome이 꺼져 있거나, 확장을 로드하지 않았거나, 호스트 매니페스트가 없습니다. 메시지에 설치 순서를 안내합니다. |
+| `extension_disconnected`, `extension_not_ready`, `extension_outdated` | 호출 도중 연결이 끊겼거나, 확장이 아직 준비되지 않았거나, 확장의 프로토콜 버전이 이 서버와 다릅니다(확장을 다시 로드합니다). |
+| `no_tab`, `ambiguous_tab` | `tab`에 맞는 탭이 없거나 둘 이상입니다. 후보를 메시지에 적습니다. |
+| `forbidden_tab` | 비밀번호 관리자 웹앱의 탭입니다. |
+| `restricted_tab` | `chrome://` 페이지, 다른 확장의 페이지, `view-source:`, Chrome 웹 스토어처럼 Chrome이 확장에 디버깅을 허용하지 않는 탭입니다. |
+| `tab_busy` | 다른 실행이 그 탭을 10초 넘게 쓰고 있습니다. |
+| `debugger_busy`, `attach_failed` | 그 탭에 이미 다른 디버거가 붙어 있거나, Chrome이 디버거 연결을 거절했습니다. 이유를 메시지에 적습니다. |
+| `relay_timeout`, `relay_error` | 확장이 30초 안에 응답하지 않았거나, 응답을 해석하지 못했습니다. |
+| `invalid_arguments` | 인자가 올바르지 않습니다. 메시지에 잘못된 위치를 적습니다. |
+
+### 안전 장치
+
+- **고정된 확장 하나만 허용합니다.** 호스트 매니페스트의 `allowed_origins`에는 위의 확장 id 하나만 있고, 호스트도 실행 인자의 origin을 한 번 더 확인합니다.
+- **같은 사용자의 프로세스만 연결합니다.** 소켓 파일은 0600이고 연결할 때 상대 프로세스의 uid를 확인합니다. 웹페이지가 닿을 수 있는 포트는 없습니다.
+- **확장의 기능은 고정되어 있습니다.** 호출자가 보낸 스크립트나 CDP 명령은 실행하지 않습니다. 페이지에서 실행하는 함수는 확장에 들어 있는 고정된 글자뿐이며, 호출자의 입력은 인자로만 넘깁니다. 페이지를 이동하는 기능은 없습니다.
+- **비밀번호 입력란은 읽지도 쓰지도 않습니다.** Chrome은 접근성 값을 점(•)으로 가려서 보내지만 그 점의 수로 길이가 드러납니다. 그래서 확장이 비밀번호 입력란을 찾아 값과 하위 노드를 없애고 역할을 `securetextfield`로 바꿔 보내며, 서버도 이런 노드의 값을 버립니다. `fill`, `type`, 글자 키는 대상이 비밀번호 입력란이면 거절합니다.
+- **비밀번호 관리자 웹앱은 거절합니다.** Bitwarden, 1Password, LastPass, Dashlane, Keeper, NordPass, Enpass, RoboForm, Google 비밀번호 관리자, Proton Pass의 주소(하위 도메인 포함)를 가진 탭은 `browser_tabs`에서 빼고 관찰과 조작을 모두 거절합니다(`forbidden_tab`). 목록은 `src/browser/policy.rs`에 있습니다.
+- **Chrome의 알림이 남습니다.** 탭에 디버거가 붙어 있는 동안 Chrome이 「이 브라우저를 디버깅하고 있습니다」 막대를 보여 줍니다. 사용자가 막대에서 취소하면 실행이 멈춥니다. 디버거는 탭을 읽거나 실행한 직후에 떼어 내며, 호출이 끝나지 않고 연결이 끊겨도 호스트가 대신 뗍니다.
+- **입력 잠금은 탭 단위입니다.** 같은 탭을 두 서버가 동시에 조작하지 못합니다(위 「구조」). 서로 다른 탭은 동시에 조작할 수 있습니다.
+
+### 한계
+
+- `<iframe>` 안의 내용은 트리에 들어가지 않고 조작할 수도 없습니다.
+- 페이지를 이동하는 기능은 없습니다. 조작할 페이지는 사용자가 탭에 열어 둡니다.
+- 입력은 Chrome의 디버거 인터페이스로 페이지에 보내므로 운영체제 수준의 입력이 아닙니다. 주소창, 확장 프로그램 메뉴, 운영체제의 파일 선택 창 같은 브라우저 바깥 화면은 조작하지 못합니다. 파일은 `setFiles`로 선택 창을 거치지 않고 지정합니다.
+- `fill`은 `input`과 `change` 이벤트를 일으킵니다. 사용자가 이어서 그 입력란을 벗어나면 브라우저가 `change`를 한 번 더 일으킬 수 있습니다. `type`은 항상 끝에 덧붙입니다.
+- `key`는 US 자판 기준입니다. 한글처럼 US 자판에 없는 글자는 `type`으로 글자를 삽입합니다.
+- 한 번에 하나의 호스트만 서비스합니다. 서로 다른 Chrome 프로필 둘에 확장을 로드하면 먼저 연결한 프로필만 쓸 수 있습니다.
+- 확장은 개발자 모드에서 폴더를 로드하는 방식으로만 설치합니다. 확장 스토어 배포는 하지 않습니다.
 
 ## 플랫폼별 차이와 한계
 
@@ -304,6 +484,18 @@ scripts/verify_live.py --scenario guard       # macOS: 사용자 개입 감지(�
 - Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다. 스크린샷 확인까지 통과하려면 시험에 쓰는 바이너리로 먼저 `install`을 실행합니다. 하지 않으면 확인 창 때문에 포털 오류가 나며, 스크립트는 이를 문서화된 동작으로 처리합니다.
 - 임시 서버 하나로 호출해 보려면 `scripts/mcp_client.py windows '{"app":"Calculator"}'`처럼 실행합니다.
 
+브라우저 릴레이는 두 단계로 검증합니다.
+
+```sh
+cargo test                                                    # 브라우저가 필요 없는 테스트
+python3 scripts/verify_browser.py                             # 실제 Chrome(Chrome for Testing)에 확장을 로드해서 하는 검증
+python3 scripts/verify_browser.py --use-install --idle 60     # install 명령으로 매니페스트를 쓰고, 60초 쉰 뒤에도 연결이 유지되는지 확인
+```
+
+- `tests/browser_relay.rs`는 실제 바이너리를 호스트와 MCP 서버로 띄우고, 시험이 Chrome과 확장의 역할을 합니다. 계획 한 건이 MCP 서버에서 호스트와 확장을 거쳐 돌아오는 길, 확장 id 검사, 호스트 종료와 소켓 정리, 호스트 둘이 있을 때의 인계, `install`·`uninstall`(macOS)을 다룹니다. 단위 테스트는 `src/browser/` 안에 있고, 가짜 확장(`src/browser/fake.rs`)이 페이지 하나를 흉내 냅니다.
+- `scripts/verify_browser.py`는 임시 프로필로 Chrome for Testing(또는 Chromium)을 띄워 확장을 로드하고, 실제 바이너리를 MCP로 구동합니다. 호스트 매니페스트도 그 임시 프로필 안에 쓰고 소켓도 임시 폴더에 두므로 사용자의 Chrome과 설정은 건드리지 않으며, 끝나면 브라우저와 임시 폴더를 지웁니다. Google Chrome 137부터는 `--load-extension`을 무시하므로 이 검증에 쓰지 못합니다. Chrome for Testing이나 Chromium(Playwright의 Chromium 포함)을 `--chrome` 또는 `CHROME_FOR_TESTING`으로 지정합니다.
+- 이 검증은 계획 한 번으로 「이미지·영상 열기」 버튼에 파일을 지정하고, 「제거 결과」 버튼을 누르고, 숫자 입력에 12를 넣는 작업까지 다룹니다. 그 밖에 입력란, 선택 목록, ref, 선택자, 실패 사유, 대기, 동시 실행, 탭 닫힘, 제한된 탭, 호스트 강제 종료 뒤 재연결, 큰 페이지를 확인합니다.
+
 ## 저장소 구조
 
 ```
@@ -328,13 +520,29 @@ src/
     fake.rs               테스트용 메모리 백엔드
     macos/                AX FFI, 앱 탐색, 입력 감시(이벤트 탭), 창 캡처
     linux/                AT-SPI D-Bus 클라이언트, xdg-desktop-portal 스크린샷과 앱 ID 등록, 포털 권한 저장소 클라이언트
-  setup/                  install, uninstall, status 명령(Linux: 데스크톱 항목과 권한 저장, macOS: 권한 확인)
+  browser/                브라우저 릴레이
+    mod.rs                구조 설명, 소켓 경로
+    protocol.rs           호스트 이름, 확장 id, 오류 코드, 탭 형식
+    frame.rs              Native Messaging 프레임(4바이트 길이와 JSON)
+    hub.rs                호스트 안의 중계: 탭 사용권, 요청 전달
+    host.rs               네이티브 호스트 실행: 소켓, 호스트 하나만 서비스
+    client.rs             MCP 서버 쪽 소켓 클라이언트
+    ax.rs                 확장이 보낸 트리를 텍스트로 출력, ref 표
+    plan.rs               계획 모델과 파서
+    run.rs                계획 실행: 대상 해석, 신원 확인, 조건 대기
+    policy.rs             제한된 탭과 거절하는 웹앱
+    tools.rs              browser_tabs, browser_observe, browser_run
+    fake.rs               테스트용 가짜 확장
+  setup/                  install, uninstall, status 명령(Linux: 데스크톱 항목과 권한 저장, macOS: 권한 확인, 두 플랫폼: Chrome 호스트 매니페스트)
+extension/                Chrome 확장(MV3, 번들러 없는 ES 모듈)
 tests/
   stdio.rs                실제 바이너리를 stdio로 띄우는 테스트
-  fixtures/               시험 앱(AppKit, GTK3)과 합성 키 입력 도구
+  browser_relay.rs        호스트와 MCP 서버를 실제 프로세스로 띄우는 브라우저 릴레이 테스트
+  fixtures/               시험 앱(AppKit, GTK3), 합성 키 입력 도구, 브라우저 릴레이 시험 페이지
 scripts/
   mcp_client.py           최소 MCP 클라이언트
   verify_live.py          실제 데스크톱 검증
+  verify_browser.py       Chrome for Testing과 확장으로 하는 브라우저 릴레이 검증
 ```
 
 ## 라이선스

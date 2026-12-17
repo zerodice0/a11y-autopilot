@@ -145,9 +145,18 @@ pub struct Item {
     pub expect: Option<Expect>,
 }
 
+/// How `desktop_run` names its window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowRef {
+    /// A window id returned by `desktop_windows`.
+    Id(String),
+    /// An app name, bundle id or process name; must match exactly one window.
+    App(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct RunArgs {
-    pub window: String,
+    pub window: WindowRef,
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
@@ -371,11 +380,27 @@ fn parse_item(v: &Value, index: usize) -> Result<Item, String> {
 
 pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
     let obj = v.as_object().ok_or("arguments must be an object")?;
-    let window = obj
-        .get("window")
-        .and_then(Value::as_str)
-        .ok_or("window: required string (an id from desktop_windows, e.g. \"w1\")")?
-        .to_string();
+    let optional_str = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(Value::String(_)) => Err(format!("{key}: must not be empty")),
+            Some(_) => Err(format!("{key}: expected a string")),
+        }
+    };
+    let window = match (optional_str("window")?, optional_str("app")?) {
+        (Some(w), None) => WindowRef::Id(w),
+        (None, Some(a)) => WindowRef::App(a),
+        (Some(_), Some(_)) => {
+            return Err("give either window (an id from desktop_windows) or app, not both".into())
+        }
+        (None, None) => {
+            return Err(
+                "window or app: exactly one is required (a window id from desktop_windows, e.g. \"w1\", or an app name)"
+                    .into(),
+            )
+        }
+    };
     let items = obj
         .get("items")
         .and_then(Value::as_array)
@@ -438,6 +463,22 @@ mod tests {
         assert!(
             matches!(&args.items[0].expect.as_ref().unwrap().cond, Condition::Equals(s) if s == "56")
         );
+    }
+
+    #[test]
+    fn window_is_named_by_exactly_one_of_id_or_app() {
+        let by_id = parse_run_args(&json!({"window": "w1", "items": []})).unwrap();
+        assert_eq!(by_id.window, WindowRef::Id("w1".into()));
+        let by_app = parse_run_args(&json!({"app": "Calculator", "items": []})).unwrap();
+        assert_eq!(by_app.window, WindowRef::App("Calculator".into()));
+        for bad in [
+            json!({"window": "w1", "app": "Calculator", "items": []}),
+            json!({"items": []}),
+            json!({"app": "", "items": []}),
+            json!({"app": 3, "items": []}),
+        ] {
+            assert!(parse_run_args(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

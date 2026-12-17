@@ -24,9 +24,9 @@ cargo clippy --all-targets -- -D warnings
 
 사용 순서는 다음과 같습니다.
 
-1. `desktop_windows`로 창 id를 얻습니다.
-2. `desktop_observe`로 창의 접근성 트리와 `[ref=eN]` 핸들을 읽습니다.
-3. `desktop_run`으로 계획 전체를 한 번에 실행하고, 실패한 항목만 돌려받습니다.
+1. `desktop_windows`로 창 id를 얻습니다. 대상 앱에 창이 하나뿐이고 `{role, name}`으로 요소를 지정할 수 있으면 이 단계를 건너뛰고 `desktop_run`에 `app`을 줍니다.
+2. `desktop_observe`로 창의 접근성 트리와 `[ref=eN]` 핸들을 읽습니다. 요소 이름을 이미 알고 있으면 건너뛸 수 있습니다.
+3. `desktop_run`으로 계획 전체를 한 번에 실행하고, 실패한 항목만 돌려받습니다. 창은 `window`(창 id) 또는 `app`(앱 이름) 중 하나로 지정합니다. 결과의 `window`에는 실행한 창 id가 들어 있어서 이후 `desktop_observe`에 그대로 쓸 수 있습니다.
 
 ## 도구 계약
 
@@ -74,9 +74,9 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 - `diff: true`이면 같은 창을 직전에 읽은 결과와 비교해서 추가된 줄(`+`), 사라진 줄(`-`), 바뀐 줄(`~`)만 돌려줍니다. 직전 결과가 없으면 전체 트리를 돌려줍니다.
 - 비밀번호 필드(`securetextfield`)의 값은 읽지도 돌려주지도 않습니다. 값이 200자를 넘으면 앞부분만 싣고 남은 글자 수를 적습니다.
 
-### `desktop_run {window, items, settleMs?, stopOnMismatch?}`
+### `desktop_run {window | app, items, settleMs?, stopOnMismatch?}`
 
-계획 전체를 서버 안에서 실행합니다.
+계획 전체를 서버 안에서 실행합니다. 창은 `window`와 `app` 중 정확히 하나로 지정합니다. 둘 다 주거나 둘 다 생략하면 아무것도 실행하지 않고 `invalid_arguments`를 돌려줍니다.
 
 ```json
 {
@@ -103,6 +103,8 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 
 | 인자 | 설명 |
 | --- | --- |
+| `window` | `desktop_windows`가 돌려준 창 id입니다(예: `w1`). |
+| `app` | 앱 이름, 번들 ID 또는 프로세스 이름입니다. 일치 규칙은 `desktop_windows`의 `app`과 같고, 그 앱의 창에서 바로 실행하므로 `desktop_windows`를 먼저 부를 필요가 없습니다. 창 id는 `desktop_windows`가 돌려주는 것과 같은 값으로 등록됩니다. 안전 정책이 거절하는 앱은 고를 수 없습니다(`forbidden_app`). |
 | `items[].id` | 실패 보고에 그대로 돌려줍니다. 생략하면 항목의 순번입니다. |
 | `items[].steps` | 순서대로 실행할 단계입니다. 아래 표를 참고하세요. |
 | `items[].expect` | 단계를 모두 마친 뒤 확인할 조건입니다. |
@@ -133,11 +135,11 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 결과는 실패한 항목만 담습니다.
 
 ```json
-{"done": 9, "total": 10, "ms": 512,
+{"window": "w1", "done": 9, "total": 10, "ms": 512,
  "failures": [{"id": "137x4", "reason": "expect_mismatch", "expected": "548", "actual": "547"}]}
 ```
 
-`done`은 단계를 모두 실행했고 조건도 참이었던 항목의 수입니다. 실패 항목은 항상 `id`와 `reason`을 담고, 단계에서 실패했으면 `step`(0부터 센 단계 번호)과 `op`를, 조건이 맞지 않았으면 `expected`와 `actual`을, 설명이 필요하면 `detail`을 더합니다. 중간에 멈추면 아직 실행하지 않은 항목의 수가 `notRun`에 나옵니다.
+`window`는 실행한 창 id이며 `window`로 지정했든 `app`으로 지정했든 항상 들어 있습니다. `done`은 단계를 모두 실행했고 조건도 참이었던 항목의 수입니다. 실패 항목은 항상 `id`와 `reason`을 담고, 단계에서 실패했으면 `step`(0부터 센 단계 번호)과 `op`를, 조건이 맞지 않았으면 `expected`와 `actual`을, 설명이 필요하면 `detail`을 더합니다. 중간에 멈추면 아직 실행하지 않은 항목의 수가 `notRun`에 나옵니다.
 
 | 실패 사유 | 의미 |
 | --- | --- |
@@ -149,6 +151,15 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 | `action_unsupported` | 요소가 그 동작을 지원하지 않습니다. 가능한 동작을 `detail`에 적습니다. |
 | `expect_mismatch`, `wait_timeout` | `settleMs`(또는 `timeoutMs`) 안에 조건이 참이 되지 않았습니다. 마지막으로 읽은 값이 `actual`입니다. |
 | `app_busy`, `backend_error`, `permission_denied` | 앱이 응답하지 않았거나 접근성 호출이 실패했거나 권한이 없습니다. |
+
+`app`으로 창을 고르지 못하면 아무것도 실행하지 않고 도구 오류를 돌려줍니다.
+
+| 오류 | 의미 |
+| --- | --- |
+| `invalid_arguments` | `window`와 `app`을 둘 다 주었거나 둘 다 생략했습니다. 빈 문자열도 거절합니다. |
+| `no_window` | `app`에 맞는 창이 없습니다. 예: `no window found for app 'Calc'`. |
+| `ambiguous_window` | `app`에 맞는 창이 둘 이상입니다. 메시지에 후보 창의 id와 제목이 들어 있으므로, 그 id를 `window`로 주고 다시 호출합니다. 예: `app 'Calculator' matches 2 windows: w1 "Calculator" (Calculator), w3 "Scientific" (Calculator); nothing was run, call again with window set to one of these ids`. |
+| `forbidden_app` | `app`이 안전 정책이 거절하는 앱입니다. |
 
 실행이 중간에 멈추면 결과에 `stopped`가 붙고 도구 결과가 오류(`isError`)로 표시됩니다.
 

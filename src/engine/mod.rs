@@ -324,6 +324,40 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Resolves an app name to its only window, registering it under the same id
+    /// `desktop_windows` reports. Fails without choosing when the app has no
+    /// window or several.
+    pub(crate) fn resolve_app_window(
+        &self,
+        app: &str,
+    ) -> Result<(u32, WindowInfo<B::Element>), ToolError> {
+        let report = self.windows(Some(app))?;
+        match report.windows.as_slice() {
+            [row] => self.resolve_window(&row.id),
+            [] => {
+                let mut message = format!("no window found for app '{app}'");
+                if !report.warnings.is_empty() {
+                    message.push_str(&format!(" ({})", report.warnings.join("; ")));
+                }
+                Err(ToolError::new("no_window", message))
+            }
+            rows => {
+                let candidates: Vec<String> = rows
+                    .iter()
+                    .map(|w| format!("{} \"{}\" ({})", w.id, w.title, w.app))
+                    .collect();
+                Err(ToolError::new(
+                    "ambiguous_window",
+                    format!(
+                        "app '{app}' matches {} windows: {}; nothing was run, call again with window set to one of these ids",
+                        rows.len(),
+                        candidates.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+
     /// Renders the window's accessibility tree, one node per line.
     pub fn observe(
         &self,

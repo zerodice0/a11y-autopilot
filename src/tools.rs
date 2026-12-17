@@ -151,11 +151,12 @@ pub fn definitions() -> Value {
         {
             "name": "desktop_run",
             "title": "Run a plan",
-            "description": "Run a whole plan inside the server, without a model round trip per step. `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent; disabled elements are not pressed. Returns {done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. `stopped` appears when the run was halted: cancelled, user_intervened or user_abort (macOS: the user typed/clicked in the target app, or pressed Esc twice), input_busy (another process held the input lock for 5 s). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_window, disabled, secure_field, action_unsupported, expect_mismatch, wait_timeout, app_busy, backend_error.",
+            "description": "Run a whole plan inside the server, without a model round trip per step. Name the window with `app` (an app name; no desktop_windows call needed, but it fails if the app has more than one window, then use `window`) or with `window` (an id from desktop_windows). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent; disabled elements are not pressed. Returns {window, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. `stopped` appears when the run was halted: cancelled, user_intervened or user_abort (macOS: the user typed/clicked in the target app, or pressed Esc twice), input_busy (another process held the input lock for 5 s). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_window, disabled, secure_field, action_unsupported, expect_mismatch, wait_timeout, app_busy, backend_error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "window": { "type": "string", "description": "Window id from desktop_windows." },
+                    "window": { "type": "string", "description": "Window id from desktop_windows (e.g. w1). Give exactly one of window and app." },
+                    "app": { "type": "string", "description": "App name, bundle id or process name (case-insensitive; an exact match wins over a partial one, same as desktop_windows). Runs in that app's window without calling desktop_windows first. Fails when the app has no window or more than one; the error lists the candidates, then call again with window. Give exactly one of window and app." },
                     "items": {
                         "type": "array",
                         "description": "Independent units of work; each reports pass or fail on its own.",
@@ -171,7 +172,7 @@ pub fn definitions() -> Value {
                     "settleMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "How long an expect may take to become true (default 1000)." },
                     "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." }
                 },
-                "required": ["window", "items"]
+                "required": ["items"]
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
         },

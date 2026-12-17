@@ -819,6 +819,7 @@ fn run_report_json_contains_only_what_happened() {
         json!({"window": w, "items": [{"id": "ok", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}]}]}),
     );
     let j = r.to_json();
+    assert_eq!(j["window"], json!(w));
     assert_eq!(j["done"], json!(1));
     assert_eq!(j["total"], json!(1));
     assert_eq!(j["failures"], json!([]));
@@ -826,4 +827,166 @@ fn run_report_json_contains_only_what_happened() {
     assert!(j.get("notRun").is_none());
     assert!(j.get("warnings").is_none());
     assert!(j["ms"].is_u64());
+}
+
+const PRESS_PLUS: &str = r#"[{"id": "a", "steps": [{"op": "press", "target": {"role": "button", "name": "plus"}}],
+    "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "1"}}]"#;
+
+fn press_plus_plan(extra: serde_json::Value) -> serde_json::Value {
+    let mut args =
+        json!({ "items": serde_json::from_str::<serde_json::Value>(PRESS_PLUS).unwrap() });
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    args
+}
+
+#[test]
+fn run_by_app_name_needs_no_prior_window_listing() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "run-app");
+    // No desktop_windows call first: the app name alone selects the window.
+    for (i, app) in ["calculator", "com.apple.CALCULATOR", "Calc"]
+        .into_iter()
+        .enumerate()
+    {
+        let r = run(&e, press_plus_plan(json!({ "app": app })));
+        assert_eq!((r.done, r.total), (1, 1), "{app}");
+        assert!(r.failures.is_empty(), "{app}");
+        assert_eq!(r.window, "w1");
+        assert_eq!(e.backend.log().len(), i + 1);
+        e.backend
+            .with(|s| s.nodes[c.display].value = Some("0".into()));
+    }
+}
+
+#[test]
+fn run_by_app_uses_the_window_id_of_desktop_windows() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    fake.add_app_window("Notes", None, "Notes", "Notes");
+    let e = engine(fake, "run-app-id");
+    let r = run(&e, press_plus_plan(json!({ "app": "Calculator" })));
+    assert_eq!(r.to_json()["window"], json!("w1"));
+
+    let listed = e.windows(None).unwrap();
+    let calc_row = listed
+        .windows
+        .iter()
+        .find(|w| w.app == "Calculator")
+        .unwrap();
+    assert_eq!(calc_row.id, r.window);
+    assert!(e.observe(&r.window, None, false).is_ok());
+
+    // Asking by id afterwards reaches the same window and reports the same id.
+    e.backend
+        .with(|s| s.nodes[c.display].value = Some("0".into()));
+    let by_id = run(&e, press_plus_plan(json!({ "window": calc_row.id })));
+    assert_eq!(by_id.window, r.window);
+    assert_eq!(by_id.done, 1);
+}
+
+#[test]
+fn run_needs_exactly_one_of_window_and_app() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "run-both");
+    let w = first_window(&e);
+
+    for args in [
+        press_plus_plan(json!({ "window": w, "app": "Calculator" })),
+        press_plus_plan(json!({})),
+        press_plus_plan(json!({ "app": "  " })),
+        press_plus_plan(json!({ "app": 5 })),
+    ] {
+        let out = crate::tools::call(&e, "desktop_run", &args, &CancelToken::new()).unwrap();
+        assert!(out.is_error, "{args}");
+        let v = out.structured.unwrap();
+        assert_eq!(v["error"], "invalid_arguments", "{args}");
+        assert!(
+            v["message"].as_str().unwrap().contains("app"),
+            "{}",
+            v["message"]
+        );
+    }
+    assert!(
+        e.backend.log().is_empty(),
+        "nothing may run on bad arguments"
+    );
+}
+
+#[test]
+fn run_by_app_without_a_matching_window_fails() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    // An app that is running but has no window.
+    fake.with(|s| {
+        let (app, _) = s.apps[0].clone();
+        s.apps.push((
+            AppInfo {
+                name: "Daemon".into(),
+                bundle_id: None,
+                process: "daemon".into(),
+                pid: app.pid + 50,
+                aliases: Vec::new(),
+                handle: String::new(),
+            },
+            Vec::new(),
+        ));
+    });
+    let e = engine(fake, "run-none");
+    for app in ["Nonexistent", "Daemon"] {
+        let args = parse_run_args(&press_plus_plan(json!({ "app": app }))).unwrap();
+        let err = e.run(&args, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.code, "no_window", "{app}");
+        assert!(err.message.contains(app), "{}", err.message);
+    }
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn run_by_app_with_several_windows_lists_the_candidates_and_runs_nothing() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    fake.with(|s| {
+        let second = s.add_node(None, "window", Some("Scientific"));
+        s.apps[0].1.push(second);
+    });
+    let e = engine(fake, "run-many");
+    let args = parse_run_args(&press_plus_plan(json!({ "app": "Calculator" }))).unwrap();
+    let err = e.run(&args, &CancelToken::new()).unwrap_err();
+    assert_eq!(err.code, "ambiguous_window");
+    assert!(err.message.contains("\"Calculator\""), "{}", err.message);
+    assert!(err.message.contains("\"Scientific\""), "{}", err.message);
+    assert!(e.backend.log().is_empty());
+
+    // The listed ids work with `window`.
+    let id = e.windows(Some("Calculator")).unwrap().windows[1].id.clone();
+    assert!(err.message.contains(&id), "{}", err.message);
+    let args = parse_run_args(&press_plus_plan(json!({ "window": id }))).unwrap();
+    assert!(e.run(&args, &CancelToken::new()).is_ok());
+}
+
+#[test]
+fn run_by_app_refuses_hidden_apps() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.add_app_window(
+        "1Password",
+        Some("com.1password.1password"),
+        "1Password",
+        "Vault",
+    );
+    let e = engine(fake, "run-forbidden");
+    for app in ["1Password", "com.1password.1password", "1pass"] {
+        let args = parse_run_args(&press_plus_plan(json!({ "app": app }))).unwrap();
+        let err = e.run(&args, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.code, "forbidden_app", "{app}");
+    }
+    assert!(e.backend.log().is_empty());
 }

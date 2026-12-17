@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::plan::{Condition, Expect, Item, Op, RunArgs, StateCheck, Step, Target};
+use super::plan::{Condition, Expect, Item, Op, RunArgs, StateCheck, Step, Target, WindowRef};
 use super::refs::format_ref;
 use super::{Engine, ToolError};
 use crate::backend::{
@@ -89,6 +89,8 @@ impl Failure {
 
 #[derive(Debug, Clone)]
 pub struct RunReport {
+    /// Id of the window the plan ran in (e.g. `w1`).
+    pub window: String,
     /// Items whose steps ran and whose expectation held.
     pub done: usize,
     pub total: usize,
@@ -100,8 +102,9 @@ pub struct RunReport {
 }
 
 impl RunReport {
-    fn new(total: usize) -> Self {
+    fn new(window: String, total: usize) -> Self {
         Self {
+            window,
             done: 0,
             total,
             failures: Vec::new(),
@@ -114,6 +117,7 @@ impl RunReport {
     pub fn to_json(&self) -> Value {
         let failures: Vec<Value> = self.failures.iter().map(Failure::to_json).collect();
         let mut v = json!({
+            "window": self.window,
             "done": self.done,
             "total": self.total,
             "failures": failures,
@@ -259,8 +263,11 @@ impl<B: Backend> Engine<B> {
     /// items that failed.
     pub fn run(&self, args: &RunArgs, cancel: &CancelToken) -> Result<RunReport, ToolError> {
         let started = Instant::now();
-        let (window_id, win) = self.resolve_window(&args.window)?;
-        let mut report = RunReport::new(args.items.len());
+        let (window_id, win) = match &args.window {
+            WindowRef::Id(id) => self.resolve_window(id)?,
+            WindowRef::App(app) => self.resolve_app_window(app)?,
+        };
+        let mut report = RunReport::new(format!("w{window_id}"), args.items.len());
         if args.items.is_empty() {
             report.ms = started.elapsed().as_millis() as u64;
             return Ok(report);

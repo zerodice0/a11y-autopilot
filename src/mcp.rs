@@ -34,6 +34,7 @@ const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(2);
 const INSTRUCTIONS: &str = "Operates desktop apps through accessibility APIs only (no synthetic keyboard or mouse input). \
 Typical flow: desktop_windows to find a window id, desktop_observe to read its tree and get [ref=eN] handles, \
 then desktop_run to execute a whole plan of steps (press, setValue, insertText, focus, perform, wait) with expectations in one call. \
+desktop_run also accepts an app name instead of a window id, so a plan that targets elements by role and name needs no desktop_windows call first. \
 Password managers and system security prompts are refused, and password field values are never read.";
 
 struct Shared<W> {

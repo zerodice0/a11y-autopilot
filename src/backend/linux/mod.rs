@@ -2,15 +2,20 @@
 //!
 //! Wayland and X11 are handled the same way because only the accessibility bus
 //! is used. Every operation is an action, value or text call on an accessible
-//! object; no input events are synthesized. Wayland offers no way to watch
-//! global input, so `input_guard` is a no-op there and a running plan is
-//! stopped by cancelling the MCP request.
+//! object. Wayland offers no way to watch global input, so `input_guard` is a
+//! no-op there and a running plan is stopped by cancelling the MCP request.
+//!
+//! The exception is a takeover (`x11.rs`), which a plan asks for explicitly: it
+//! sends real keyboard and pointer input through XTest, with a banner on screen
+//! for as long as it lasts. That works on X11 only; a Wayland session refuses it.
 
 mod atspi;
+pub mod banner;
 pub mod permission_store;
 pub mod portal;
 #[cfg(test)]
 mod test_peer;
+mod x11;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +26,8 @@ use atspi::{backend_error, state, value_f64, value_i32, value_string, AtspiRef, 
 
 use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Check, Children, ErrorKind,
-    InputGuard, NoGuard, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
+    InputGuard, NoGuard, NodeInfo, ReadOpts, Rect, Screenshot, States, Takeover, TakeoverError,
+    ValueArg, ValueRead, WindowInfo,
 };
 use crate::roles::{normalize_atspi_role, role_carries_value};
 
@@ -317,7 +323,27 @@ impl Backend for LinuxBackend {
         let bus = self.bus()?;
         let ctx = "performing an action";
         let index = match action {
-            ActionKind::Press => 0,
+            ActionKind::Press => {
+                // The default action is action 0. Some elements accept it without
+                // having any action and do nothing (web content): only an element
+                // that lists one counts.
+                let listed = match bus.actions(el) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        let error = backend_error(&e, ctx);
+                        if error.kind != ErrorKind::Unsupported {
+                            return Err(error);
+                        }
+                        Vec::new()
+                    }
+                };
+                if listed.is_empty() {
+                    return Err(BackendError::unsupported(
+                        "the element has no default action (action 0); available: none",
+                    ));
+                }
+                0
+            }
             ActionKind::Named(wanted) => {
                 let localized = bus.actions(el).map_err(|e| backend_error(&e, ctx))?;
                 let names = action_names(&bus, el);
@@ -486,5 +512,39 @@ impl Backend for LinuxBackend {
 
     fn input_guard(&self, _app: &AppInfo) -> Box<dyn InputGuard> {
         Box::new(NoGuard)
+    }
+
+    fn takeover_support(&self) -> Result<(), TakeoverError> {
+        x11::support()
+    }
+
+    fn frame(&self, el: &AtspiRef) -> BackendResult<Option<Rect>> {
+        let bus = self.bus()?;
+        match bus.extents(el) {
+            Ok((x, y, width, height)) => Ok(Some(Rect::new(
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            ))
+            .filter(Rect::is_usable)),
+            Err(e) => {
+                let error = backend_error(&e, "reading the frame");
+                // An element without the Component interface has no frame.
+                if error.kind == ErrorKind::Unsupported {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn begin_takeover(
+        &self,
+        window: &WindowInfo<AtspiRef>,
+    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        let bus = self.bus().map_err(|e| TakeoverError::failed(e.message))?;
+        Ok(Box::new(x11::begin(bus, window)?))
     }
 }

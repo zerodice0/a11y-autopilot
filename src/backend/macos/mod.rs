@@ -1,13 +1,18 @@
 //! macOS backend: Accessibility (AX) API.
 //!
-//! Every operation is an AX call (attribute read or write, action). Nothing
-//! posts keyboard or mouse events, so the target app never needs to be in front
-//! and the user's focus is left alone.
+//! Every operation is an AX call (attribute read or write, action). Those
+//! never post keyboard or mouse events, so the target app never needs to be in
+//! front and the user's focus is left alone. The one exception is a takeover
+//! (`takeover.rs`), which a plan asks for explicitly: it posts real input, with
+//! a banner on screen for as long as it lasts.
 
 mod apps;
 mod ax;
+pub mod banner;
 mod capture;
 mod input;
+mod synth;
+mod takeover;
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::number::CFNumber;
@@ -17,7 +22,8 @@ use ax::{backend_error, scalar, text, AxElement, Scalar};
 
 use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Check, Children, ErrorKind,
-    InputGuard, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
+    InputGuard, NodeInfo, ReadOpts, Rect, Screenshot, States, Takeover, TakeoverError, ValueArg,
+    ValueRead, WindowInfo,
 };
 use crate::roles::{normalize_ax_role, role_carries_value, role_is_checkable};
 
@@ -231,7 +237,28 @@ impl Backend for MacBackend {
 
     fn perform(&self, el: &AxElement, action: ActionKind<'_>) -> BackendResult<()> {
         let name = match action {
-            ActionKind::Press => "AXPress".to_string(),
+            ActionKind::Press => {
+                // Some elements accept `AXPress` without listing it and do nothing
+                // (web content in Chrome): only a listed action counts.
+                let available = el
+                    .action_names()
+                    .map_err(|e| backend_error(e, "reading actions"))?;
+                if !available.iter().any(|a| a == "AXPress") {
+                    return Err(BackendError::unsupported(format!(
+                        "AXPress is not supported by this element; available: {}",
+                        if available.is_empty() {
+                            "none".to_string()
+                        } else {
+                            available
+                                .iter()
+                                .map(|a| display_action(a))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    )));
+                }
+                "AXPress".to_string()
+            }
             ActionKind::Named(wanted) => {
                 let available = el
                     .action_names()
@@ -328,5 +355,23 @@ impl Backend for MacBackend {
 
     fn input_guard(&self, app: &AppInfo) -> Box<dyn InputGuard> {
         input::guard_for(app.pid)
+    }
+
+    fn takeover_support(&self) -> Result<(), TakeoverError> {
+        takeover::support()
+    }
+
+    fn frame(&self, el: &AxElement) -> BackendResult<Option<Rect>> {
+        let frame = el
+            .frame()
+            .map_err(|e| backend_error(e, "reading the frame"))?;
+        Ok(frame.map(|(x, y, width, height)| Rect::new(x, y, width, height)))
+    }
+
+    fn begin_takeover(
+        &self,
+        window: &WindowInfo<AxElement>,
+    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        Ok(Box::new(takeover::begin(window)?))
     }
 }

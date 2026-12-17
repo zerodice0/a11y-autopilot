@@ -1,13 +1,13 @@
 # a11y-autopilot
 
-접근성(AX) API만으로 데스크톱 앱을 조작하는 MCP 서버입니다. omp와 pi가 같은 바이너리를 MCP stdio 서버로 등록해서 함께 쓰도록 만들었습니다. macOS(AX)와 Linux(AT-SPI2)를 지원하고, Linux에서는 Wayland와 X11을 같은 방식으로 다룹니다.
+접근성(AX) API로 데스크톱 앱을 조작하는 MCP 서버입니다. 접근성으로 되지 않는 조작에 한해, 계획이 명시한 단계에서만 실제 키보드·마우스 입력을 보냅니다(「점유」). omp와 pi가 같은 바이너리를 MCP stdio 서버로 등록해서 함께 쓰도록 만들었습니다. macOS(AX)와 Linux(AT-SPI2)를 지원하고, Linux에서는 Wayland와 X11을 같은 방식으로 다룹니다. 합성 입력은 macOS와 Linux X11에서만 보냅니다.
 
 ## 목적
 
 omp 내장 `computer` 기능은 입력 호출 하나마다 0.5초 안팎의 고정 시간이 듭니다. 그래서 계산기의 버튼을 하나씩 눌러 곱셈 10개를 계산하는 작업에 40초가 넘게 걸립니다. 이 서버는 계획 전체를 서버 안에서 실행합니다. 단계마다 모델이나 프로세스 사이를 오가지 않으므로, 같은 작업이 1초 안에 끝납니다.
 
-- 모든 조작은 접근성 API의 action, value, text 인터페이스로만 합니다. CGEvent, XTEST, libei 같은 합성 키보드·포인터 입력은 쓰지 않습니다.
-- 대상 앱이 맨 앞에 있을 필요가 없으며, 사용자의 맨 앞 앱과 포인터를 건드리지 않습니다.
+- 기본 조작은 접근성 API의 action, value, text 인터페이스로만 합니다. 합성 키보드·포인터 입력(macOS의 CGEvent, Linux X11의 XTest)은 계획의 `click`, `key`, `type` 단계가 `takeover: true`로 요청할 때만 보냅니다. 이 입력은 사용자의 포인터와 키보드를 점유하므로 모든 화면 위쪽에 배너를 띄웁니다(아래 「점유」).
+- 접근성 단계는 대상 앱이 맨 앞에 있을 필요가 없으며, 사용자의 맨 앞 앱과 포인터를 건드리지 않습니다. 점유 단계는 대상 앱을 앞으로 가져오고, 끝나면 앞에 있던 앱과 포인터 위치를 되돌립니다.
 - 공통 엔진(계획 실행, 조건 대기, 안전 정책, 잠금, ref 관리)과 플랫폼 백엔드 trait을 분리했습니다. 새 플랫폼은 `Backend` trait을 구현하면 추가할 수 있습니다.
 
 ## 빌드와 실행
@@ -20,7 +20,7 @@ cargo clippy --all-targets -- -D warnings
 
 `Cargo.toml`에는 `rust-version = "1.85"`를 선언했습니다. 실제로 빌드하고 시험한 도구 모음은 macOS의 Rust 1.100과 Linux의 Rust 1.99입니다.
 
-서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 권한을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다.
+서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 권한을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다. `banner`는 서버가 점유 중에 띄우는 배너용 내부 하위 명령이므로 손으로 실행하지 않습니다.
 
 사용 순서는 다음과 같습니다.
 
@@ -115,12 +115,15 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 
 | op | 필드 | 동작 |
 | --- | --- | --- |
-| `press` | `target` | 기본 동작을 보냅니다(`AXPress`, AT-SPI의 0번 action). |
+| `press` | `target` | 기본 동작을 보냅니다(`AXPress`, AT-SPI의 0번 action). 요소의 동작 목록에 기본 동작이 없으면 아무것도 보내지 않고 `action_unsupported`로 실패합니다. Chrome의 웹 요소처럼 동작이 없는데도 성공으로 답하고 아무 일도 하지 않는 요소를 걸러 내려는 검사입니다. `detail`에 가능한 동작과 `click` 안내를 적습니다. |
 | `perform` | `target`, `action` | 이름으로 고른 동작을 보냅니다. `AX` 접두어는 생략할 수 있습니다. |
 | `setValue` | `target`, `value` | 값을 설정합니다. 문자열, 숫자, 불리언을 받으며 체크박스는 불리언으로 맞춥니다. |
 | `insertText` | `target`, `text` | 편집 가능한 텍스트 요소의 끝에 글자를 덧붙입니다. 바꾸려면 `setValue`를 씁니다. |
 | `focus` | `target` | 요소에 포커스를 줍니다. |
 | `wait` | `ms` 또는 `until`, `timeoutMs` | `ms`만큼 멈추거나, `until`(아래 `expect`와 같은 형식)이 참이 될 때까지 기다립니다. 한 번에 60초까지 쓸 수 있습니다. |
+| `click` | `target`, `takeover: true` | 대상 요소의 화면 영역 가운데를 왼쪽 클릭합니다. 점유 단계입니다. |
+| `key` | `key`, `takeover: true` | 키 조합을 보냅니다(예: `return`, `escape`, `cmd+shift+g`, `ctrl+a`). 대상을 받지 않으며 키보드 포커스가 있는 곳으로 갑니다. 점유 단계입니다. |
+| `type` | `text`, `takeover: true` | 글자를 키보드 이벤트로 입력합니다. 한글 같은 유니코드를 쓸 수 있고 줄바꿈과 탭도 됩니다. 한 단계에 10000자까지입니다. 대상을 받지 않으며 키보드 포커스가 있는 곳으로 가므로, 먼저 `focus`나 `click`으로 필드를 고릅니다. 점유 단계입니다. |
 
 대상(`target`)은 `{"ref": "e12"}` 또는 `{"role": "button", "name": "7"}`로 지정합니다. 이름은 정확히 일치해야 하며, 여러 요소가 맞으면 `ambiguous` 오류입니다. `role`만 쓰거나 `name`만 쓸 수도 있습니다. 편의상 `"target": "e12"`나 단계에 `ref`/`role`/`name`을 직접 쓰는 형태도 받습니다. `{role, name}` 대상은 실행을 시작한 뒤 처음 쓸 때 창을 한 번만 훑어서 찾고, 찾지 못하면 한 번 더 훑습니다.
 
@@ -148,9 +151,10 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 | `unknown_ref`, `wrong_window` | 모르는 ref이거나 다른 창에서 읽은 ref입니다. |
 | `disabled` | 비활성 요소입니다. 누르지 않습니다. |
 | `secure_field` | 비밀번호 필드입니다. 값을 읽지도 쓰지도 않습니다. |
-| `action_unsupported` | 요소가 그 동작을 지원하지 않습니다. 가능한 동작을 `detail`에 적습니다. |
+| `action_unsupported` | 요소가 그 동작을 지원하지 않습니다(`press`는 기본 동작이 없는 경우). 아무것도 보내지 않으며, 가능한 동작을 `detail`에 적습니다. |
 | `expect_mismatch`, `wait_timeout` | `settleMs`(또는 `timeoutMs`) 안에 조건이 참이 되지 않았습니다. 마지막으로 읽은 값이 `actual`입니다. |
 | `app_busy`, `backend_error`, `permission_denied` | 앱이 응답하지 않았거나 접근성 호출이 실패했거나 권한이 없습니다. |
+| `banner_failed`, `activation_failed`, `secure_input`, `focus_lost`, `obstructed`, `offscreen`, `input_failed` | 점유 단계가 입력을 보내지 않고 실패했습니다. 아래 「점유」를 참고하세요. (`secure_field`는 점유에서는 키보드 포커스가 비밀번호 필드에 있는 경우입니다.) |
 
 `app`으로 창을 고르지 못하면 아무것도 실행하지 않고 도구 오류를 돌려줍니다.
 
@@ -160,17 +164,88 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 | `no_window` | `app`에 맞는 창이 없습니다. 예: `no window found for app 'Calc'`. |
 | `ambiguous_window` | `app`에 맞는 창이 둘 이상입니다. 메시지에 후보 창의 id와 제목이 들어 있으므로, 그 id를 `window`로 주고 다시 호출합니다. 예: `app 'Calculator' matches 2 windows: w1 "Calculator" (Calculator), w3 "Scientific" (Calculator); nothing was run, call again with window set to one of these ids`. |
 | `forbidden_app` | `app`이 안전 정책이 거절하는 앱입니다. |
+| `takeover_unavailable` | 계획에 점유 단계가 있는데 이 세션은 합성 입력을 보낼 수 없습니다(Wayland, 디스플레이 없음, macOS 권한 없음). 계획의 어떤 항목도 실행하기 전에 거절합니다. |
 
 실행이 중간에 멈추면 결과에 `stopped`가 붙고 도구 결과가 오류(`isError`)로 표시됩니다.
 
 | `stopped.reason` | 의미 |
 | --- | --- |
 | `cancelled` | 클라이언트가 `notifications/cancelled`를 보냈습니다. 다음 단계를 보내기 전에 멈춥니다. 취소된 요청에는 MCP 규약대로 응답하지 않습니다. |
-| `user_intervened` | macOS에서 대상 앱이 맨 앞에 있는 동안 사용자가 키를 누르거나 클릭했습니다. |
-| `user_abort` | macOS에서 Esc를 1초 안에 두 번 눌렀습니다. 어느 앱에서든 멈춥니다. |
+| `user_intervened` | macOS에서 대상 앱이 맨 앞에 있는 동안 사용자가 키를 누르거나 클릭했습니다. 점유 중에는 대상 앱이 항상 맨 앞이므로 사용자의 키 하나, 클릭 하나가 멈춥니다. 서버 자신이 보낸 합성 입력은 세지 않습니다. |
+| `user_abort` | macOS에서 Esc를 1초 안에 두 번 눌렀습니다. 어느 앱에서든 멈춥니다. 점유 중에는 첫 번째 Esc가 먼저 `user_intervened`로 멈추는 경우가 많습니다. |
 | `input_busy` | 다른 프로세스가 입력 잠금을 5초 넘게 쥐고 있어서 아무것도 실행하지 않았습니다. |
 
 입력 감시를 만들 수 없으면(권한 없음) 실행은 하되 결과의 `warnings`에 이유를 적습니다.
+
+### 점유(takeover): 합성 키보드·마우스 입력
+
+접근성으로 할 수 없는 조작(`AXPress`가 없는 웹 요소, 직접 그린 화면, 단축키, 파일 대화상자)을 위해 `click`, `key`, `type` 단계가 있습니다. 세 단계는 모두 `"takeover": true`가 있어야 합니다. 없으면 계획 전체를 `invalid_arguments`로 거절하고 아무것도 실행하지 않습니다. `takeover: true`는 이 세 단계에만 쓸 수 있습니다. 접근성 단계(`press`, `setValue`, `insertText`, `focus`, `perform`)로 되는 조작에는 합성 입력을 쓰지 않습니다.
+
+```json
+{
+  "app": "Finder",
+  "items": [
+    {"id": "go-to-folder", "steps": [
+      {"op": "key", "key": "cmd+shift+g", "takeover": true},
+      {"op": "type", "text": "/Users/me/Downloads\n", "takeover": true}
+    ]},
+    {"id": "open-item", "steps": [
+      {"op": "click", "target": {"role": "button", "name": "열기"}, "takeover": true}
+    ]}
+  ]
+}
+```
+
+**시작과 종료**
+
+- 점유는 run에서 합성 입력이 필요한 첫 단계에서 시작하고, run 하나에 한 번만 시작합니다. 시작할 때 (1) 모든 화면 위쪽에 배너를 띄우고, (2) 앞에 있던 앱과 포인터 위치를 기록하고, (3) 대상 앱을 앞으로 가져오고 대상 창을 올립니다. 사용자의 입력이 멈추기를 기다리지 않고 바로 시작합니다.
+- run이 끝나거나 실패하거나 중단되면 배너를 닫고, 앞에 있던 앱과 포인터 위치를 되돌립니다. 입력 잠금은 이 복원이 끝난 뒤에 풉니다. 사용자가 그 사이에 스스로 앱을 바꾸었거나 포인터를 움직였으면 그것은 되돌리지 않습니다. 되돌리지 못한 것과 점유 중에 알게 된 것(예: 클릭 위치를 다른 앱의 창이 덮고 있었음)은 결과의 `warnings`에 적습니다.
+- 점유를 시작하지 못하면(배너를 띄울 수 없음, 앱을 앞으로 가져올 수 없음, 보안 입력이 켜져 있음) 입력을 보내지 않고 그 단계가 실패합니다. 같은 run의 뒤쪽 점유 단계는 다시 시도하지 않고 같은 사유로 바로 실패합니다.
+
+**배너**
+
+문구는 「a11y-autopilot이 마우스와 키보드를 사용 중입니다 · Esc 두 번으로 중단」입니다. 모든 화면의 위쪽에 가로로 한 줄씩 띄우며 클릭은 배너를 통과하고 키보드 포커스를 가져가지 않습니다. 배너는 서버가 같은 바이너리의 `banner` 하위 명령으로 띄우는 자식 프로세스입니다. 서버는 자식의 stdin을 열어 두고, 점유가 끝나면 닫습니다. 자식은 stdin이 끝나면 곧바로 종료하므로 서버가 죽어도 배너가 남지 않습니다. 자식이 5초 안에 `ready`를 출력하지 못하면 죽이고 점유를 시작하지 않으며, 점유 도중 배너가 사라지면 그 뒤로는 아무 입력도 보내지 않습니다.
+
+- macOS: 활성화되지 않는 accessory 앱의 NSPanel입니다. 모든 Space와 전체 화면 위에 있고, 메뉴 막대와 노치 아래에 놓입니다.
+- Linux X11: 화면(RandR 모니터)마다 override-redirect 창을 띄우고 입력 영역을 비워 클릭이 통과하게 합니다. 글자는 시스템 글꼴에서 한글이 있는 것을 찾아(fontconfig, 없으면 글꼴 디렉터리) 직접 그립니다. 그런 글꼴이 없으면 영문 문구를, 글꼴이 하나도 없으면 글자 없이 띠만 보입니다. 창 이름은 `a11y-autopilot takeover banner`입니다.
+
+**중단**
+
+점유 중에도 기존 중단 수단이 그대로 있습니다. 클라이언트의 취소, macOS에서 사용자의 키 입력·클릭(`user_intervened`)과 Esc 두 번(`user_abort`)입니다. 서버가 보내는 합성 이벤트는 이 감지에 걸리지 않습니다. macOS는 보내는 모든 이벤트의 소스 사용자 데이터에 표식을 넣고, 입력 감시 탭이 표식이 있는 이벤트(그리고 이 프로세스가 보낸 이벤트)를 세지 않습니다. 합성 `key escape`를 두 번 보내도 run이 멈추지 않는 것을 실제 검증으로 확인했습니다. `type`은 16글자마다 중단 여부를 확인하므로 긴 글자도 중간에 멈춥니다. Linux는 사용자 입력 감지가 없어서 점유도 취소로만 멈춥니다.
+
+**입력을 보내기 전에 하는 검사**
+
+입력 하나하나가 다음을 먼저 확인하고, 하나라도 맞지 않으면 아무것도 보내지 않고 실패합니다.
+
+| 실패 사유 | 조건 |
+| --- | --- |
+| `banner_failed` | 배너를 띄우지 못했거나 점유 도중 배너가 사라졌습니다. |
+| `activation_failed` | 대상 앱(창)을 앞으로 가져오지 못했습니다. |
+| `secure_input` | macOS 보안 입력(Secure Event Input)이 켜져 있습니다. 누군가 비밀번호를 입력 중이거나 앱의 Secure Keyboard Entry가 켜진 상태입니다. 이 동안에는 사용자의 Esc 두 번을 볼 수 없으므로 클릭도 보내지 않습니다. |
+| `focus_lost` | 대상 앱 말고 다른 앱(창)이 맨 앞입니다. 키가 엉뚱한 곳으로 가지 않게 합니다. |
+| `secure_field` | 키보드 포커스가 비밀번호 필드에 있습니다(`key`, `type`). 비밀번호 필드를 클릭하는 것은 막지 않지만, 그 뒤의 `key`·`type`은 이 사유로 거절합니다(macOS는 포커스가 가는 순간 보안 입력이 켜지므로 `secure_input`일 수 있습니다). |
+| `obstructed` | 클릭할 자리에 비밀번호 관리자나 시스템 보안 창이 있습니다(macOS). |
+| `offscreen` | 대상 요소에 화면 위의 영역이 없거나(숨김, 크기 0), 클릭할 지점이 어느 화면에도 없습니다. |
+| `input_failed` | 플랫폼 호출이 실패했습니다. |
+
+대상 앱이 금지 앱이면 점유 단계가 있는 계획도 `forbidden_app`으로 거절합니다.
+
+**클릭 위치**
+
+`click`은 대상 요소의 프레임 가운데를 화면 좌표(포인트, 왼쪽 위가 원점)로 누릅니다. 점유를 시작해 앱을 앞으로 가져온 뒤에 프레임을 읽습니다. 클릭은 화면 좌표로 가므로 다른 앱의 창이 그 자리를 덮고 있으면 그 창이 받습니다. macOS는 클릭 직전에 그 자리의 요소를 물어, 대상 앱 것이 아니면 `warnings`에 적습니다(금지 앱이면 보내지 않습니다).
+
+**키 조합**
+
+`key`의 값은 수정 키와 키 하나를 `+`로 이은 글자입니다. 대소문자를 구분하지 않습니다.
+
+- 수정 키: `cmd`(`command`, `super`, `meta`), `ctrl`(`control`), `alt`(`opt`, `option`), `shift`. 마지막 요소가 누를 키입니다.
+- 키: `return`(`enter`), `escape`(`esc`), `tab`, `space`, `backspace`, `forwarddelete`, `left`·`right`·`up`·`down`, `home`, `end`, `pageup`, `pagedown`, `f1`~`f20`, 글자 `a`~`z`, 숫자 `0`~`9`, 구두점 `` ` - = [ ] \ ; ' , . / ``(이름으로는 `minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `grave`, `leftbracket`, `rightbracket`).
+- `delete`는 뜻이 갈려서 받지 않습니다. 뒤로 지우는 키는 `backspace`, 앞으로 지우는 키는 `forwarddelete`입니다. `+` 키 자신은 `shift+equal`로 씁니다. 글자는 `type`으로 입력합니다.
+- macOS는 키를 물리 키(ANSI 배열의 가상 키 코드)로 보냅니다. 수정 키는 키 이벤트의 플래그로 실어 보냅니다. Linux는 현재 키보드 배열에서 그 글자의 키 코드를 찾아 수정 키를 실제로 누릅니다.
+
+**글자 입력**
+
+macOS는 글자마다 유니코드 문자열을 실은 키 이벤트를 보내므로(`CGEventKeyboardSetUnicodeString`) 배열과 상관없이 한글도 들어갑니다. 입력 소스가 한글 같은 IME이면 IME가 끼어들 수 있으므로, 점유 전에 영문 입력 소스로 둡니다. Linux X11은 배열에 있는 글자는 그 키로, 없는 글자는 쓰지 않는 키 코드를 잠깐 빌려(키보드 매핑을 바꿨다가 되돌림, xdotool과 같은 방식) 입력합니다. `\n`은 Return 키, `\t`는 Tab 키로 보냅니다.
 
 ### `desktop_screenshot {window}`
 
@@ -184,9 +259,10 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 - **ref 신원 확인**: 동작 직전에 요소의 역할과 이름을 다시 읽어서 ref를 읽었을 때와 비교합니다. 다르면 그 항목을 `stale_ref`로 실패 처리하고 동작을 보내지 않습니다. 비활성 요소는 누르지 않습니다. `{role, name}` 대상은 이름으로 찾는 것이므로, 이름이 바뀌었을 때 창을 다시 훑어서 새 이름의 요소를 찾습니다.
 - **금지 앱**: 비밀번호 관리자와 시스템 보안 프로세스(Passwords, 1Password, Bitwarden, KeePassXC, Keychain Access, SecurityAgent, polkit·kwallet·pinentry 대화창 등)는 관찰과 조작을 모두 거절합니다. 창 목록에서 빼고, 이름으로 직접 지정하면 `forbidden_app` 오류를 돌려줍니다. 앱은 번들 ID, 프로세스 이름, 표시 이름으로 판정합니다.
 - **비밀번호 필드**: 필드의 역할이 `securetextfield`이면 값을 읽지 않습니다. macOS는 subrole을 확인한 뒤에만 값을 요청하고, 백엔드가 값을 돌려주더라도 엔진이 버립니다. 이런 필드에는 `setValue`와 `insertText`도 보내지 않습니다.
-- **사용자 개입 감지(macOS)**: `desktop_run`이 도는 동안에만 listen-only CGEventTap으로 키 입력과 클릭을 셉니다. 이벤트를 막거나 바꾸지 않습니다. 대상 앱이 맨 앞에 있는 상태에서 입력이 들어오면 남은 단계를 멈추고 `user_intervened`를 돌려줍니다. Esc를 1초 안에 두 번 누르면 어느 앱에서든 `user_abort`로 멈춥니다. 탭은 실행이 시작될 때 만들고 끝날 때 없앱니다.
+- **사용자 개입 감지(macOS)**: `desktop_run`이 도는 동안에만 listen-only CGEventTap으로 키 입력과 클릭을 셉니다. 이벤트를 막거나 바꾸지 않습니다. 대상 앱이 맨 앞에 있는 상태에서 입력이 들어오면 남은 단계를 멈추고 `user_intervened`를 돌려줍니다. Esc를 1초 안에 두 번 누르면 어느 앱에서든 `user_abort`로 멈춥니다. 탭은 실행이 시작될 때 만들고 끝날 때 없앱니다. 점유로 서버가 보낸 입력은 표식으로 가려내어 세지 않습니다.
+- **점유 안전 장치**: 합성 입력은 `takeover: true`가 있는 `click`, `key`, `type` 단계에서만 보냅니다. 화면 위쪽 배너가 떠 있는 동안에만 보내고, 입력마다 배너, 보안 입력, 맨 앞 앱, 비밀번호 필드를 확인합니다(위 「점유」). 비밀번호 관리자와 시스템 보안 창은 합성 입력에서도 거절합니다. 비밀번호 필드에는 글자를 입력하지 않습니다.
 - **프로세스 간 입력 잠금**: `desktop_run`은 `~/.cache/a11y-autopilot/input.lock`에 `flock`을 걸고 실행합니다. 최대 5초 기다려도 잠그지 못하면 `input_busy`로 멈춥니다. omp와 pi가 각자 띄운 서버가 같은 화면에서 동시에 조작하지 못하게 하는 장치입니다. `A11Y_AUTOPILOT_LOCK_FILE`로 경로를 바꿀 수 있습니다.
-- **Linux의 중단 수단**: Wayland는 전역 키 감시를 허용하지 않으므로 사용자 개입 감지가 없습니다. 실행 중인 계획은 MCP 취소로만 멈출 수 있습니다.
+- **Linux의 중단 수단**: Wayland는 전역 키 감시를 허용하지 않으므로 사용자 개입 감지가 없습니다. 실행 중인 계획은 MCP 취소로만 멈출 수 있습니다. 점유 단계가 있는 계획은 Wayland에서 아예 시작하지 않습니다(`takeover_unavailable`).
 
 ## MCP 클라이언트에 등록하기
 
@@ -216,7 +292,7 @@ Linux에서 `desktop_screenshot`을 쓰려면 등록한 바이너리로 `a11y-au
 
 | 플랫폼 | 권한 | 용도 |
 | --- | --- | --- |
-| macOS | 손쉬운 사용(Accessibility) | 필수입니다. 없으면 모든 호출이 `permission_denied`입니다. |
+| macOS | 손쉬운 사용(Accessibility) | 필수입니다. 없으면 모든 호출이 `permission_denied`입니다. 합성 입력(점유)을 보내는 데도 같은 권한을 씁니다. |
 | macOS | 화면 및 시스템 오디오 녹화 | `desktop_screenshot`에 필요합니다. |
 | macOS | 입력 모니터링 | 사용자 개입 감지에 필요합니다. 없으면 감지 없이 실행하고 결과에 경고를 넣습니다. |
 | Linux | 세션 D-Bus와 AT-SPI 버스 접근 | 데스크톱 세션 안에서 실행해야 합니다. `DBUS_SESSION_BUS_ADDRESS`와 `XDG_RUNTIME_DIR`가 필요합니다. |
@@ -255,13 +331,16 @@ macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자�
 
 - 창 id는 서버가 부여하며, 지역화된 앱 이름과 번들 ID로 앱을 찾습니다.
 - Electron과 Chromium 계열 앱은 접근성 트리를 비워 두는 경우가 있습니다. 이 서버는 그런 앱의 접근성을 대신 켜지 않습니다.
-- 키 입력은 Secure Event Input이 켜져 있는 동안(비밀번호 필드에 포커스가 있거나 터미널의 보안 키보드 입력을 쓸 때) 이벤트 탭에 전달되지 않습니다. 이 구간의 키 입력은 감지하지 못합니다.
+- 키 입력은 Secure Event Input이 켜져 있는 동안(비밀번호 필드에 포커스가 있거나 터미널의 보안 키보드 입력을 쓸 때) 이벤트 탭에 전달되지 않습니다. 이 구간의 키 입력은 감지하지 못합니다. 그래서 점유는 이 동안 시작하지도, 이어서 보내지도 않습니다(`secure_input`). 터미널의 Secure Keyboard Entry를 켜 둔 채로는 점유 단계를 쓸 수 없습니다.
+- 점유는 대상 앱을 앞으로 가져올 때 앱 자신의 접근성 요청(`AXFrontmost`)을 먼저 쓰고, 안 되면 LaunchServices(`open`)를 씁니다. 대상 창이 키 창이 아니면 첫 클릭이 창을 활성화하는 데만 쓰일 수 있어서, 키 창이 되지 않으면 결과의 `warnings`에 적습니다.
+- 앞에 있던 앱을 되돌리는 방법도 같습니다. 번들이 없는 앱은 `AXFrontmost`만 시도합니다.
 - `AXPress`는 앱 안에서 처리되는 시간만큼 걸립니다. AppKit 체크박스는 한 번에 약 100 ms가 듭니다.
 - 요소의 이름은 `AXTitle`이고, 비어 있으면 `AXDescription`입니다. 둘 다 비어 있는 요소는 이름이 없으므로 `role`만으로 찾거나 ref로 지정해야 합니다.
 
 ### Linux
 
 - Wayland에서는 전역 입력 감시가 불가능해서 사용자 개입 감지가 없습니다. 중단 수단은 MCP 취소뿐입니다. X11에서도 현재는 같습니다.
+- 점유(합성 입력)는 X11만 지원합니다. `WAYLAND_DISPLAY`가 설정된 세션은 `DISPLAY`(XWayland)가 있어도 Wayland로 보고 거절하며, XTEST 확장이 없는 X 서버도 거절합니다. 창은 `_NET_ACTIVE_WINDOW`로 활성화하고(창 관리자가 없으면 올리고 입력 포커스를 직접 줍니다), 클릭 좌표는 AT-SPI Component의 화면 좌표(extents)를 씁니다. 접근성 창에 맞는 X 창은 `_NET_WM_PID`와 창 제목, 위치로 고릅니다. 비밀번호 필드에 포커스가 있는지는 창의 접근성 트리에서 비밀번호 필드를 찾아 확인합니다(250 ms마다 다시 찾음). 트리가 3000개 노드를 넘거나 읽는 데 1.5초가 넘게 걸려 전체를 확인하지 못하면 비밀번호 필드가 아니라고 말할 수 없으므로, 키보드 입력(`key`, `type`)을 보내지 않고 `input_failed`로 실패합니다(큰 웹 페이지가 그렇습니다). `click`은 이 검사를 하지 않습니다.
 - Qt와 Chromium 앱은 접근성이 꺼져 있으면 트리를 내놓지 않습니다. 다음 중 하나로 켭니다.
   - 세션 전체: `busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true`(GNOME은 `gsettings set org.gnome.desktop.interface toolkit-accessibility true`)
   - Qt 앱: 환경 변수 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`을 주고 앱을 다시 실행합니다.
@@ -285,6 +364,7 @@ macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자�
 - 사용자의 맨 앞 앱은 모든 macOS 실행에서 바뀌지 않았습니다.
 - 비교용 참고 수치입니다(이 서버가 아니라 과제 배경에서 따로 측정한 값입니다). omp `computer`로 같은 계산기 작업을 하면 41.7초이고, macOS AX를 직접 호출하면 0.46~0.53초입니다.
 - 사용자 개입 감지는 합성 키 입력으로 확인했습니다. 다른 앱이 맨 앞일 때의 입력은 무시하고, 대상 앱이 맨 앞일 때의 입력은 `user_intervened`로, Esc 두 번은 `user_abort`로 멈췄습니다.
+- 점유 시나리오(`takeover`)를 Linux X11(컨테이너의 Xvfb 1280×800, openbox, AT-SPI, GTK3 시험 앱)에서 실행해 통과했습니다. 클릭 1회, Esc 두 번, 한글을 섞은 글자 입력, 키 편집으로 이루어진 4개 항목이 모두 통과했습니다(서버 시간 약 1.8초이고 그중 1.2초는 계획의 `wait`입니다). 배너 창은 계획 동안 하나 떠 있다가 사라졌고, 앞에 있던 창과 포인터가 돌아왔으며, 비밀번호 필드의 `key`·`type`은 `secure_field`로 거절했습니다. 대문자, 기호, 악센트 문자, 한글, 이모지가 섞인 문자열이 그대로 입력됐고, 실행 중 다른 창이 앞으로 오면 `focus_lost`로 멈췄습니다. 서버를 강제로 종료하면 배너가 1초 안에 사라졌습니다. Wayland와 `DISPLAY`가 없는 세션은 계획의 어떤 항목도 실행하기 전에 `takeover_unavailable`로 거절했습니다.
 
 ## 검증 방법
 
@@ -297,10 +377,13 @@ scripts/verify_live.py --scenario calculator  # macOS: 계산기 곱셈 10개
 scripts/verify_live.py --scenario checkboxes  # 체크박스 앱(AppKit/GTK3) 홀수 10개
 scripts/verify_live.py --scenario extras      # setValue, insertText, focus, 비밀번호 필드, diff, 스크린샷
 scripts/verify_live.py --scenario guard       # macOS: 사용자 개입 감지(합성 키 입력)
+scripts/verify_live.py --scenario takeover    # 점유: click·key·type, 배너, 되돌리기, 비밀번호 필드 거절
+scripts/verify_live.py --scenario takeover-guard  # macOS: 점유 중 사용자의 키와 Esc 두 번이 run을 멈추고 모두 되돌림
 ```
 
 - 실제 검증은 모두 서버를 stdio로 실행하는 MCP 클라이언트(`scripts/mcp_client.py`)를 통해 진행합니다. 시험 앱은 검증이 끝나면 종료합니다.
 - `guard` 시나리오는 계산기와 시험 앱을 잠깐 맨 앞으로 가져온 뒤 원래 앱을 복원하므로 기본 실행에 포함하지 않습니다.
+- `takeover`와 `takeover-guard` 시나리오는 시험 앱을 맨 앞으로 가져오고 포인터를 움직이며 키를 보내므로 기본 실행에 포함하지 않습니다. 실행하는 동안에는 마우스와 키보드를 만지지 않습니다. 사용자의 입력은 점유를 멈추게 하므로(`user_intervened`) 시나리오가 실패합니다. Linux의 `takeover`는 X11 세션에서 시험 앱(GTK3)을 띄워 실행하며, 배너와 포인터 확인에는 `xdotool`이 필요합니다. 없으면 그 확인만 건너뜁니다.
 - Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다. 스크린샷 확인까지 통과하려면 시험에 쓰는 바이너리로 먼저 `install`을 실행합니다. 하지 않으면 확인 창 때문에 포털 오류가 나며, 스크립트는 이를 문서화된 동작으로 처리합니다.
 - 임시 서버 하나로 호출해 보려면 `scripts/mcp_client.py windows '{"app":"Calculator"}'`처럼 실행합니다.
 
@@ -314,6 +397,8 @@ src/
   tools.rs                도구 정의(스키마)와 인자 검사, 결과 포장
   cancel.rs               취소 토큰
   lock.rs                 프로세스 간 입력 잠금(flock)
+  keys.rs                 키 조합(`cmd+shift+g`) 파서
+  banner.rs               점유 배너 자식 프로세스(시작, ready 대기, 종료)
   roles.rs                역할 어휘 통일
   safety.rs               금지 앱 정책
   engine/                 플랫폼과 무관한 엔진
@@ -325,13 +410,15 @@ src/
     tests.rs              가짜 백엔드로 하는 엔진 테스트
   backend/
     mod.rs                Backend trait과 공통 타입
+    takeover.rs           점유 세션 trait과 오류
+    x11_logic.rs          X 서버 없이 시험하는 X11 논리(세션 종류, 키심, 키 매핑, 창 고르기)
     fake.rs               테스트용 메모리 백엔드
-    macos/                AX FFI, 앱 탐색, 입력 감시(이벤트 탭), 창 캡처
-    linux/                AT-SPI D-Bus 클라이언트, xdg-desktop-portal 스크린샷과 앱 ID 등록, 포털 권한 저장소 클라이언트
+    macos/                AX FFI, 앱 탐색, 입력 감시(이벤트 탭), 창 캡처, 합성 입력(synth.rs), 점유(takeover.rs), 배너 창(banner.rs)
+    linux/                AT-SPI D-Bus 클라이언트, xdg-desktop-portal 스크린샷과 앱 ID 등록, 포털 권한 저장소 클라이언트, X11 점유(x11.rs), 배너 창(banner.rs)
   setup/                  install, uninstall, status 명령(Linux: 데스크톱 항목과 권한 저장, macOS: 권한 확인)
 tests/
   stdio.rs                실제 바이너리를 stdio로 띄우는 테스트
-  fixtures/               시험 앱(AppKit, GTK3)과 합성 키 입력 도구
+  fixtures/               시험 앱(AppKit, GTK3), 합성 키 입력 도구, 화면 상태 조회 도구(커서, 배너 창)
 scripts/
   mcp_client.py           최소 MCP 클라이언트
   verify_live.py          실제 데스크톱 검증

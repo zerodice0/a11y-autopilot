@@ -1,12 +1,17 @@
 //! In-memory backend used by the engine and protocol tests.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Check, Children, InputGuard,
-    Interruption, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
+    Interruption, NodeInfo, ReadOpts, Rect, Screenshot, States, Takeover, TakeoverError,
+    TakeoverErrorKind, ValueArg, ValueRead, WindowInfo,
 };
+use crate::keys::KeyCombo;
+use crate::lock::InputLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FakeEl(pub usize);
@@ -25,6 +30,67 @@ pub struct FakeNode {
     pub children: Vec<usize>,
     /// The element no longer exists: every access reports it as stale.
     pub dead: bool,
+    /// Where the element is on the screen; `None` for an element that is not shown.
+    pub frame: Option<Rect>,
+}
+
+/// Called with each synthetic input as it is sent.
+pub type InputHook = Box<dyn FnMut(&str) + Send>;
+
+/// Scripted conditions and records of the fake takeover.
+pub struct FakeTakeover {
+    /// `takeover_support` fails with this message.
+    pub unavailable: Option<String>,
+    /// Showing the banner fails with this message.
+    pub banner_error: Option<String>,
+    /// The system reports secure input.
+    pub secure_input: bool,
+    /// Secure input turns on once this many inputs have been sent.
+    pub secure_input_after: Option<usize>,
+    /// The focused element is a password field.
+    pub focused_secure: bool,
+    /// Another app is in front of the target app.
+    pub frontmost_other: bool,
+    /// The screens, in screen points.
+    pub screens: Vec<Rect>,
+    /// While the takeover ends, the fake tries to take this lock and notes
+    /// whether somebody held it.
+    pub lock_probe: Option<PathBuf>,
+
+    /// Lifecycle: `banner:start`, `activate:<app>`, `banner:stop`,
+    /// `restore:front`, `restore:cursor`.
+    pub events: Vec<String>,
+    /// Synthetic input that was sent: `click:<x>,<y>`, `key:<combo>`, `type:<text>`.
+    pub inputs: Vec<String>,
+    /// Whether the input lock was held when the takeover ended (needs `lock_probe`).
+    pub lock_held_at_end: Option<bool>,
+    /// Called with each input as it is sent.
+    pub on_input: Option<InputHook>,
+}
+
+impl Default for FakeTakeover {
+    fn default() -> Self {
+        Self {
+            unavailable: None,
+            banner_error: None,
+            secure_input: false,
+            secure_input_after: None,
+            focused_secure: false,
+            frontmost_other: false,
+            screens: vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
+            lock_probe: None,
+            events: Vec::new(),
+            inputs: Vec::new(),
+            lock_held_at_end: None,
+            on_input: None,
+        }
+    }
+}
+
+impl FakeTakeover {
+    pub fn count(&self, event: &str) -> usize {
+        self.events.iter().filter(|e| e.as_str() == event).count()
+    }
 }
 
 type Hook = Box<dyn FnMut(&mut FakeState, usize, &str) + Send>;
@@ -43,6 +109,7 @@ pub struct FakeState {
     pub leak_secure_values: bool,
     /// Time every `read` takes (a slow app).
     pub read_delay: std::time::Duration,
+    pub takeover: FakeTakeover,
     hook: Option<Hook>,
 }
 
@@ -132,6 +199,16 @@ impl FakeBackend {
         self.with(|s| s.log.clone())
     }
 
+    /// Synthetic input sent so far.
+    pub fn inputs(&self) -> Vec<String> {
+        self.with(|s| s.takeover.inputs.clone())
+    }
+
+    /// Takeover lifecycle events so far.
+    pub fn takeover_events(&self) -> Vec<String> {
+        self.with(|s| s.takeover.events.clone())
+    }
+
     pub fn script_guard(&self, after_polls: usize, interruption: Interruption) {
         *self.guard.lock().unwrap() = Some(GuardScript {
             after_polls,
@@ -154,6 +231,107 @@ impl FakeBackend {
             s.hook = Some(hook);
         }
         Ok(())
+    }
+}
+
+struct FakeTakeoverSession {
+    state: Arc<Mutex<FakeState>>,
+    ended: bool,
+}
+
+impl FakeTakeoverSession {
+    /// The checks every input makes first, as the real backends do.
+    fn check(&self, keyboard: bool) -> Result<(), TakeoverError> {
+        let s = self.state.lock().unwrap();
+        let t = &s.takeover;
+        if t.secure_input {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::SecureInput,
+                "secure input is on",
+            ));
+        }
+        if t.frontmost_other {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::FocusLost,
+                "another app is in front",
+            ));
+        }
+        if keyboard && t.focused_secure {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::SecureField,
+                "the focused element is a password field",
+            ));
+        }
+        Ok(())
+    }
+
+    fn record(&self, input: String) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(hook) = s.takeover.on_input.as_mut() {
+            hook(&input);
+        }
+        s.takeover.inputs.push(input);
+        if s.takeover.secure_input_after == Some(s.takeover.inputs.len()) {
+            s.takeover.secure_input = true;
+        }
+    }
+}
+
+impl Takeover for FakeTakeoverSession {
+    fn click(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        self.check(false)?;
+        let on_screen = self
+            .state
+            .lock()
+            .unwrap()
+            .takeover
+            .screens
+            .iter()
+            .any(|screen| screen.contains(x, y));
+        if !on_screen {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::Offscreen,
+                "the point is not on any screen",
+            ));
+        }
+        self.record(format!("click:{x},{y}"));
+        Ok(())
+    }
+
+    fn key(&mut self, combo: &KeyCombo) -> Result<(), TakeoverError> {
+        self.check(true)?;
+        self.record(format!("key:{combo}"));
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), TakeoverError> {
+        self.check(true)?;
+        self.record(format!("type:{text}"));
+        Ok(())
+    }
+
+    fn end(&mut self) -> Vec<String> {
+        if self.ended {
+            return Vec::new();
+        }
+        self.ended = true;
+        let mut s = self.state.lock().unwrap();
+        s.takeover.events.push("banner:stop".into());
+        s.takeover.events.push("restore:front".into());
+        s.takeover.events.push("restore:cursor".into());
+        if let Some(path) = s.takeover.lock_probe.clone() {
+            let held = InputLock::new(path)
+                .acquire(Duration::ZERO, || false)
+                .is_err();
+            s.takeover.lock_held_at_end = Some(held);
+        }
+        Vec::new()
+    }
+}
+
+impl Drop for FakeTakeoverSession {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -322,5 +500,49 @@ impl Backend for FakeBackend {
             polls: AtomicUsize::new(0),
             script: *self.guard.lock().unwrap(),
         })
+    }
+
+    fn takeover_support(&self) -> Result<(), TakeoverError> {
+        match self.with(|s| s.takeover.unavailable.clone()) {
+            Some(message) => Err(TakeoverError::unavailable(message)),
+            None => Ok(()),
+        }
+    }
+
+    fn frame(&self, el: &FakeEl) -> BackendResult<Option<Rect>> {
+        let s = self.state.lock().unwrap();
+        let node = s
+            .nodes
+            .get(el.0)
+            .ok_or_else(|| BackendError::stale("no such node"))?;
+        if node.dead {
+            return Err(BackendError::stale("dead node"));
+        }
+        Ok(node.frame)
+    }
+
+    fn begin_takeover(
+        &self,
+        window: &WindowInfo<FakeEl>,
+    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        let mut s = self.state.lock().unwrap();
+        // The same order as the real backends: refuse before anything is shown.
+        if s.takeover.secure_input {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::SecureInput,
+                "secure input is on",
+            ));
+        }
+        if let Some(message) = s.takeover.banner_error.clone() {
+            return Err(TakeoverError::new(TakeoverErrorKind::Banner, message));
+        }
+        s.takeover.events.push("banner:start".into());
+        s.takeover
+            .events
+            .push(format!("activate:{}", window.app.name));
+        Ok(Box::new(FakeTakeoverSession {
+            state: Arc::clone(&self.state),
+            ended: false,
+        }))
     }
 }

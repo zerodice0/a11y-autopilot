@@ -31,11 +31,13 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(2);
 
-const INSTRUCTIONS: &str = "Operates desktop apps through accessibility APIs only (no synthetic keyboard or mouse input). \
+const INSTRUCTIONS: &str = "Operates desktop apps through accessibility APIs; it sends no keyboard or mouse input unless a step asks for it. \
 Typical flow: desktop_windows to find a window id, desktop_observe to read its tree and get [ref=eN] handles, \
 then desktop_run to execute a whole plan of steps (press, setValue, insertText, focus, perform, wait) with expectations in one call. \
 desktop_run also accepts an app name instead of a window id, so a plan that targets elements by role and name needs no desktop_windows call first. \
-Password managers and system security prompts are refused, and password field values are never read.";
+Only when accessibility cannot do something (web content without a press action, shortcuts, file dialogs), steps click, key and type, each with takeover: true, send real mouse and keyboard events. \
+Such a run takes over the user's pointer and keyboard: a banner is shown on every screen while it lasts, the app is brought to the front, and afterwards the app that was in front and the pointer are put back; the user's own input or Esc twice stops it. Prefer accessibility steps. \
+Password managers and system security prompts are refused, and password field values are never read, written or typed into.";
 
 struct Shared<W> {
     out: Mutex<W>,

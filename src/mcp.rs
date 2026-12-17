@@ -92,7 +92,7 @@ fn initialize_result(params: Option<&Value>) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": SERVER_NAME, "title": "Desktop accessibility", "version": SERVER_VERSION },
-        "instructions": INSTRUCTIONS,
+        "instructions": format!("{INSTRUCTIONS} {}", crate::browser::tools::INSTRUCTIONS),
     })
 }
 
@@ -388,7 +388,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            7
         );
         assert_eq!(by_id(&m, 4).unwrap()["error"]["code"], -32601);
         assert_eq!(m.len(), 4, "the initialized notification gets no reply");

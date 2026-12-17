@@ -1,0 +1,352 @@
+//! A model of a web page that answers the extension's requests, for tests of
+//! everything on this side of the relay.
+
+use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::ax::{canonical_role, Tri};
+use super::client::{Relay, RelayError, RelayEvent};
+use super::frame::{read_json, MAX_NATIVE_FRAME};
+use super::hub::Hub;
+use super::protocol::{RemoteError, PROTOCOL_VERSION};
+
+/// The tab the page lives in.
+pub const TAB: i64 = 5;
+
+#[derive(Clone)]
+pub struct PageNode {
+    pub backend: i64,
+    parent: Option<usize>,
+    role: &'static str,
+    pub name: String,
+    pub value: Option<String>,
+    pub pressed: Option<Tri>,
+    pub checked: Option<Tri>,
+    pub disabled: bool,
+    secure: bool,
+    dom_id: &'static str,
+}
+
+pub fn node(
+    backend: i64,
+    parent: Option<usize>,
+    role: &'static str,
+    name: &str,
+    dom_id: &'static str,
+) -> PageNode {
+    PageNode {
+        backend,
+        parent,
+        role,
+        name: name.to_string(),
+        value: None,
+        pressed: None,
+        checked: None,
+        disabled: false,
+        secure: false,
+        dom_id,
+    }
+}
+
+impl PageNode {
+    fn to_json(&self, with_parent: bool) -> Value {
+        let mut v = json!({"backend": self.backend, "role": self.role, "name": &self.name});
+        if with_parent {
+            v["parent"] = json!(self.parent);
+        }
+        if let Some(value) = &self.value {
+            v["value"] = json!(value);
+        }
+        let tri = |t: Tri| match t {
+            Tri::On => "true",
+            Tri::Off => "false",
+            Tri::Mixed => "mixed",
+        };
+        if let Some(p) = self.pressed {
+            v["pressed"] = json!(tri(p));
+        }
+        if let Some(c) = self.checked {
+            v["checked"] = json!(tri(c));
+        }
+        if self.disabled {
+            v["disabled"] = json!(true);
+        }
+        if self.secure {
+            v["secure"] = json!(true);
+            // A careless extension would send the masked value; the server must not show it.
+            v["value"] = json!("•••••••");
+        }
+        v
+    }
+}
+
+/// The fixture page of the live checks, as an in-memory model.
+pub struct FakePage {
+    pub nodes: Vec<PageNode>,
+    /// One entry per request: `snapshot`, `read:<backend>`, `act:<op>:<backend or ->`, ...
+    pub log: Vec<String>,
+    pub events: VecDeque<RelayEvent>,
+    /// Send this event once this many `act` requests were handled.
+    pub detach_after_acts: Option<(usize, String)>,
+    /// Redraw the page when the next `act` arrives, so that its target is gone.
+    pub redraw_on_next_act: bool,
+    /// Called when an `act` arrives.
+    pub on_act: Option<Box<dyn FnMut() + Send>>,
+    /// Answer every `act` with this error.
+    pub act_error: Option<RemoteError>,
+    /// `read` requests after which "제거 결과" turns pressed on its own.
+    pub press_after_reads: Option<usize>,
+    /// Tabs besides this one, as `tabs` lists them.
+    pub other_tabs: Vec<Value>,
+    pub reads: usize,
+    pub acts: usize,
+}
+
+pub fn page() -> FakePage {
+    let mut nodes = vec![
+        node(1, None, "RootWebArea", "Media tester", ""),
+        node(2, Some(0), "button", "이미지·영상 열기", "open"),
+        node(3, Some(0), "status", "", "status"),
+        node(4, Some(2), "StaticText", "열린 파일 없음", ""),
+        node(5, Some(0), "group", "미리보기 모드", ""),
+        node(6, Some(4), "button", "원본", "m-orig"),
+        node(7, Some(4), "button", "제거 결과", "m-removed"),
+        node(8, Some(0), "spinbutton", "재생 시각(초)", "t"),
+        node(9, Some(0), "textbox", "비밀번호", "pw"),
+        node(10, Some(0), "button", "비활성 버튼", "dis"),
+        node(11, Some(0), "checkbox", "자동 재생", "auto"),
+    ];
+    nodes[5].pressed = Some(Tri::On);
+    nodes[6].pressed = Some(Tri::Off);
+    nodes[7].value = Some("0".into());
+    nodes[8].secure = true;
+    nodes[9].disabled = true;
+    nodes[10].checked = Some(Tri::Off);
+    FakePage {
+        nodes,
+        log: Vec::new(),
+        events: VecDeque::new(),
+        detach_after_acts: None,
+        redraw_on_next_act: false,
+        on_act: None,
+        act_error: None,
+        press_after_reads: None,
+        other_tabs: Vec::new(),
+        reads: 0,
+        acts: 0,
+    }
+}
+
+impl FakePage {
+    pub fn by_backend(&mut self, backend: i64) -> Option<&mut PageNode> {
+        self.nodes.iter_mut().find(|n| n.backend == backend)
+    }
+
+    pub fn named(&mut self, name: &str) -> &mut PageNode {
+        self.nodes
+            .iter_mut()
+            .find(|n| n.name == name)
+            .expect("a node with that name")
+    }
+
+    /// How many requests of the log start with `prefix`.
+    pub fn count(&self, prefix: &str) -> usize {
+        self.log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    pub fn redraw(&mut self) {
+        for n in &mut self.nodes {
+            n.backend += 1000;
+        }
+    }
+
+    fn stale(backend: i64) -> RemoteError {
+        RemoteError::new("stale_node", format!("no node {backend}"))
+    }
+
+    fn act(&mut self, params: &Value) -> Result<Value, RemoteError> {
+        let op = params["op"].as_str().unwrap_or("?").to_string();
+        let backend = params.get("backend").and_then(Value::as_i64);
+        self.log.push(format!(
+            "act:{op}:{}",
+            backend.map_or("-".into(), |b| b.to_string())
+        ));
+        self.acts += 1;
+        if let Some(on_act) = &mut self.on_act {
+            on_act();
+        }
+        if self.redraw_on_next_act {
+            self.redraw_on_next_act = false;
+            self.redraw();
+            return Err(Self::stale(backend.unwrap_or(-1)));
+        }
+        if let Some(e) = &self.act_error {
+            return Err(e.clone());
+        }
+        let Some(backend) = backend else {
+            return Ok(json!({}));
+        };
+        let identity = params.get("identity").cloned();
+        let Some(n) = self.by_backend(backend) else {
+            return Err(Self::stale(backend));
+        };
+        if let Some(id) = identity {
+            let role = canonical_role(n.role);
+            let same_name = id["name"].as_str().unwrap_or("") == n.name.as_str();
+            if id["role"].as_str() != Some(role.as_str()) || !same_name {
+                let mut e = RemoteError::new("stale_ref", "identity changed");
+                e.detail = Some(json!({"role": role, "name": &n.name}));
+                return Err(e);
+            }
+        }
+        if n.disabled {
+            return Err(RemoteError::new("disabled", "disabled"));
+        }
+        match op.as_str() {
+            "click" => {
+                if let Some(p) = n.pressed {
+                    n.pressed = Some(if p == Tri::On { Tri::Off } else { Tri::On });
+                }
+                if let Some(c) = n.checked {
+                    n.checked = Some(if c == Tri::On { Tri::Off } else { Tri::On });
+                }
+            }
+            "fill" => n.value = params["value"].as_str().map(str::to_string),
+            "type" => {
+                let typed = params["text"].as_str().unwrap_or("");
+                n.value = Some(format!("{}{typed}", n.value.as_deref().unwrap_or("")));
+            }
+            "setFiles" => {
+                let file = params["files"][0].as_str().unwrap_or("");
+                let base = file.rsplit('/').next().unwrap_or(file).to_string();
+                if let Some(status) = self.nodes.iter_mut().find(|n| n.role == "StaticText") {
+                    status.name = format!("열린 파일: {base}");
+                }
+            }
+            _ => {}
+        }
+        Ok(json!({}))
+    }
+
+    /// Answers a request the way the extension does.
+    pub fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RemoteError> {
+        if method != "tabs" {
+            assert_eq!(params["tab"], TAB, "every request names the tab");
+        }
+        match method {
+            "tabs" => {
+                let mut tabs = vec![json!({
+                    "tab": TAB, "window": 1, "title": "Media tester",
+                    "url": "http://127.0.0.1:8765/", "active": true
+                })];
+                tabs.extend(self.other_tabs.iter().cloned());
+                Ok(json!({ "tabs": tabs }))
+            }
+            "attach" | "release" => {
+                self.log.push(method.to_string());
+                Ok(json!({}))
+            }
+            "snapshot" => {
+                self.log.push("snapshot".into());
+                let nodes: Vec<Value> = self.nodes.iter().map(|n| n.to_json(true)).collect();
+                Ok(
+                    json!({"url": "http://127.0.0.1:8765/", "title": "Media tester", "nodes": nodes}),
+                )
+            }
+            "read" => {
+                let backend = params["backend"].as_i64().unwrap();
+                self.log.push(format!("read:{backend}"));
+                self.reads += 1;
+                if self.press_after_reads.is_some_and(|n| self.reads > n) {
+                    self.named("제거 결과").pressed = Some(Tri::On);
+                }
+                match self.by_backend(backend) {
+                    Some(n) => Ok(json!({"node": n.to_json(false)})),
+                    None => Err(Self::stale(backend)),
+                }
+            }
+            "query" => {
+                let selector = params["selector"].as_str().unwrap().to_string();
+                self.log.push(format!("query:{selector}"));
+                let wanted = selector.trim_start_matches('#').to_string();
+                let matches: Vec<Value> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        if selector == ".any-button" {
+                            n.role == "button"
+                        } else {
+                            n.dom_id == wanted
+                        }
+                    })
+                    .map(|n| n.to_json(false))
+                    .collect();
+                Ok(json!({"count": matches.len(), "matches": matches}))
+            }
+            "act" => {
+                let result = self.act(params);
+                if self
+                    .detach_after_acts
+                    .as_ref()
+                    .is_some_and(|(n, _)| self.acts >= *n)
+                {
+                    let (_, reason) = self.detach_after_acts.take().unwrap();
+                    self.events
+                        .push_back(RelayEvent::Detached { tab: TAB, reason });
+                }
+                result
+            }
+            other => Err(RemoteError::new("unknown_method", other)),
+        }
+    }
+}
+
+impl Relay for FakePage {
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        _timeout: Duration,
+    ) -> Result<Value, RelayError> {
+        self.handle(method, &params).map_err(RelayError::Remote)
+    }
+
+    fn poll_event(&mut self) -> Option<RelayEvent> {
+        self.events.pop_front()
+    }
+}
+
+/// An extension that serves `page`: it greets the hub and answers what the hub
+/// sends over `extension_end`, the other end of the pipe the hub was built on.
+pub fn serve_extension(hub: &Arc<Hub>, mut extension_end: UnixStream, page: &Arc<Mutex<FakePage>>) {
+    hub.on_extension_message(json!({
+        "event": "hello", "protocol": PROTOCOL_VERSION, "version": "test", "browser": "Chrome/test"
+    }));
+    let hub = Arc::clone(hub);
+    let page = Arc::clone(page);
+    thread::spawn(move || {
+        while let Ok(Some(request)) = read_json(&mut extension_end, MAX_NATIVE_FRAME) {
+            let method = request["method"].as_str().unwrap_or("").to_string();
+            let (answer, events) = {
+                let mut page = page.lock().unwrap();
+                let answer = page.handle(&method, &request["params"]);
+                (answer, std::mem::take(&mut page.events))
+            };
+            let reply = match answer {
+                Ok(result) => json!({"id": request["id"], "result": result}),
+                Err(e) => json!({"id": request["id"], "error": e.to_json()}),
+            };
+            hub.on_extension_message(reply);
+            for RelayEvent::Detached { tab, reason } in events {
+                hub.on_extension_message(
+                    json!({"event": "detached", "tab": tab, "reason": reason}),
+                );
+            }
+        }
+    });
+}

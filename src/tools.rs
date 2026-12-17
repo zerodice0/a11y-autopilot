@@ -120,6 +120,16 @@ fn step_schema() -> Value {
 
 /// The `tools/list` result.
 pub fn definitions() -> Value {
+    let mut tools = desktop_definitions();
+    tools
+        .as_array_mut()
+        .expect("an array")
+        .extend(crate::browser::tools::definitions());
+    tools
+}
+
+/// The definitions of the desktop tools.
+fn desktop_definitions() -> Value {
     json!([
         {
             "name": "desktop_windows",
@@ -238,6 +248,9 @@ pub fn call<B: Backend>(
         "desktop_observe" => observe(engine, args),
         "desktop_run" => run(engine, args, cancel),
         "desktop_screenshot" => screenshot(engine, args),
+        "browser_tabs" | "browser_observe" | "browser_run" => {
+            return crate::browser::tools::call(name, args, cancel)
+        }
         _ => return None,
     })
 }
@@ -323,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn four_tools_are_defined_with_object_schemas() {
+    fn the_desktop_and_browser_tools_are_defined_with_object_schemas() {
         let defs = definitions();
         let names: Vec<&str> = defs
             .as_array()
@@ -337,7 +350,10 @@ mod tests {
                 "desktop_windows",
                 "desktop_observe",
                 "desktop_run",
-                "desktop_screenshot"
+                "desktop_screenshot",
+                "browser_tabs",
+                "browser_observe",
+                "browser_run"
             ]
         );
         for d in defs.as_array().unwrap() {

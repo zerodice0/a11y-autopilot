@@ -82,7 +82,10 @@ fn the_binary_speaks_mcp_over_stdio() {
             "desktop_windows",
             "desktop_observe",
             "desktop_run",
-            "desktop_screenshot"
+            "desktop_screenshot",
+            "browser_tabs",
+            "browser_observe",
+            "browser_run"
         ]
     );
 

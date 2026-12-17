@@ -8,6 +8,7 @@
 //! accessibility action, value or text interface.
 
 pub mod backend;
+pub mod browser;
 pub mod cancel;
 pub mod engine;
 pub mod lock;

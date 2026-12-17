@@ -11,9 +11,14 @@
 //! * macOS: permissions belong to the app that launched the server, such as a
 //!   terminal, and only the user can grant them in System Settings. The commands
 //!   report what this process inherited and where the missing ones go.
+//!
+//! On both platforms the same commands also manage the browser relay's native
+//! messaging host manifest, which tells Chrome it may start this program for the
+//! a11y-autopilot extension.
 
 use std::process::ExitCode;
 
+mod browser;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -29,6 +34,22 @@ pub enum Command {
 /// Runs a setup command and returns the process exit status: success when the
 /// command finished and nothing it checks is missing.
 pub fn run(command: Command) -> ExitCode {
+    let desktop = run_desktop(command);
+    println!();
+    println!("Browser relay (Chrome extension):");
+    let relay = browser::run(command);
+    // The browser relay is optional, so `status` reports on it without failing for it;
+    // the exit status of `status` stays about the desktop permissions. `install` and
+    // `uninstall` do fail when they cannot do their part of the work.
+    let relay_ok = relay || command == Command::Status;
+    if desktop == ExitCode::SUCCESS && relay_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_desktop(command: Command) -> ExitCode {
     #[cfg(target_os = "linux")]
     {
         linux::run(command)

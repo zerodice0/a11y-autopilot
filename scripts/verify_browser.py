@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Live verification of the browser relay: the extension in a real Chrome.
+
+Starts a Chrome for Testing (or Chromium) with a temporary profile, loads the
+extension from `extension/` into it, serves `tests/fixtures/browser_page.html`
+from a local HTTP server and drives that page through the MCP tools
+`browser_tabs`, `browser_observe` and `browser_run` of the built binary.
+
+It never touches the Chrome of the user: the browser has its own profile
+directory, its native messaging host manifest sits in that profile, and the
+relay socket is in a temporary directory (`A11Y_AUTOPILOT_RELAY_SOCKET`).
+Everything it starts is stopped and removed again.
+
+    scripts/verify_browser.py
+    scripts/verify_browser.py --chrome /path/to/chrome --bin target/release/a11y-autopilot
+    scripts/verify_browser.py --headed        # show the browser window
+
+Chrome 137 and later branded builds ignore `--load-extension`; use Chrome for
+Testing or Chromium (Playwright's Chromium works). The script looks for it in
+$CHROME_FOR_TESTING and in Playwright's browser cache.
+"""
+
+import argparse
+import base64
+import glob
+import hashlib
+import http.server
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+from mcp_client import McpClient  # noqa: E402
+
+HOST_NAME = "io.github.zerodice0.a11y_autopilot"
+IS_MAC = platform.system() == "Darwin"
+
+
+def log(message):
+    print(message, flush=True)
+
+
+# --------------------------------------------------------------------------- setup
+
+
+def find_chrome(explicit):
+    candidates = [explicit, os.environ.get("CHROME_FOR_TESTING")]
+    home = os.path.expanduser("~")
+    if IS_MAC:
+        candidates += sorted(
+            glob.glob(
+                f"{home}/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+            ),
+            reverse=True,
+        )
+        candidates += sorted(
+            glob.glob(f"{home}/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"),
+            reverse=True,
+        )
+    else:
+        candidates += sorted(glob.glob(f"{home}/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"), reverse=True)
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    raise SystemExit("no Chrome for Testing or Chromium found; pass --chrome or set CHROME_FOR_TESTING")
+
+
+def extension_id(manifest_path):
+    """The extension id Chrome derives from the `key` of the manifest."""
+    key = json.load(open(manifest_path))["key"]
+    digest = hashlib.sha256(base64.b64decode(key)).digest()[:16]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest.hex())
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def serve_fixtures():
+    directory = os.path.join(ROOT, "tests", "fixtures")
+    handler = lambda *a, **kw: QuietHandler(*a, directory=directory, **kw)  # noqa: E731
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class Checks:
+    def __init__(self):
+        self.failed = []
+        self.count = 0
+
+    def check(self, name, ok, detail=""):
+        self.count += 1
+        log(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail and not ok else ""))
+        if not ok:
+            self.failed.append(name)
+        return ok
+
+
+# --------------------------------------------------------------------------- browser
+
+
+class Chrome:
+    def __init__(self, binary, profile, socket_path, debug_port, page_url, headed):
+        self.debug_port = debug_port
+        args = [
+            binary,
+            f"--user-data-dir={profile}",
+            f"--load-extension={os.path.join(ROOT, 'extension')}",
+            f"--remote-debugging-port={debug_port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--password-store=basic",
+            "--use-mock-keychain",
+        ]
+        if not headed:
+            args.append("--headless=new")
+        args.append(page_url)
+        env = dict(os.environ, A11Y_AUTOPILOT_RELAY_SOCKET=socket_path)
+        self.proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def targets(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as r:
+            return json.load(r)
+
+    def open_tab(self, url):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.debug_port}/json/new?{url}", method="PUT")
+        with urllib.request.urlopen(request, timeout=5) as r:
+            return json.load(r)
+
+    def close_tab(self, target_id):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/close/{target_id}", timeout=5):
+            pass
+
+    def stop(self):
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def tool(client, name, args, timeout=90):
+    """Calls a tool; returns (parsed JSON or text, is_error)."""
+    result, _ = client.call(name, args, timeout)
+    text = next((c["text"] for c in result["content"] if c["type"] == "text"), "")
+    try:
+        return json.loads(text), result.get("isError", False)
+    except ValueError:
+        return text, result.get("isError", False)
+
+
+def run(client, tab, items, **options):
+    return tool(client, "browser_run", {"tab": tab, "items": items, **options})
+
+
+def tree(client, tab, **options):
+    text, is_error = tool(client, "browser_observe", {"tab": tab, **options})
+    return text
+
+
+def reasons(report):
+    return [f["reason"] for f in report.get("failures", [])]
+
+
+def clear_log(client, tab):
+    run(client, tab, [{"id": "clear", "steps": [{"op": "click", "target": {"selector": "#clear"}}], "expect": {"target": {"selector": "#log"}, "equals": ""}}])
+
+
+def page_saw(client, tab, needles):
+    """The needles the page's event log does not contain (the log is read as text)."""
+    items = [{"id": n, "expect": {"target": {"role": "log", "name": "이벤트 기록"}, "contains": n}} for n in needles]
+    report, _ = run(client, tab, items, settleMs=500)
+    return [f["id"] for f in report.get("failures", [])]
+
+
+def ref_of(text, role, name):
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(f'- {role} "{name}"') and "[ref=" in stripped:
+            return stripped.split("[ref=", 1)[1].split("]", 1)[0]
+    return None
+
+
+# --------------------------------------------------------------------------- scenarios
+
+
+def scenario_connect(c, client):
+    deadline = time.monotonic() + 45
+    tab = None
+    last = None
+    while time.monotonic() < deadline:
+        data, is_error = tool(client, "browser_tabs", {})
+        last = data
+        if not is_error:
+            for t in data["tabs"]:
+                if t["title"] == "Media tester":
+                    tab = t
+            if tab:
+                break
+        time.sleep(0.5)
+    c.check("the extension connects and browser_tabs lists the fixture page", tab is not None, str(last)[:300])
+    if not tab:
+        return None
+    c.check("a tab lists its id, title, url, active flag and window", {"tab", "title", "url", "active", "window"} <= set(tab), str(tab))
+    data, _ = tool(client, "browser_tabs", {"query": "MEDIA"})
+    c.check("browser_tabs filters by a case-insensitive part of the title", [t["tab"] for t in data["tabs"]] == [tab["tab"]], str(data))
+    data, _ = tool(client, "browser_tabs", {"query": "no such page anywhere"})
+    c.check("browser_tabs returns nothing for a query that matches no tab", data["tabs"] == [], str(data))
+    return tab["tab"]
+
+
+def scenario_observe(c, client, tab):
+    text = tree(client, tab)
+    c.check("observe prints the page as role/name/ref lines", '- button "이미지·영상 열기" [ref=b' in text and '- heading "Media tester"' in text, text[:600])
+    c.check("observe shows states and values", '- button "원본"' in text and "(pressed)" in text and '- spinbutton "재생 시각(초)"' in text and ': "0"' in text, text[:900])
+    c.check("observe never shows the value or length of a password field", "hunter2" not in text and "•" not in text and 'securetextfield "비밀번호"' in text, text[:900])
+    c.check("observe leaves out wrappers and repeated text", "generic" not in text and "inlinetextbox" not in text.lower(), text[:900])
+    again = tree(client, tab, diff=True)
+    same = tree(client, tab, diff=True)
+    c.check("observe diff reports no changes on an unchanged page", "no changes" in same, same[:300])
+
+
+def scenario_media_workflow(c, client, tab, clip):
+    plan = [
+        {
+            "id": "open-file",
+            "steps": [{"op": "setFiles", "target": {"role": "button", "name": "이미지·영상 열기"}, "files": [clip["tilde"]]}],
+            "expect": {"target": {"selector": "#status"}, "contains": "열린 파일: clip.mp4"},
+        },
+        {
+            "id": "preview-mode",
+            "steps": [{"op": "click", "target": {"role": "button", "name": "제거 결과"}}],
+            "expect": {"target": {"role": "button", "name": "제거 결과"}, "state": "pressed"},
+        },
+        {
+            "id": "seek",
+            "steps": [{"op": "fill", "target": {"role": "spinbutton", "name": "재생 시각(초)"}, "value": 12}],
+            "expect": {"target": {"role": "spinbutton", "name": "재생 시각(초)"}, "equals": "12"},
+        },
+    ]
+    clear_log(client, tab)
+    started = time.monotonic()
+    report, is_error = run(client, tab, plan)
+    elapsed = time.monotonic() - started
+    c.check("open file, preview mode and seek run in one browser_run call", report.get("done") == 3 and not report.get("failures") and not is_error, json.dumps(report, ensure_ascii=False)[:600])
+    log(f"        one call, {report.get('ms')} ms inside the server, {elapsed * 1000:.0f} ms round trip")
+    missing = page_saw(client, tab, ["open-click", f"file:clip.mp4:{clip['size']}", "mode:m-removed", "t-input:12", "t-change:12"])
+    c.check("the page saw the click, the chosen file (a path with ~ was expanded), the mode button and the number field's input and change", not missing, f"missing {missing}")
+    text = tree(client, tab)
+    c.check("the toggled button reads as pressed and the other as not", re.search(r'button "제거 결과" \[ref=b\d+\] \(pressed\)', text) is not None and not re.search(r'button "원본" \[ref=b\d+\] \(pressed\)', text), text[:900])
+
+
+def scenario_fields(c, client, tab):
+    plan = [
+        {"id": "memo", "steps": [{"op": "fill", "target": {"role": "textbox", "name": "메모"}, "value": "안녕"}], "expect": {"target": {"role": "textbox", "name": "메모"}, "equals": "안녕"}},
+        {"id": "append", "steps": [{"op": "type", "target": {"role": "textbox", "name": "메모"}, "text": " 하세요"}], "expect": {"target": {"role": "textbox", "name": "메모"}, "equals": "안녕 하세요"}},
+        {"id": "enter", "steps": [{"op": "key", "target": {"role": "textbox", "name": "메모"}, "key": "Enter"}]},
+        {"id": "replace", "steps": [{"op": "fill", "target": {"role": "textbox", "name": "메모"}, "value": "새 값"}], "expect": {"target": {"role": "textbox", "name": "메모"}, "equals": "새 값"}},
+        {"id": "clear", "steps": [{"op": "fill", "target": {"role": "textbox", "name": "메모"}, "value": ""}], "expect": {"target": {"role": "textbox", "name": "메모"}, "equals": ""}},
+        {"id": "textarea", "steps": [{"op": "fill", "target": {"selector": "#desc"}, "value": "첫 줄\n둘째 줄"}], "expect": {"target": {"selector": "#desc"}, "pattern": "^첫 줄\\n둘째 줄$"}},
+        {"id": "editable", "steps": [{"op": "fill", "target": {"role": "textbox", "name": "편집기"}, "value": "편집 가능"}], "expect": {"target": {"role": "textbox", "name": "편집기"}, "contains": "편집 가능"}},
+        {"id": "decimal", "steps": [{"op": "fill", "target": {"role": "spinbutton", "name": "재생 시각(초)"}, "value": "7.5"}], "expect": {"target": {"role": "spinbutton", "name": "재생 시각(초)"}, "equals": "7.5"}},
+        {"id": "select-label", "steps": [{"op": "select", "target": {"role": "combobox", "name": "해상도"}, "label": "1080p"}], "expect": {"target": {"role": "combobox", "name": "해상도"}, "equals": "1080p"}},
+        {"id": "select-index", "steps": [{"op": "select", "target": {"selector": "#res"}, "index": 2}], "expect": {"target": {"role": "combobox", "name": "해상도"}, "equals": "4K"}},
+        {"id": "select-value", "steps": [{"op": "select", "target": {"selector": "#res"}, "value": "720"}], "expect": {"target": {"role": "combobox", "name": "해상도"}, "equals": "720p"}},
+        {"id": "checkbox", "steps": [{"op": "click", "target": {"role": "checkbox", "name": "자동 재생"}}], "expect": {"target": {"role": "checkbox", "name": "자동 재생"}, "state": "checked"}},
+        {"id": "scroll", "steps": [{"op": "click", "target": {"role": "button", "name": "맨 아래 버튼"}}]},
+    ]
+    clear_log(client, tab)
+    report, is_error = run(client, tab, plan)
+    c.check("fill, type, key, select and click work on fields, a textarea, an editable element and a select", report.get("done") == len(plan) and not report.get("failures"), json.dumps(report, ensure_ascii=False)[:900])
+    for needle, what in [
+        ("memo-input:안녕", "fill fires input"),
+        ("memo-change:안녕", "fill fires change"),
+        ("memo-input:안녕 하세요", "type appends at the end"),
+        ("memo-enter", "key Enter reaches the field"),
+        ("desc-input:첫 줄\n둘째 줄", "a textarea takes a multi-line value"),
+        ("editor-input:편집 가능", "an editable element takes text"),
+        ("res-change:1080", "select by label"),
+        ("res-change:2160", "select by index"),
+        ("res-change:720", "select by value"),
+        ("auto-change:true", "a checkbox click"),
+        ("bottom-click", "a button far below the fold is scrolled to and clicked"),
+    ]:
+        c.check(f"the page saw it: {what}", not page_saw(client, tab, [needle]), needle)
+
+
+def scenario_refs(c, client, tab):
+    text = tree(client, tab)
+    removed, original = ref_of(text, "button", "제거 결과"), ref_of(text, "button", "원본")
+    c.check("observe gives refs for buttons", removed is not None and original is not None, text[:500])
+    report, _ = run(
+        client,
+        tab,
+        [
+            {"id": "by-ref", "steps": [{"op": "click", "target": original}], "expect": {"target": original, "state": "pressed"}},
+            {"id": "by-ref-object", "steps": [{"op": "click", "target": {"ref": removed}}], "expect": {"target": {"ref": removed}, "state": "pressed"}},
+        ],
+    )
+    c.check("refs from browser_observe work in a later browser_run", report.get("done") == 2 and not report.get("failures"), json.dumps(report, ensure_ascii=False)[:600])
+
+
+def scenario_selectors(c, client, tab, clip):
+    report, _ = run(
+        client,
+        tab,
+        [
+            {"id": "hidden-input", "steps": [{"op": "setFiles", "target": {"selector": "input[type=file]"}, "files": [clip["absolute"]]}], "expect": {"target": {"selector": "#status"}, "contains": "clip.mp4"}},
+            {"id": "number", "steps": [{"op": "fill", "target": {"selector": "#t"}, "value": 3}], "expect": {"target": {"selector": "#t"}, "equals": "3"}},
+        ],
+    )
+    c.check("a CSS selector reaches a hidden file input and a number field", report.get("done") == 2 and not report.get("failures"), json.dumps(report, ensure_ascii=False)[:600])
+    report, _ = run(client, tab, [{"id": "many", "steps": [{"op": "click", "target": {"selector": "button"}}]}, {"id": "none", "steps": [{"op": "click", "target": {"selector": "#nothing"}}]}])
+    c.check("a selector that matches several elements or none fails the item", reasons(report) == ["ambiguous", "not_found"], json.dumps(report, ensure_ascii=False)[:600])
+
+
+def scenario_failures(c, client, tab):
+    clear_log(client, tab)
+    before = tree(client, tab)
+    plan = [
+        {"id": "disabled", "steps": [{"op": "click", "target": {"role": "button", "name": "비활성 버튼"}}]},
+        {"id": "covered", "steps": [{"op": "click", "target": {"role": "button", "name": "가려진 버튼"}}]},
+        {"id": "password", "steps": [{"op": "fill", "target": {"role": "password", "name": "비밀번호"}, "value": "x"}]},
+        {"id": "password-read", "expect": {"target": {"role": "securetextfield", "name": "비밀번호"}, "equals": "hunter2"}},
+        {"id": "missing", "steps": [{"op": "click", "target": {"role": "button", "name": "없는 버튼"}}]},
+        {"id": "ambiguous", "steps": [{"op": "click", "target": {"role": "button"}}]},
+        {"id": "wrong-number", "steps": [{"op": "fill", "target": {"selector": "#t"}, "value": 5}], "expect": {"target": {"selector": "#t"}, "equals": "6"}},
+        {"id": "never-pressed", "steps": [{"op": "wait", "until": {"target": {"role": "checkbox", "name": "자동 재생"}, "state": "unchecked"}, "timeoutMs": 150}]},
+        {"id": "bad-option", "steps": [{"op": "select", "target": {"selector": "#res"}, "label": "없는 해상도"}]},
+        {"id": "not-a-select", "steps": [{"op": "select", "target": {"selector": "#t"}, "value": "1"}]},
+    ]
+    report, is_error = run(client, tab, plan, settleMs=300)
+    got = {f["id"]: f for f in report.get("failures", [])}
+    for item_id, reason in [
+        ("disabled", "disabled"),
+        ("covered", "obscured"),
+        ("password", "secure_field"),
+        ("password-read", "secure_field"),
+        ("missing", "not_found"),
+        ("ambiguous", "ambiguous"),
+        ("wrong-number", "expect_mismatch"),
+        ("never-pressed", "wait_timeout"),
+        ("bad-option", "option_not_found"),
+        ("not-a-select", "action_unsupported"),
+    ]:
+        c.check(f"failure '{item_id}' is reported as {reason}", got.get(item_id, {}).get("reason") == reason, json.dumps(got.get(item_id), ensure_ascii=False))
+    wrong = got.get("wrong-number", {})
+    c.check("a failed expectation reports expected and actual", wrong.get("expected") == "6" and wrong.get("actual") == "5", json.dumps(wrong, ensure_ascii=False))
+    c.check("the covered button was not clicked", page_saw(client, tab, ["covered-click"]) == ["covered-click"])
+    c.check("nothing was typed into the password field", page_saw(client, tab, ["pw-input"]) == ["pw-input"])
+    text = tree(client, tab)
+    c.check("the password value never shows in the tree", "hunter2" not in text and "•" not in text, text[:300])
+
+
+def scenario_waits(c, client, tab):
+    report, _ = run(
+        client,
+        tab,
+        [
+            {
+                "id": "toast",
+                "steps": [
+                    {"op": "click", "target": {"role": "button", "name": "저장"}},
+                    {"op": "wait", "until": {"target": {"role": "alert"}, "contains": "저장됨"}, "timeoutMs": 3000},
+                    {"op": "wait", "until": {"target": {"role": "alert"}, "state": "gone"}, "timeoutMs": 3000},
+                ],
+            }
+        ],
+    )
+    c.check("a plan waits for a message to appear and to go away", report.get("done") == 1 and not report.get("failures"), json.dumps(report, ensure_ascii=False)[:600])
+
+
+def scenario_concurrency(c, client, tab, second):
+    result = {}
+
+    def slow():
+        result["slow"] = run(client, tab, [{"id": "slow", "steps": [{"op": "wait", "ms": 1500}, {"op": "fill", "target": {"selector": "#t"}, "value": 41}]}])
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    time.sleep(0.5)
+    started = time.monotonic()
+    report, _ = run(second, tab, [{"id": "quick", "steps": [{"op": "fill", "target": {"selector": "#t"}, "value": 42}], "expect": {"target": {"selector": "#t"}, "equals": "42"}}])
+    waited = time.monotonic() - started
+    thread.join()
+    slow_report, _ = result["slow"]
+    c.check("two MCP servers on one tab are serialized: the second waits for the first", waited > 0.8 and report.get("done") == 1 and slow_report.get("done") == 1, f"waited {waited:.2f}s {report} {slow_report}")
+
+
+def scenario_tab_closed(c, client, chrome, page_url):
+    target = chrome.open_tab(page_url)
+    time.sleep(1.0)
+    tab, deadline = None, time.monotonic() + 15
+    while time.monotonic() < deadline and tab is None:
+        data, _ = tool(client, "browser_tabs", {})
+        extra = [t for t in data["tabs"] if t["title"] == "Media tester"]
+        if len(extra) >= 2:
+            tab = max(extra, key=lambda t: t["tab"])["tab"]
+        time.sleep(0.3)
+    if tab is None:
+        c.check("a second page tab is listed", False)
+        return
+    holder = {}
+
+    def long_run():
+        holder["r"] = run(client, tab, [{"id": "long", "steps": [{"op": "wait", "ms": 20000}]}, {"id": "next"}])
+
+    thread = threading.Thread(target=long_run)
+    thread.start()
+    time.sleep(1.0)
+    started = time.monotonic()
+    chrome.close_tab(target["id"])
+    thread.join(timeout=30)
+    report, is_error = holder.get("r", ({}, False))
+    c.check("closing the tab under a running plan stops it as tab_closed", report.get("stopped", {}).get("reason") == "tab_closed" and is_error, json.dumps(report, ensure_ascii=False)[:400])
+    c.check("the stop comes promptly", time.monotonic() - started < 6, f"{time.monotonic() - started:.1f}s")
+
+
+def scenario_restricted(c, client, chrome):
+    target = chrome.open_tab("chrome://version")
+    time.sleep(1.0)
+    data, _ = tool(client, "browser_tabs", {"query": "chrome://version"})
+    ids = [t["tab"] for t in data["tabs"]]
+    c.check("a chrome:// tab is listed", len(ids) >= 1, str(data))
+    if ids:
+        out, is_error = tool(client, "browser_observe", {"tab": ids[0]})
+        c.check("a chrome:// tab is refused as restricted", is_error and out.get("error") == "restricted_tab", str(out)[:400])
+        out, is_error = tool(client, "browser_run", {"tab": ids[0], "items": [{"steps": [{"op": "activate"}]}]})
+        c.check("browser_run refuses it too", is_error and out.get("error") == "restricted_tab", str(out)[:400])
+    try:
+        chrome.close_tab(target["id"])
+    except OSError:
+        pass
+
+
+def scenario_big_page(c, client, chrome, base_url):
+    target = chrome.open_tab(f"{base_url}/browser_big_page.html")
+    tab, deadline = None, time.monotonic() + 15
+    while time.monotonic() < deadline and tab is None:
+        data, _ = tool(client, "browser_tabs", {"query": "Big page"})
+        if data["tabs"]:
+            tab = data["tabs"][0]["tab"]
+        time.sleep(0.3)
+    if tab is None:
+        c.check("the big page is listed", False)
+        return
+    time.sleep(1.0)
+    started = time.monotonic()
+    text, is_error = tool(client, "browser_observe", {"tab": tab})
+    took = time.monotonic() - started
+    lines = text.count("\n")
+    c.check("a list of 7000 buttons is shown in part, with a note and no more than 800 lines", not is_error and "more children not shown" in text and "no node lists more than" in text and 100 < lines <= 820, f"{lines} lines: {text[:200]}")
+    c.check("observing the whole page of 7000 buttons takes a few seconds at most", took < 10, f"{took:.1f}s")
+    c.check("the extension says when the page has more nodes than it reads", "more nodes than the relay reads" in text, text[-300:])
+    started = time.monotonic()
+    report, _ = run(client, tab, [{"id": "item", "steps": [{"op": "click", "target": {"role": "button", "name": "Item 1500"}}], "expect": {"target": {"selector": "#clicked"}, "contains": "clicked item 1500"}}])
+    c.check("a button among thousands is found by role and name and clicked", report.get("done") == 1, json.dumps(report)[:400])
+    log(f"        {time.monotonic() - started:.2f} s for the whole plan")
+    report, _ = run(client, tab, [{"id": "beyond", "steps": [{"op": "click", "target": {"role": "button", "name": "Item 6999"}}]}])
+    got = report.get("failures", [{}])[0]
+    c.check("a button beyond the part of the page that is read is not_found with a hint", got.get("reason") == "not_found" and "more nodes" in got.get("detail", ""), json.dumps(report)[:400])
+    try:
+        chrome.close_tab(target["id"])
+    except OSError:
+        pass
+
+
+def host_pids(binary, ext_id):
+    out = subprocess.run(["pgrep", "-f", f"{re.escape(binary)} chrome-extension://{ext_id}/"], capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def scenario_reconnect(c, client, binary, ext_id):
+    pids = host_pids(binary, ext_id)
+    c.check("exactly one native host runs for the extension", len(pids) == 1, str(pids))
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+    started = time.monotonic()
+    saw_gone, back = False, None
+    while time.monotonic() - started < 30:
+        out, is_error = tool(client, "browser_tabs", {})
+        if is_error:
+            saw_gone = saw_gone or out.get("error") == "browser_unavailable"
+        elif back is None:
+            back = time.monotonic() - started
+            break
+        time.sleep(0.2)
+    c.check("a killed host is noticed and the extension connects a new one by itself", back is not None, f"gone={saw_gone}")
+    if back is not None:
+        log(f"        reconnected after {back:.1f} s")
+    new = host_pids(binary, ext_id)
+    c.check("a different host process serves after the reconnect", len(new) == 1 and new[0] not in pids, f"{pids} -> {new}")
+
+
+def scenario_idle(c, client, seconds):
+    log(f"        idle for {seconds} s ...")
+    time.sleep(seconds)
+    out, is_error = tool(client, "browser_tabs", {})
+    c.check(f"the relay is still connected after {seconds} s of silence (the worker stays alive)", not is_error and out["tabs"], str(out)[:300])
+
+
+def scenario_unavailable(c, client, chrome):
+    chrome.stop()
+    deadline, out = time.monotonic() + 15, None
+    while time.monotonic() < deadline:
+        out, is_error = tool(client, "browser_tabs", {})
+        if is_error and out.get("error") == "browser_unavailable":
+            break
+        time.sleep(0.3)
+    c.check("with the browser gone the tools report browser_unavailable and how to set up", isinstance(out, dict) and out.get("error") == "browser_unavailable" and "Load unpacked" in out.get("message", ""), str(out)[:400])
+
+
+# --------------------------------------------------------------------------- main
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--chrome", help="Chrome for Testing or Chromium executable")
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "a11y-autopilot"))
+    parser.add_argument("--headed", action="store_true", help="show the browser window")
+    parser.add_argument("--keep", action="store_true", help="keep the temporary directory")
+    parser.add_argument("--use-install", action="store_true", help="write the host manifest with `a11y-autopilot install` instead of by hand (macOS: Linux would also register with the desktop portal)")
+    parser.add_argument("--idle", type=int, default=0, metavar="SECONDS", help="also leave the relay idle this long and check that it is still connected")
+    options = parser.parse_args()
+
+    binary = os.path.abspath(options.bin)
+    if not os.path.isfile(binary):
+        raise SystemExit(f"{binary} does not exist; run cargo build first")
+    chrome_binary = find_chrome(options.chrome)
+    log(f"browser: {chrome_binary}")
+
+    work = tempfile.mkdtemp(prefix="a11y-vb-")
+    profile = os.path.join(work, "profile")
+    hosts = os.path.join(profile, "NativeMessagingHosts")
+    os.makedirs(hosts)
+    socket_path = os.path.join(work, "relay.sock")
+    ext_id = extension_id(os.path.join(ROOT, "extension", "manifest.json"))
+    if options.use_install:
+        subprocess.run([binary, "install"], env=dict(os.environ, A11Y_AUTOPILOT_NATIVE_HOSTS_DIR=hosts), check=False, stdout=subprocess.DEVNULL)
+        written = json.load(open(os.path.join(hosts, f"{HOST_NAME}.json")))
+        if written["allowed_origins"] != [f"chrome-extension://{ext_id}/"]:
+            raise SystemExit(f"install wrote {written['allowed_origins']}, but the key of the extension gives {ext_id}")
+    else:
+        with open(os.path.join(hosts, f"{HOST_NAME}.json"), "w") as f:
+            json.dump(
+                {
+                    "name": HOST_NAME,
+                    "description": "a11y-autopilot browser relay (live check)",
+                    "path": binary,
+                    "type": "stdio",
+                    "allowed_origins": [f"chrome-extension://{ext_id}/"],
+                },
+                f,
+            )
+
+    home_cache = os.path.join(os.path.expanduser("~"), ".cache", f"a11y-autopilot-verify-{os.getpid()}")
+    os.makedirs(home_cache)
+    clip_path = os.path.join(home_cache, "clip.mp4")
+    with open(clip_path, "wb") as f:
+        f.write(os.urandom(2345))
+    clip = {
+        "absolute": clip_path,
+        "tilde": "~/" + os.path.relpath(clip_path, os.path.expanduser("~")),
+        "size": os.path.getsize(clip_path),
+    }
+
+    server = serve_fixtures()
+    page_url = f"http://127.0.0.1:{server.server_address[1]}/browser_page.html"
+    chrome = Chrome(chrome_binary, profile, socket_path, free_port(), page_url, options.headed)
+    env = {"A11Y_AUTOPILOT_RELAY_SOCKET": socket_path}
+    clients = []
+    checks = Checks()
+    try:
+        client = McpClient(binary=binary, env=env, stderr=subprocess.DEVNULL)
+        clients.append(client)
+        client.initialize()
+        second = McpClient(binary=binary, env=env, stderr=subprocess.DEVNULL)
+        clients.append(second)
+        second.initialize()
+
+        log("connect")
+        tab = scenario_connect(checks, client)
+        if tab is not None:
+            log("observe")
+            scenario_observe(checks, client, tab)
+            log("media workflow (open file, preview mode, seek)")
+            scenario_media_workflow(checks, client, tab, clip)
+            log("fields")
+            scenario_fields(checks, client, tab)
+            log("refs")
+            scenario_refs(checks, client, tab)
+            log("selectors")
+            scenario_selectors(checks, client, tab, clip)
+            log("failures")
+            scenario_failures(checks, client, tab)
+            log("waits")
+            scenario_waits(checks, client, tab)
+            log("concurrency")
+            scenario_concurrency(checks, client, tab, second)
+            log("a big page")
+            scenario_big_page(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
+            log("tab closed under a run")
+            scenario_tab_closed(checks, client, chrome, page_url)
+            log("restricted tabs")
+            scenario_restricted(checks, client, chrome)
+            log("host killed")
+            scenario_reconnect(checks, client, binary, ext_id)
+            if options.idle:
+                log("idle")
+                scenario_idle(checks, client, options.idle)
+            log("browser gone")
+            scenario_unavailable(checks, client, chrome)
+    finally:
+        for cl in clients:
+            try:
+                cl.close()
+            except Exception:  # noqa: BLE001
+                pass
+        chrome.stop()
+        server.shutdown()
+        shutil.rmtree(home_cache, ignore_errors=True)
+        if options.keep:
+            log(f"kept {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+        leftovers = subprocess.run(["pgrep", "-f", socket_path], capture_output=True, text=True).stdout.split()
+        if leftovers:
+            log(f"leftover processes: {leftovers}")
+
+    log(f"\n{checks.count - len(checks.failed)}/{checks.count} checks passed")
+    if checks.failed:
+        for name in checks.failed:
+            log(f"  FAILED: {name}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

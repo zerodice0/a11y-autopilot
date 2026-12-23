@@ -1,0 +1,498 @@
+//! MCP tools of the browser relay: `browser_tabs`, `browser_observe` and
+//! `browser_run`.
+//!
+//! Each call opens its own connection to the relay host, so that two calls (or
+//! two MCP servers) never share a conversation, and closing the connection is
+//! what gives a tab back.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::ax::{render, render_diff, Observed, RefTable, Snapshot};
+use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
+use super::plan::{parse_run_args, parse_tab, TabRef, MAX_WAIT_MS};
+use super::policy;
+use super::protocol::TabInfo;
+use super::run::{self, RunConfig, RunReport};
+use crate::cancel::CancelToken;
+use crate::engine::ToolError;
+use crate::tools::{Content, ToolOutput};
+
+/// Nodes `browser_observe` prints at most.
+const OBSERVE_MAX_NODES: usize = 800;
+/// Nodes the extension reads for `browser_observe`; what it prints is a
+/// trimmed view of these.
+const OBSERVE_READ_NODES: usize = 10_000;
+/// How long a call waits for another run to give a tab back.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+const SHORT_CALL: Duration = Duration::from_secs(15);
+
+/// Added to the instructions the server gives its clients.
+pub const INSTRUCTIONS: &str = "Tabs of the user's own Chrome are reached through the a11y-autopilot Chrome extension: \
+browser_tabs lists them, browser_observe reads a tab's accessibility tree with [ref=bN] handles, and browser_run runs a whole plan \
+(click, fill, type, key, select, setFiles, wait) in one call. They send input events to the page itself, not to the operating system, \
+and they refuse the web apps of password managers.";
+
+fn target_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Element to act on: {ref: \"b12\"} (a reference from browser_observe), {role, name} (exact accessible name; a query that matches several elements is an error) or {selector} (a CSS selector that matches exactly one element).",
+        "properties": {
+            "ref": { "type": "string", "description": "Reference such as b12." },
+            "role": { "type": "string", "description": "Role as browser_observe prints it: button, link, textbox, spinbutton, checkbox, radio, combobox, heading, statictext, ... (textfield, pushbutton and password are accepted too)." },
+            "name": { "type": "string", "description": "Accessible name, compared with white space collapsed." },
+            "selector": { "type": "string", "description": "CSS selector, e.g. input[type=file]." }
+        }
+    })
+}
+
+fn expect_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Condition polled until it holds or settleMs passes. Give exactly one of equals, pattern, contains, state. Text is the value of a field and the name of anything else (a heading, a button, a text).",
+        "properties": {
+            "target": target_schema(),
+            "equals": { "type": ["string", "number", "boolean"], "description": "The element's text must equal this exactly (alias: value)." },
+            "pattern": { "type": "string", "description": "Regular expression the element's text must match (unanchored)." },
+            "contains": { "type": "string", "description": "The element's text must contain this (alias: text)." },
+            "state": {
+                "type": "string",
+                "enum": ["checked", "unchecked", "mixed", "selected", "unselected", "pressed", "unpressed", "expanded", "collapsed", "enabled", "disabled", "focused", "unfocused", "exists", "gone"]
+            }
+        },
+        "required": ["target"]
+    })
+}
+
+fn step_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "op": {
+                "type": "string",
+                "enum": ["activate", "click", "fill", "type", "key", "select", "setFiles", "wait"],
+                "description": "activate: bring the tab to the front; click; fill: replace the text of an input, textarea or number field; type: insert text at the end of the target (or into the focused element); key: press a key; select: choose an option of a <select>; setFiles: give files to a file input or to a button that opens a file chooser; wait: pause (ms) or wait for a condition (until)."
+            },
+            "target": target_schema(),
+            "value": { "type": ["string", "number"], "description": "fill: the new text (a number is written as text). select: the option's value, or failing that its label." },
+            "label": { "type": "string", "description": "select: the option's visible label." },
+            "index": { "type": "integer", "minimum": 0, "description": "select: position of the option, from 0." },
+            "text": { "type": "string", "description": "type: the text to insert." },
+            "key": { "type": "string", "description": "key: a single character or Enter, Tab, Escape, Backspace, Delete, Space, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Insert, F1-F12, with optional Control+, Shift+, Alt+ or Meta+ in front (Control+a)." },
+            "files": { "type": ["string", "array"], "items": { "type": "string" }, "description": "setFiles: absolute paths, or paths starting with ~/." },
+            "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait: pause in milliseconds." },
+            "until": expect_schema(),
+            "timeoutMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait with until: longest wait (default settleMs)." }
+        },
+        "required": ["op"]
+    })
+}
+
+/// The tools of the browser relay, for `tools/list`.
+pub fn definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "browser_tabs",
+            "title": "List browser tabs",
+            "description": "List the open tabs of the user's Chrome as {tab, title, url, active, window}, through the a11y-autopilot Chrome extension. Use a tab id as `tab` in browser_observe and browser_run. `query` keeps the tabs whose title or URL contains it (case-insensitive). Tabs of password manager web apps are never listed. Fails with browser_unavailable, and says how to set the relay up, when no extension is connected.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Part of a title or URL." }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "browser_observe",
+            "title": "Observe a browser tab",
+            "description": "Return a tab's accessibility tree as text, one node per line: `- role \"name\" [ref=bN]: \"value\" (checked) (pressed) (expanded) (selected) (disabled) (focused) (level 2)`. A ref stays the same while the node keeps its role and name. Structural wrappers and text that only repeats a parent's name are left out. diff=true returns only lines added (+), removed (-) or changed (~) since the previous observe of this tab. At most 800 nodes are listed: on a bigger page, long lists show only their first children and say how many are not shown. Values of password fields are never returned. Chrome shows its \"debugging this browser\" bar while the tab is read. Content of iframes is not included.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
+                    "maxDepth": { "type": "integer", "minimum": 0, "description": "Deepest level to list (the page root is level 0)." },
+                    "diff": { "type": "boolean", "description": "Only report changes since the previous observe of this tab." }
+                },
+                "required": ["tab"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "browser_run",
+            "title": "Run a plan in a browser tab",
+            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected. Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
+                    "items": {
+                        "type": "array",
+                        "description": "Independent units of work; each reports pass or fail on its own.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": ["string", "integer"], "description": "Echoed in failures (default: the item's index)." },
+                                "steps": { "type": "array", "items": step_schema() },
+                                "expect": expect_schema()
+                            }
+                        }
+                    },
+                    "settleMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "How long an expect may take to become true (default 1000)." },
+                    "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." }
+                },
+                "required": ["tab", "items"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
+        }),
+    ]
+}
+
+fn json_output(value: Value, is_error: bool) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(value.to_string())],
+        structured: Some(value),
+        is_error,
+    }
+}
+
+fn text_output(text: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(text)],
+        structured: None,
+        is_error: false,
+    }
+}
+
+/// Error codes of the host and the extension that are tool error codes as they are.
+const PASS_THROUGH: &[&str] = &[
+    "tab_busy",
+    "restricted_tab",
+    "debugger_busy",
+    "no_such_tab",
+    "attach_failed",
+    "extension_disconnected",
+    "extension_not_ready",
+    "extension_outdated",
+    "request_too_large",
+    "debugger_detached",
+    "not_attached",
+    "stale_node",
+];
+
+fn tool_error(e: RelayError) -> ToolError {
+    match e {
+        RelayError::Unavailable(m) => ToolError::new("browser_unavailable", m),
+        RelayError::Disconnected(m) => {
+            ToolError::new("extension_disconnected", format!("{m}. {INSTALL_HINT}"))
+        }
+        RelayError::Timeout(m) => ToolError::new("relay_timeout", m),
+        RelayError::Cancelled => ToolError::new("cancelled", "the request was cancelled"),
+        RelayError::Protocol(m) => ToolError::new("relay_error", m),
+        RelayError::Remote(r) => match PASS_THROUGH.iter().find(|c| **c == r.code) {
+            Some(code) => ToolError::new(code, r.message),
+            None => ToolError::new("relay_error", format!("{}: {}", r.code, r.message)),
+        },
+    }
+}
+
+fn list_tabs(conn: &mut Conn) -> Result<Vec<TabInfo>, ToolError> {
+    let answer = conn
+        .call("tabs", json!({}), SHORT_CALL)
+        .map_err(tool_error)?;
+    Ok(answer
+        .get("tabs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(TabInfo::from_json).collect())
+        .unwrap_or_default())
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Finds the tab a call names. A tab of a forbidden web app is never a
+/// candidate, and naming one is an error of its own.
+pub fn resolve_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo, ToolError> {
+    let forbidden = |t: &TabInfo| policy::forbidden_reason(&t.url);
+    let refuse = |t: &TabInfo, reason: &str| {
+        ToolError::new("forbidden_tab", format!("tab {}: {reason}", t.describe()))
+    };
+    let by_id = |id: i64| tabs.iter().find(|t| t.tab == id);
+    if let TabRef::Id(id) = spec {
+        return match by_id(*id) {
+            Some(t) => match forbidden(t) {
+                Some(reason) => Err(refuse(t, reason)),
+                None => Ok(t),
+            },
+            None => Err(ToolError::new(
+                "no_tab",
+                format!("there is no tab with id {id}; browser_tabs lists the open tabs"),
+            )),
+        };
+    }
+    let TabRef::Text(text) = spec else {
+        unreachable!("handled above")
+    };
+    // A string that is a tab id names that tab.
+    if let Some(t) = text.trim().parse::<i64>().ok().and_then(by_id) {
+        return match forbidden(t) {
+            Some(reason) => Err(refuse(t, reason)),
+            None => Ok(t),
+        };
+    }
+    let matching: Vec<&TabInfo> = tabs
+        .iter()
+        .filter(|t| contains_ci(&t.title, text) || contains_ci(&t.url, text))
+        .collect();
+    let (hidden, visible): (Vec<&TabInfo>, Vec<&TabInfo>) =
+        matching.into_iter().partition(|t| forbidden(t).is_some());
+    match visible.as_slice() {
+        [one] => Ok(one),
+        [] => match hidden.first() {
+            Some(t) => Err(refuse(t, forbidden(t).unwrap_or_default())),
+            None => Err(ToolError::new(
+                "no_tab",
+                format!(
+                    "no tab's title or URL contains '{text}'; browser_tabs lists the open tabs"
+                ),
+            )),
+        },
+        many => {
+            let shown: Vec<String> = many.iter().take(8).map(|t| t.describe()).collect();
+            let more = many.len().saturating_sub(shown.len());
+            Err(ToolError::new(
+                "ambiguous_tab",
+                format!(
+                    "'{text}' matches {} tabs: {}{}; nothing was done, call again with the id of one of them",
+                    many.len(),
+                    shown.join(", "),
+                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                ),
+            ))
+        }
+    }
+}
+
+/// The tab a call names, if Chrome lets an extension work on it.
+fn operable_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo, ToolError> {
+    let tab = resolve_tab(tabs, spec)?;
+    match policy::restricted_reason(&tab.url) {
+        Some(reason) => Err(ToolError::new(
+            "restricted_tab",
+            format!("tab {}: {reason}", tab.describe()),
+        )),
+        None => Ok(tab),
+    }
+}
+
+/// Takes the tab's lease, waiting at most `lock_wait` for it, and puts the
+/// debugger on the tab.
+fn open_tab(conn: &mut Conn, tab: &TabInfo, lock_wait: Duration) -> Result<(), ToolError> {
+    conn.call(
+        "lock",
+        json!({ "tab": tab.tab, "timeoutMs": lock_wait.as_millis() as u64 }),
+        lock_wait + SHORT_CALL,
+    )
+    .map_err(tool_error)?;
+    conn.call("attach", json!({ "tab": tab.tab }), SHORT_CALL)
+        .map_err(tool_error)?;
+    Ok(())
+}
+
+pub struct Browser {
+    client: Client,
+    refs: Mutex<RefTable>,
+    observed: Mutex<HashMap<i64, Observed>>,
+    cfg: RunConfig,
+    lock_wait: Duration,
+}
+
+impl Browser {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            refs: Mutex::new(RefTable::default()),
+            observed: Mutex::new(HashMap::new()),
+            cfg: RunConfig::default(),
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// Executes a tool. Returns `None` for a name that is not a browser tool.
+    pub fn call(&self, name: &str, args: &Value, cancel: &CancelToken) -> Option<ToolOutput> {
+        let outcome = match name {
+            "browser_tabs" => self.tabs(args, cancel),
+            "browser_observe" => self.observe(args, cancel),
+            "browser_run" => self.run(args, cancel),
+            _ => return None,
+        };
+        Some(outcome.unwrap_or_else(|e| ToolOutput::error(&e)))
+    }
+
+    fn tabs(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+        let query = match args.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(q)) => Some(q.as_str()),
+            Some(_) => return Ok(ToolOutput::invalid("query: expected a string")),
+        };
+        let mut conn = self.client.connect(cancel).map_err(tool_error)?;
+        let tabs = list_tabs(&mut conn)?;
+        let (visible, hidden): (Vec<&TabInfo>, Vec<&TabInfo>) = tabs
+            .iter()
+            .partition(|t| policy::forbidden_reason(&t.url).is_none());
+        let listed: Vec<Value> = visible
+            .iter()
+            .filter(|t| {
+                query.is_none_or(|q| {
+                    q.trim().is_empty() || contains_ci(&t.title, q) || contains_ci(&t.url, q)
+                })
+            })
+            .map(|t| t.to_json())
+            .collect();
+        let mut out = json!({ "tabs": listed });
+        if !hidden.is_empty() {
+            out["hiddenTabs"] = json!(hidden.len());
+        }
+        Ok(json_output(out, false))
+    }
+
+    fn observe(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+        let spec = match parse_tab(args) {
+            Ok(s) => s,
+            Err(m) => return Ok(ToolOutput::invalid(m)),
+        };
+        let max_depth = match args.get("maxDepth") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n as usize),
+                None => {
+                    return Ok(ToolOutput::invalid(
+                        "maxDepth: expected a non-negative integer",
+                    ))
+                }
+            },
+        };
+        let diff = match args.get("diff") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Ok(ToolOutput::invalid("diff: expected a boolean")),
+        };
+
+        let mut conn = self.client.connect(cancel).map_err(tool_error)?;
+        let tabs = list_tabs(&mut conn)?;
+        let tab = operable_tab(&tabs, &spec)?;
+        open_tab(&mut conn, tab, self.lock_wait)?;
+        let answer = conn
+            .call(
+                "snapshot",
+                json!({ "tab": tab.tab, "maxNodes": OBSERVE_READ_NODES }),
+                self.cfg.call_timeout,
+            )
+            .map_err(tool_error)?;
+        // The debugger goes off the tab as soon as it has been read.
+        drop(conn);
+        let snapshot = Snapshot::from_json(&answer)
+            .map_err(|e| ToolError::new("relay_error", format!("unreadable snapshot: {e}")))?;
+
+        let rendered = render(
+            &snapshot,
+            tab.tab,
+            &mut self.refs.lock().unwrap(),
+            max_depth,
+            OBSERVE_MAX_NODES,
+        );
+        let current = Observed::from_rendered(&rendered);
+        let previous = self
+            .observed
+            .lock()
+            .unwrap()
+            .insert(tab.tab, current.clone());
+
+        let title = if snapshot.title.is_empty() {
+            &tab.title
+        } else {
+            &snapshot.title
+        };
+        let url = if snapshot.url.is_empty() {
+            &tab.url
+        } else {
+            &snapshot.url
+        };
+        let mut out = String::new();
+        if diff {
+            if let Some(prev) = previous {
+                return Ok(text_output(render_diff(tab.tab, title, &prev, &current)));
+            }
+            out.push_str(&format!(
+                "tab {} {title:?} · url {url} · {} nodes · no previous observation, full tree\n",
+                tab.tab, rendered.shown
+            ));
+        } else {
+            out.push_str(&format!(
+                "tab {} {title:?} · url {url} · {} nodes\n",
+                tab.tab, rendered.shown
+            ));
+        }
+        for line in &rendered.lines {
+            for _ in 0..line.depth {
+                out.push_str("  ");
+            }
+            out.push_str(&line.text);
+            out.push('\n');
+        }
+        if let Some(fan_out) = rendered.fan_out {
+            out.push_str(&format!(
+                "… the page has more than {OBSERVE_MAX_NODES} nodes: no node lists more than {fan_out} children (see \"more children not shown\"); \
+pass a smaller maxDepth for the outline, or target elements by role and name\n"
+            ));
+        }
+        if rendered.truncated {
+            out.push_str(&format!(
+                "… truncated at {OBSERVE_MAX_NODES} nodes: the rest of the page is not listed; pass a smaller maxDepth to see a shallower level completely\n"
+            ));
+        }
+        if snapshot.cut {
+            out.push_str(
+                "… the page has more nodes than the relay reads; what is listed is the beginning of the page\n",
+            );
+        }
+        Ok(text_output(out))
+    }
+
+    fn run(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let plan = match parse_run_args(args, home.as_deref()) {
+            Ok(p) => p,
+            Err(m) => return Ok(ToolOutput::invalid(m)),
+        };
+        let mut conn = self.client.connect(cancel).map_err(tool_error)?;
+        let tabs = list_tabs(&mut conn)?;
+        let tab = operable_tab(&tabs, &plan.tab)?;
+        if plan.items.is_empty() {
+            return Ok(json_output(RunReport::new(tab.tab, 0).to_json(), false));
+        }
+        open_tab(&mut conn, tab, self.lock_wait)?;
+        let report = run::run(&mut conn, &self.refs, tab.tab, &plan, cancel, &self.cfg);
+        // Closing the connection gives the tab back and takes the debugger off it.
+        drop(conn);
+        // A halted run did not do what was asked: flag it as an error result.
+        Ok(json_output(report.to_json(), report.stopped.is_some()))
+    }
+}
+
+/// The browser tools of this process, talking to the relay socket of this user.
+static BROWSER: LazyLock<Browser> =
+    LazyLock::new(|| Browser::new(Client::new(super::socket_path())));
+
+/// Executes a browser tool. Returns `None` for a name that is not one.
+pub fn call(name: &str, args: &Value, cancel: &CancelToken) -> Option<ToolOutput> {
+    BROWSER.call(name, args, cancel)
+}
+
+#[cfg(test)]
+mod tests;

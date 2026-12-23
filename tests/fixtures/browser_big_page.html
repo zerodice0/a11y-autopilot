@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Big page</title></head>
+<body>
+<!-- Thousands of nodes, for the live check of the limits of browser_observe and browser_run. -->
+<h1>Big page</h1>
+<p id="clicked" role="status">nothing clicked</p>
+<ul id="list"></ul>
+<script>
+const list = document.getElementById('list');
+for (let i = 1; i <= 7000; i++) {
+  const item = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Item ' + i;
+  button.addEventListener('click', () => { document.getElementById('clicked').textContent = 'clicked item ' + i; });
+  item.appendChild(button);
+  list.appendChild(item);
+}
+</script>
+</body>
+</html>

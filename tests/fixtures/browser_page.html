@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Media tester</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 16px; }
+  p { margin: 8px 0; }
+  #covered-box { position: relative; display: inline-block; }
+  #shield { position: absolute; inset: 0; background: transparent; }
+  #spacer { height: 1800px; }
+  #log { background: #f4f4f4; padding: 8px; min-height: 2em; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<!-- A page for the live checks of the browser relay: a file picker behind a button, toggle
+     buttons, a number field, text fields, a select, a covered button and a log of the
+     events the page saw. -->
+<h1>Media tester</h1>
+
+<button id="open" type="button">이미지·영상 열기</button>
+<input id="file" type="file" accept="image/*,video/*" hidden>
+<p id="status" role="status">열린 파일 없음</p>
+
+<div role="group" aria-label="미리보기 모드">
+  <button type="button" id="m-orig" aria-pressed="true">원본</button>
+  <button type="button" id="m-removed" aria-pressed="false">제거 결과</button>
+</div>
+
+<p><label for="t">재생 시각(초)</label> <input id="t" type="number" min="0" max="120" step="0.1" value="0"> <output id="t-out">0</output></p>
+<p><label for="pw">비밀번호</label> <input id="pw" type="password" value="hunter2"></p>
+<p><label for="memo">메모</label> <input id="memo" type="text" value=""></p>
+<p><label for="desc">설명</label><br><textarea id="desc" rows="2" cols="30"></textarea></p>
+<p><span id="editor-label">편집기</span><br><div id="editor" role="textbox" aria-multiline="true" aria-labelledby="editor-label" contenteditable="true" style="border:1px solid #888;min-height:1.5em;padding:2px"></div></p>
+<p><label for="res">해상도</label> <select id="res"><option value="720">720p</option><option value="1080">1080p</option><option value="2160">4K</option></select></p>
+<p><label><input id="auto" type="checkbox"> 자동 재생</label></p>
+<p><button id="dis" type="button" disabled>비활성 버튼</button>
+   <span id="covered-box"><button id="covered" type="button">가려진 버튼</button><span id="shield"></span></span>
+   <button id="save" type="button">저장</button></p>
+<p id="toast-slot"></p>
+
+<h2>이벤트 기록</h2>
+<p><button id="clear" type="button">기록 지우기</button></p>
+<pre id="log" role="log" aria-label="이벤트 기록"></pre>
+
+<div id="spacer"></div>
+<button id="bottom" type="button">맨 아래 버튼</button>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (line) => { $('log').textContent += line + '\n'; };
+
+$('clear').addEventListener('click', () => { $('log').textContent = ''; });
+$('open').addEventListener('click', () => { log('open-click'); $('file').click(); });
+$('file').addEventListener('change', () => {
+  const f = $('file').files[0];
+  log('file:' + (f ? f.name + ':' + f.size : 'none'));
+  $('status').textContent = f ? '열린 파일: ' + f.name + ' (' + f.size + ' bytes)' : '열린 파일 없음';
+});
+
+for (const id of ['m-orig', 'm-removed']) {
+  $(id).addEventListener('click', () => {
+    log('mode:' + id);
+    for (const other of ['m-orig', 'm-removed']) $(other).setAttribute('aria-pressed', String(other === id));
+  });
+}
+
+$('t').addEventListener('input', () => { log('t-input:' + $('t').value); $('t-out').textContent = $('t').value; });
+$('t').addEventListener('change', () => log('t-change:' + $('t').value));
+$('memo').addEventListener('input', () => log('memo-input:' + $('memo').value));
+$('memo').addEventListener('change', () => log('memo-change:' + $('memo').value));
+$('memo').addEventListener('keydown', (e) => { if (e.key === 'Enter') log('memo-enter'); });
+$('desc').addEventListener('input', () => log('desc-input:' + $('desc').value));
+$('editor').addEventListener('input', () => log('editor-input:' + $('editor').textContent));
+$('res').addEventListener('change', () => log('res-change:' + $('res').value));
+$('auto').addEventListener('change', () => log('auto-change:' + $('auto').checked));
+$('covered').addEventListener('click', () => log('covered-click'));
+$('bottom').addEventListener('click', () => log('bottom-click'));
+$('pw').addEventListener('input', () => log('pw-input'));
+
+$('save').addEventListener('click', () => {
+  log('save-click');
+  setTimeout(() => {
+    const toast = document.createElement('div');
+    toast.id = 'toast';
+    toast.setAttribute('role', 'alert');
+    toast.textContent = '저장됨';
+    $('toast-slot').appendChild(toast);
+    setTimeout(() => toast.remove(), 700);
+  }, 250);
+});
+</script>
+</body>
+</html>

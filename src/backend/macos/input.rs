@@ -13,6 +13,11 @@
 //! frontmost happens later, in [`InputGuard::poll`], so the callback stays fast
 //! and the system never disables the tap for being slow.
 //!
+//! The events of a takeover (`synth.rs`) pass through the same event stream.
+//! They carry a mark, and the callback ignores them: only the user's own keys
+//! and clicks count, so a synthetic Esc is not an abort and a synthetic click in
+//! the target app is not an intervention.
+//!
 //! Limits: macOS withholds keystrokes from event taps while Secure Event Input
 //! is on (a password field has focus, or "Secure Keyboard Entry" of a terminal),
 //! so typing in such a field cannot be seen.
@@ -33,6 +38,7 @@ use core_foundation_sys::runloop::{
 };
 
 use super::ax::AxElement;
+use super::synth;
 use crate::backend::{InputGuard, Interruption};
 
 type EventRef = *mut c_void;
@@ -146,6 +152,18 @@ impl Shared {
     }
 }
 
+/// Whether the event was posted by this server (a takeover), not by the user.
+///
+/// # Safety
+/// `event` must be valid for the duration of the call.
+unsafe fn posted_by_this_server(event: EventRef) -> bool {
+    synth::is_synthetic(
+        CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_USER_DATA),
+        CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_PID),
+        i64::from(std::process::id()),
+    )
+}
+
 extern "C" fn tap_callback(
     _proxy: TapProxy,
     kind: u32,
@@ -158,15 +176,23 @@ extern "C" fn tap_callback(
     match kind {
         KEY_DOWN => {
             // SAFETY: `event` is valid for the duration of the callback.
-            let (autorepeat, keycode) = unsafe {
+            let (autorepeat, keycode, ours) = unsafe {
                 (
                     CGEventGetIntegerValueField(event, KEYBOARD_EVENT_AUTOREPEAT),
                     CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE),
+                    posted_by_this_server(event),
                 )
             };
-            shared.key_down(keycode, autorepeat, shared.started.elapsed());
+            if !ours {
+                shared.key_down(keycode, autorepeat, shared.started.elapsed());
+            }
         }
-        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => shared.click(),
+        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => {
+            // SAFETY: `event` is valid for the duration of the callback.
+            if !unsafe { posted_by_this_server(event) } {
+                shared.click();
+            }
+        }
         TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER_INPUT => {
             shared.reenable(shared.started.elapsed())
         }
@@ -299,7 +325,7 @@ fn run_tap_thread(shared: Arc<Shared>, ready: mpsc::Sender<Result<usize, String>
 /// AX element refuses to say which app is frontmost ("cannot complete"), because
 /// the AX server cannot attribute the query to an application. This is the
 /// whole of what `GetCurrentProcess` is used for here.
-fn register_process() {
+pub(super) fn register_process() {
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| {
         // SAFETY: looking a symbol up in the already loaded images.
@@ -317,7 +343,7 @@ fn register_process() {
 }
 
 /// The pid of the frontmost app, from the system-wide AX element.
-fn frontmost_pid() -> Option<u32> {
+pub(super) fn frontmost_pid() -> Option<u32> {
     register_process();
     let system = AxElement::system_wide();
     system.set_timeout(0.25);
@@ -491,6 +517,93 @@ mod tests {
         assert_eq!(guard.warnings().len(), 1);
         let guard = EventTapGuard::new(TapSession::untapped(), 42, || Some(1));
         assert!(guard.warnings().is_empty());
+    }
+
+    /// The guard relies on the system handing the mark of a synthetic event on to
+    /// event taps. This posts one pointer move to where the pointer already is and
+    /// looks for it, with its mark, in a tap of its own.
+    #[test]
+    #[ignore = "posts a pointer event to the real desktop and needs Input Monitoring"]
+    fn a_posted_event_reaches_an_event_tap_with_its_mark() {
+        use std::sync::atomic::AtomicU32;
+
+        const MOUSE_MOVED: u32 = 5;
+        static MARKED: AtomicU32 = AtomicU32::new(0);
+        static FROM_THIS_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn callback(
+            _proxy: TapProxy,
+            kind: u32,
+            event: EventRef,
+            _info: *mut c_void,
+        ) -> EventRef {
+            if kind == MOUSE_MOVED {
+                // SAFETY: `event` is valid for the duration of the callback.
+                let (data, pid) = unsafe {
+                    (
+                        CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_USER_DATA),
+                        CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_PID),
+                    )
+                };
+                if data == synth::SYNTHETIC_MARK {
+                    MARKED.fetch_add(1, Ordering::SeqCst);
+                }
+                if pid == i64::from(std::process::id()) {
+                    FROM_THIS_PROCESS.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            event
+        }
+
+        // SAFETY: valid callback; no user info is used.
+        let tap = unsafe {
+            CGEventTapCreate(
+                SESSION_EVENT_TAP,
+                HEAD_INSERT,
+                LISTEN_ONLY,
+                1 << MOUSE_MOVED,
+                callback,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !tap.is_null(),
+            "Input Monitoring access is needed for this test"
+        );
+        // SAFETY: valid port; everything created here is removed and released below.
+        let (run_loop, source) = unsafe {
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            let run_loop = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+            (run_loop, source)
+        };
+
+        let synth = synth::Synth::new().expect("an event source");
+        let at = synth::cursor_position().expect("the pointer position");
+        synth.move_to(at).expect("post a pointer move");
+        for _ in 0..40 {
+            // SAFETY: runs this thread's loop for a short slice.
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
+            if MARKED.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+
+        // SAFETY: tears down what was created above.
+        unsafe {
+            CGEventTapEnable(tap, false);
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
+            CFMachPortInvalidate(tap);
+            CFRelease(source.cast());
+            CFRelease(tap.cast());
+        }
+        let marked = MARKED.load(Ordering::SeqCst);
+        let own = FROM_THIS_PROCESS.load(Ordering::SeqCst);
+        eprintln!("seen by the tap: {marked} with the mark, {own} from this process");
+        assert!(
+            marked > 0,
+            "the mark did not survive the way to an event tap"
+        );
     }
 
     #[test]

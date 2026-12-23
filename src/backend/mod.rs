@@ -1,8 +1,10 @@
 //! Platform backend abstraction.
 //!
 //! A backend knows how to enumerate applications and windows, read elements,
-//! and send accessibility actions. It never decides policy: forbidden apps,
-//! identity checks, retries and plan semantics live in the engine.
+//! and send accessibility actions. It can also take over the pointer and the
+//! keyboard (see [`takeover`]) for what accessibility cannot reach. It never
+//! decides policy: forbidden apps, identity checks, retries and plan semantics
+//! live in the engine.
 
 use std::fmt::{self, Debug};
 use std::hash::Hash;
@@ -11,9 +13,13 @@ use std::hash::Hash;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod takeover;
+pub mod x11_logic;
 
 #[cfg(test)]
 pub mod fake;
+
+pub use takeover::{Rect, Takeover, TakeoverError, TakeoverErrorKind};
 
 #[cfg(target_os = "linux")]
 pub type PlatformBackend = linux::LinuxBackend;
@@ -395,6 +401,31 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Starts watching for human input while a plan runs against `app`.
     fn input_guard(&self, app: &AppInfo) -> Box<dyn InputGuard>;
+
+    /// Whether synthetic keyboard and pointer input can be sent in this desktop
+    /// session. Checked before a plan with `click`, `key` or `type` steps runs,
+    /// so that nothing is done when it cannot work.
+    fn takeover_support(&self) -> Result<(), TakeoverError> {
+        Err(TakeoverError::unavailable(
+            "this backend cannot send synthetic input",
+        ))
+    }
+
+    /// The element's frame on the screen, or `None` when it has none.
+    fn frame(&self, _el: &Self::Element) -> BackendResult<Option<Rect>> {
+        Ok(None)
+    }
+
+    /// Takes over the pointer and keyboard to work in `window` (see
+    /// [`takeover`]). Nothing is sent and nothing stays changed when it fails.
+    fn begin_takeover(
+        &self,
+        _window: &WindowInfo<Self::Element>,
+    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        Err(TakeoverError::unavailable(
+            "this backend cannot send synthetic input",
+        ))
+    }
 }
 
 #[cfg(test)]

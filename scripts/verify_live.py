@@ -17,6 +17,21 @@ Scenarios (all run a whole plan with one desktop_run call):
                twice stops it from any app (user_abort). It briefly brings
                Calculator and the test app to the front and then restores the
                app that was in front.
+  takeover     Not part of the default run (it takes over the pointer and the
+               keyboard for a few seconds and brings the test app to the front;
+               do not touch the mouse or the keyboard while it runs: the user's own
+               input stops a takeover, which is what the next scenario checks).
+               macOS and Linux X11. click, key and type reach the test app, a
+               synthetic double Esc does not stop the run, the banner is on
+               screen while the run lasts and gone afterwards, the app that was in
+               front and the pointer position are given back, and a password
+               field is refused. Linux needs xdotool for the banner and pointer
+               checks; without it those checks are skipped.
+  takeover-guard
+               macOS only, not part of the default run. During a takeover, a key
+               pressed by the "user" (another process) stops the run
+               (user_intervened) and so does Esc twice (user_abort); both times
+               the banner closes and the app in front and the pointer are put back.
 
 Everything the script starts is stopped again. On macOS it also checks that the
 frontmost app did not change.
@@ -40,6 +55,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -151,6 +167,64 @@ def kill(pid):
 def pids_named(pattern):
     out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split()
     return [int(p) for p in out]
+
+
+def build_screen_probe():
+    exe = os.path.join(ROOT, "target", "fixtures", "screen_probe")
+    source = os.path.join(ROOT, "tests", "fixtures", "screen_probe.swift")
+    os.makedirs(os.path.dirname(exe), exist_ok=True)
+    if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(source):
+        subprocess.run(["swiftc", "-O", source, "-o", exe], check=True)
+    return exe
+
+
+def screen_probe(*args):
+    return subprocess.run([build_screen_probe(), *args], capture_output=True, text=True, timeout=15, check=True).stdout
+
+
+def cursor_position():
+    """The pointer position as (x, y), or None where it cannot be read."""
+    if IS_MAC:
+        x, y = screen_probe("cursor").split()
+        return float(x), float(y)
+    if shutil.which("xdotool"):
+        out = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True).stdout
+        values = dict(line.split("=", 1) for line in out.split() if "=" in line)
+        return float(values["X"]), float(values["Y"])
+    return None
+
+
+def banner_windows():
+    """The takeover banner windows on screen: a list, or None where they cannot be listed.
+
+    macOS: windows of the server's banner process at the screen saver level.
+    Linux: X windows named like the banner (needs xdotool)."""
+    if IS_MAC:
+        rows = []
+        for line in screen_probe("windows", "a11y-autopilot").splitlines():
+            row = dict(part.split("=", 1) for part in line.split())
+            if int(row["layer"]) >= 1000 and row["onscreen"] == "1":
+                rows.append(row)
+        return rows
+    if shutil.which("xdotool"):
+        out = subprocess.run(["xdotool", "search", "--name", "a11y-autopilot takeover banner"], capture_output=True, text=True)
+        return out.stdout.split()
+    return None
+
+
+def display_count():
+    return int(screen_probe("displays")) if IS_MAC else 1
+
+
+def same_place(a, b, tolerance=3.0):
+    return a is not None and b is not None and abs(a[0] - b[0]) <= tolerance and abs(a[1] - b[1]) <= tolerance
+
+
+def give_back_front(original):
+    """Puts the app that was in front back, so that a failed scenario leaves the desktop as it was."""
+    if IS_MAC and original and original != frontmost_app():
+        subprocess.run(["open", "-b", original], check=False)
+        time.sleep(0.5)
 
 
 # --------------------------------------------------------------------------- scenarios
@@ -488,6 +562,226 @@ def scenario_guard(client, report):
     report.results.append({"name": "guard", "ok": ok, "problems": problems})
 
 
+def scenario_takeover(client, report):
+    """Takeover: click, key and type, the banner, and everything given back afterwards."""
+    problems = []
+
+    def check(condition, message):
+        if not condition:
+            problems.append(message)
+
+    original_front = frontmost_app()
+    displays = display_count()
+    notes = {"role": "textfield", "name": "Notes"}
+    secret = {"role": "securetextfield", "name": "Password"}
+    box3 = {"role": "checkbox", "name": "Item 3"}
+    try:
+        with Fixture(client) as fx:
+            window = fx.window
+
+            # 1. A synthetic step without "takeover": true is an invalid plan; nothing runs, not even the other step.
+            data, _, is_error = client.call_json(
+                "desktop_run",
+                {
+                    "window": window,
+                    "items": [
+                        {"id": "ok", "steps": [{"op": "press", "target": {"role": "checkbox", "name": "Item 1"}}]},
+                        {"id": "no-flag", "steps": [{"op": "click", "target": box3}]},
+                    ],
+                },
+            )
+            check(is_error and data.get("error") == "invalid_arguments", f"click without takeover is refused: {data}")
+            check("takeover" in data.get("message", ""), f"the refusal names takeover: {data}")
+            check(fx.state()["checked"] == [], "nothing ran when the plan was refused")
+
+            # 2. click, type and keys in one plan. The banner is sampled while it runs.
+            # The test app has no Edit menu, so editing is done with the text field's own
+            # key bindings: ctrl+a / ctrl+e move to the start / end of the line on macOS;
+            # GTK selects all with ctrl+a, so there the text is replaced.
+            if IS_MAC:
+                edit_steps = [
+                    {"op": "key", "key": "ctrl+a", "takeover": True},
+                    {"op": "type", "text": "x", "takeover": True},
+                    {"op": "key", "key": "ctrl+e", "takeover": True},
+                    {"op": "type", "text": "y", "takeover": True},
+                    {"op": "key", "key": "backspace", "takeover": True},
+                ]
+                edited = "xhello 한글 abc"
+            else:
+                edit_steps = [
+                    {"op": "key", "key": "ctrl+a", "takeover": True},
+                    {"op": "type", "text": "x", "takeover": True},
+                    {"op": "key", "key": "end", "takeover": True},
+                    {"op": "type", "text": "y", "takeover": True},
+                    {"op": "key", "key": "backspace", "takeover": True},
+                ]
+                edited = "x"
+            items = [
+                {
+                    "id": "click-box",
+                    "steps": [{"op": "click", "target": box3, "takeover": True}],
+                    "expect": {"target": box3, "state": "checked"},
+                },
+                {
+                    "id": "double-escape",
+                    "steps": [
+                        # A synthetic double Esc must not be taken for the user's abort.
+                        {"op": "key", "key": "escape", "takeover": True},
+                        {"op": "key", "key": "escape", "takeover": True},
+                        {"op": "wait", "ms": 1200},
+                    ],
+                },
+                {
+                    "id": "type",
+                    "steps": [
+                        {"op": "click", "target": notes, "takeover": True},
+                        {"op": "type", "text": "hello 한글 abc", "takeover": True},
+                    ],
+                    "expect": {"target": notes, "equals": "hello 한글 abc"},
+                },
+                {
+                    "id": "keys",
+                    "steps": edit_steps,
+                    "expect": {"target": notes, "equals": edited},
+                },
+            ]
+            front_before = frontmost_app()
+            cursor_before = cursor_position()
+            seen = []
+            stop = threading.Event()
+
+            def sample():
+                while not stop.is_set():
+                    windows = banner_windows()
+                    if windows is not None:
+                        seen.append(len(windows))
+                    time.sleep(0.15)
+
+            sampler = threading.Thread(target=sample, daemon=True)
+            sampler.start()
+            try:
+                data, seconds, is_error = run_plan(client, window, items, settleMs=1500)
+            finally:
+                stop.set()
+                sampler.join()
+            check(data["done"] == len(items) and not data["failures"], f"the plan passes: {data}")
+            check("stopped" not in data, f"synthetic input did not stop the run (it is not the user's): {data.get('stopped')}")
+            check(not is_error, "the run is not flagged as an error")
+            check(not data.get("warnings"), f"the user input guard is active: {data.get('warnings')}")
+            if seen:
+                check(max(seen) >= displays, f"a banner is shown on every screen while the run lasts (saw at most {max(seen)} of {displays})")
+            else:
+                log("  banner windows cannot be listed on this system; the on-screen check is skipped")
+            state = fx.wait_state(lambda s: 3 in s["checked"] and s["notes"] == edited)
+            check(state is not None and 3 in state["checked"], f"the click reached the test app: {state}")
+            check(state is not None and state["notes"] == edited, f"the typed text and the keys reached the test app: {state}")
+            log(f"  takeover plan: {data['done']}/{len(items)} items, server {data['ms']} ms, banner windows seen: {sorted(set(seen))}")
+
+            # 3. Afterwards: no banner, the app in front and the pointer are back.
+            time.sleep(0.4)
+            check(not pids_named("a11y-autopilot banner"), "no banner process is left")
+            check(not banner_windows(), "no banner window is left")
+            if IS_MAC:
+                check(frontmost_app() == front_before, f"the app that was in front is back: {frontmost_app()} != {front_before}")
+            if cursor_before is not None:
+                check(same_place(cursor_position(), cursor_before), f"the pointer is back: {cursor_position()} != {cursor_before}")
+
+            # 4. A password field is refused for keys and text (a click on it is allowed).
+            data, _, _ = run_plan(
+                client,
+                window,
+                [
+                    {"id": "pw-click", "steps": [{"op": "click", "target": secret, "takeover": True}]},
+                    {"id": "pw-type", "steps": [{"op": "type", "text": "zzz", "takeover": True}]},
+                    {"id": "pw-key", "steps": [{"op": "key", "key": "a", "takeover": True}]},
+                ],
+                settleMs=0,
+            )
+            reasons = {f["id"]: f["reason"] for f in data["failures"]}
+            log(f"  password field: refused with {reasons}")
+            refusals = ("secure_field", "secure_input")  # macOS reports secure input as soon as the field has focus
+            check(reasons.get("pw-type") in refusals, f"typing into a password field is refused: {data}")
+            check(reasons.get("pw-key") in refusals, f"a key in a password field is refused: {data}")
+            check("pw-click" not in reasons, f"a click on the password field is allowed: {data}")
+            check(fx.state()["passwordLength"] == 7, "the password field was not modified")
+            time.sleep(0.4)
+            check(not pids_named("a11y-autopilot banner"), "no banner process is left after the refusals")
+    finally:
+        give_back_front(original_front)
+
+    ok = not problems
+    log(f"[{'PASS' if ok else 'FAIL'}] takeover: click, key and type, banner, app in front and pointer given back, password field refused")
+    for p in problems:
+        log(f"    - {p}")
+    report.results.append({"name": "takeover", "ok": ok, "problems": problems})
+
+
+def scenario_takeover_guard(client, report):
+    """During a takeover the user's own input stops the run and everything is given back (macOS)."""
+    if not IS_MAC:
+        raise RuntimeError("the takeover-guard scenario needs macOS")
+    problems = []
+
+    def check(condition, message):
+        if not condition:
+            problems.append(message)
+
+    post_key = build_post_key()
+    original_front = frontmost_app()
+    box5 = {"role": "checkbox", "name": "Item 5"}
+
+    def start_run(window):
+        plan = {
+            "window": window,
+            "items": [{"id": "long", "steps": [{"op": "click", "target": box5, "takeover": True}, {"op": "wait", "ms": 8000}]}],
+        }
+        return client.send_request("tools/call", {"name": "desktop_run", "arguments": plan})
+
+    def finish_run(request_id, timeout):
+        result = client.wait_response(request_id, timeout)["result"]
+        text = next(c["text"] for c in result["content"] if c["type"] == "text")
+        return json.loads(text), result.get("isError", False)
+
+    def given_back(label, front_before, cursor_before):
+        time.sleep(0.5)
+        check(not pids_named("a11y-autopilot banner"), f"{label}: no banner process is left")
+        check(not banner_windows(), f"{label}: no banner window is left")
+        check(frontmost_app() == front_before, f"{label}: the app that was in front is back ({frontmost_app()} != {front_before})")
+        check(same_place(cursor_position(), cursor_before), f"{label}: the pointer is back ({cursor_position()} != {cursor_before})")
+
+    try:
+        with Fixture(client) as fx:
+            # While the test app is in front, the first Esc already counts as input in it
+            # (user_intervened); the double Esc (user_abort) is what stops it when the
+            # first Esc is not seen as such. Either stops the run.
+            for label, keys, reasons in [
+                ("a key pressed by the user", [KEY_Z], ("user_intervened",)),
+                ("Esc twice by the user", ["53", "2", "120"], ("user_abort", "user_intervened")),
+            ]:
+                front_before = frontmost_app()
+                cursor_before = cursor_position()
+                request = start_run(fx.window)
+                time.sleep(2.2)  # the banner is up, the test app is in front and the click is done
+                check(len(banner_windows()) >= display_count(), f"{label}: the banner is on every screen during the takeover")
+                check(frontmost_app() == FIXTURE_BUNDLE_ID, f"{label}: the test app is in front during the takeover")
+                started = time.monotonic()
+                subprocess.run([post_key, *keys], check=True)
+                data, is_error = finish_run(request, 6)
+                check(data.get("stopped", {}).get("reason") in reasons, f"{label}: expected one of {reasons}: {data}")
+                check(is_error, f"{label}: a stopped run is flagged as an error result")
+                check(time.monotonic() - started < 3, f"{label}: the run stopped promptly")
+                given_back(label, front_before, cursor_before)
+            check(5 in fx.state()["checked"], "the click of the takeover reached the test app")
+    finally:
+        give_back_front(original_front)
+
+    ok = not problems
+    log(f"[{'PASS' if ok else 'FAIL'}] takeover-guard: the user's key and double Esc stop a takeover and everything is given back")
+    for p in problems:
+        log(f"    - {p}")
+    report.results.append({"name": "takeover-guard", "ok": ok, "problems": problems})
+
+
 # --------------------------------------------------------------------------- reporting
 
 
@@ -528,14 +822,18 @@ class Report:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin", help="server binary (default: target/debug/a11y-autopilot)")
-    parser.add_argument("--scenario", action="append", choices=["calculator", "checkboxes", "extras", "guard"])
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        choices=["calculator", "checkboxes", "extras", "guard", "takeover", "takeover-guard"],
+    )
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")
     args = parser.parse_args()
 
     scenarios = args.scenario or (["calculator", "checkboxes", "extras"] if IS_MAC else ["checkboxes", "extras"])
-    if ("calculator" in scenarios or "guard" in scenarios) and not IS_MAC:
-        parser.error("the calculator and guard scenarios need macOS")
+    if any(n in scenarios for n in ("calculator", "guard", "takeover-guard")) and not IS_MAC:
+        parser.error("the calculator, guard and takeover-guard scenarios need macOS")
 
     report = Report(skip_screenshot=args.no_screenshot)
     funcs = {
@@ -543,6 +841,8 @@ def main():
         "checkboxes": scenario_checkboxes,
         "extras": scenario_extras,
         "guard": scenario_guard,
+        "takeover": scenario_takeover,
+        "takeover-guard": scenario_takeover_guard,
     }
     log(f"platform: {platform.system()} {platform.release()}")
 

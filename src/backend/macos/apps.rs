@@ -132,7 +132,7 @@ fn bundle_info(exe: &Path) -> Option<BundleInfo> {
     })
 }
 
-fn app_info(pid: u32, owner: String) -> Option<AppInfo> {
+pub(super) fn app_info(pid: u32, owner: String) -> Option<AppInfo> {
     let exe = executable_path(pid)?;
     let process = exe.file_name()?.to_string_lossy().into_owned();
     let bundle = bundle_info(&exe);
@@ -155,6 +155,14 @@ fn app_info(pid: u32, owner: String) -> Option<AppInfo> {
         aliases,
         handle: String::new(),
     })
+}
+
+/// The app bundle (`*.app`) that holds the executable of `pid`.
+pub(super) fn bundle_path(pid: u32) -> Option<PathBuf> {
+    executable_path(pid)?
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(Path::to_path_buf)
 }
 
 /// Apps that currently own at least one window, front-most first.

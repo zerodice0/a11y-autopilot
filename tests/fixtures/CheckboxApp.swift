@@ -6,7 +6,8 @@
 // The app writes its own state as JSON to the path given as first argument, so
 // the verification can compare what accessibility reported with what the app
 // really holds. It never activates itself and shows its window without taking
-// focus.
+// focus. When something else activates it (a takeover of the pointer and
+// keyboard), its window becomes the key window, as in any ordinary app.
 //
 // Build:  swiftc -O CheckboxApp.swift -o CheckboxFixture
 
@@ -62,6 +63,10 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             self?.writeState()
         }
         writeState()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        window.makeKey()
     }
 
     @objc private func resetPressed() {

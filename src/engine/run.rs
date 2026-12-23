@@ -18,7 +18,7 @@ use super::tree::redacted;
 use super::{Engine, ToolError};
 use crate::backend::{
     ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, Interruption, NodeInfo,
-    ReadOpts, States, Tree, ValueRead,
+    ReadOpts, Rect, States, Takeover, TakeoverError, Tree, ValueRead, WindowInfo,
 };
 use crate::cancel::CancelToken;
 use crate::lock::LockError;
@@ -184,6 +184,28 @@ fn backend_flow(e: BackendError, label: &str) -> Flow {
     fail(reason, format!("{label}: {}", e.message))
 }
 
+/// `press` found nothing to press: say what the element can do instead, and
+/// that a real click is the way when accessibility has no action for it.
+fn press_flow(e: BackendError, label: &str) -> Flow {
+    if e.kind != ErrorKind::Unsupported {
+        return backend_flow(e, label);
+    }
+    fail(
+        "action_unsupported",
+        format!(
+            "{label}: {}; nothing was sent. If only a real mouse click works on it, use a click step with \"takeover\": true",
+            e.message
+        ),
+    )
+}
+
+fn takeover_flow(e: TakeoverError, label: &str) -> Flow {
+    fail(e.kind.reason(), format!("{label}: {}", e.message))
+}
+
+/// Characters typed between two checks for user input or cancellation.
+pub(super) const TYPE_CHUNK_CHARS: usize = 16;
+
 /// Failures that may clear up while a condition is being polled.
 fn is_transient(reason: &str) -> bool {
     matches!(
@@ -223,9 +245,32 @@ struct Resolved<E> {
     label: String,
 }
 
+/// The takeover of the pointer and keyboard of one run.
+enum TakeoverSlot {
+    /// No step has needed it yet.
+    NotStarted,
+    Active(Box<dyn Takeover>),
+    /// Starting it failed. The run does not try again: every later step that
+    /// needs it fails the same way at once.
+    Failed(TakeoverError),
+}
+
+impl TakeoverSlot {
+    /// Ends the takeover if there is one (closes the banner, puts back the app in
+    /// front and the pointer) and returns what could not be undone.
+    fn finish(&mut self) -> Vec<String> {
+        match std::mem::replace(self, TakeoverSlot::NotStarted) {
+            TakeoverSlot::Active(mut session) => session.end(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 struct RunCtx<'a, E> {
     window_id: u32,
     window: E,
+    /// The window and its app, to start a takeover in.
+    info: WindowInfo<E>,
     tracked: Option<Tracked<E>>,
     live: Option<Tree<E>>,
     read_live: bool,
@@ -234,6 +279,7 @@ struct RunCtx<'a, E> {
     settle: Duration,
     /// Index of the step being executed (`None` while checking `expect`).
     step: Option<usize>,
+    takeover: TakeoverSlot,
 }
 
 enum Eval {
@@ -293,6 +339,12 @@ impl<B: Backend> Engine<B> {
             report.ms = started.elapsed().as_millis() as u64;
             return Ok(report);
         }
+        // Refuse a plan that needs synthetic input before anything of it runs.
+        if args.uses_takeover() {
+            self.backend
+                .takeover_support()
+                .map_err(|e| ToolError::new(e.kind.reason(), e.message))?;
+        }
 
         let lock = match self
             .lock
@@ -332,7 +384,8 @@ impl<B: Backend> Engine<B> {
             .unwrap_or(self.cfg.default_settle);
         let mut ctx = RunCtx {
             window_id,
-            window: win.element,
+            window: win.element.clone(),
+            info: win,
             tracked: None,
             live: None,
             read_live: false,
@@ -340,6 +393,7 @@ impl<B: Backend> Engine<B> {
             guard,
             settle,
             step: None,
+            takeover: TakeoverSlot::NotStarted,
         };
 
         for item in &args.items {
@@ -377,9 +431,31 @@ impl<B: Backend> Engine<B> {
         if let Some(tree) = ctx.tracked {
             self.put_tracked(window_id, tree);
         }
+        // However the run ended, the user gets the banner, the app in front and
+        // the pointer back while the input lock is still held.
+        report.warnings.extend(ctx.takeover.finish());
         drop(lock);
         report.ms = started.elapsed().as_millis() as u64;
         Ok(report)
+    }
+
+    /// The takeover of this run, started by the first step that needs it. A
+    /// takeover that could not start is not retried.
+    fn takeover_session<'c>(
+        &self,
+        ctx: &'c mut RunCtx<'_, B::Element>,
+    ) -> Result<&'c mut dyn Takeover, Flow> {
+        if matches!(ctx.takeover, TakeoverSlot::NotStarted) {
+            ctx.takeover = match self.backend.begin_takeover(&ctx.info) {
+                Ok(session) => TakeoverSlot::Active(session),
+                Err(e) => TakeoverSlot::Failed(e),
+            };
+        }
+        match &mut ctx.takeover {
+            TakeoverSlot::Active(session) => Ok(session.as_mut()),
+            TakeoverSlot::Failed(e) => Err(takeover_flow(e.clone(), "takeover")),
+            TakeoverSlot::NotStarted => unreachable!("started above"),
+        }
     }
 
     fn check_stop(&self, ctx: &mut RunCtx<'_, B::Element>) -> Result<(), Flow> {
@@ -428,6 +504,27 @@ impl<B: Backend> Engine<B> {
                 let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(ctx.settle);
                 self.wait_expect(ctx, expect, timeout, "wait_timeout")
             }
+            Op::Key(combo) => {
+                let session = self.takeover_session(ctx)?;
+                session
+                    .key(combo)
+                    .map_err(|e| takeover_flow(e, &format!("key {combo}")))
+            }
+            Op::Type(text) => {
+                // Typed in short pieces so that a double Esc, user input and a
+                // cancel stop it between two of them.
+                let chars: Vec<char> = text.chars().collect();
+                for (i, piece) in chars.chunks(TYPE_CHUNK_CHARS).enumerate() {
+                    if i > 0 {
+                        self.check_stop(ctx)?;
+                    }
+                    let piece: String = piece.iter().collect();
+                    self.takeover_session(ctx)?
+                        .type_text(&piece)
+                        .map_err(|e| takeover_flow(e, "type"))?;
+                }
+                Ok(())
+            }
             op => {
                 let target = step
                     .target
@@ -445,12 +542,19 @@ impl<B: Backend> Engine<B> {
                 if ctx.cancel.is_cancelled() {
                     return Err(Flow::Stop(StopReason::Cancelled));
                 }
-                let result = match op {
-                    Op::Press => self.backend.perform(&resolved.element, ActionKind::Press),
+                match op {
+                    Op::Press => self
+                        .backend
+                        .perform(&resolved.element, ActionKind::Press)
+                        .map_err(|e| press_flow(e, &resolved.label)),
                     Op::Perform(action) => self
                         .backend
-                        .perform(&resolved.element, ActionKind::Named(action)),
-                    Op::Focus => self.backend.focus(&resolved.element),
+                        .perform(&resolved.element, ActionKind::Named(action))
+                        .map_err(|e| backend_flow(e, &resolved.label)),
+                    Op::Focus => self
+                        .backend
+                        .focus(&resolved.element)
+                        .map_err(|e| backend_flow(e, &resolved.label)),
                     Op::SetValue(value) => {
                         if info.secure {
                             return Err(fail(
@@ -461,7 +565,9 @@ impl<B: Backend> Engine<B> {
                                 ),
                             ));
                         }
-                        self.backend.set_value(&resolved.element, value)
+                        self.backend
+                            .set_value(&resolved.element, value)
+                            .map_err(|e| backend_flow(e, &resolved.label))
                     }
                     Op::InsertText(text) => {
                         if info.secure {
@@ -473,11 +579,37 @@ impl<B: Backend> Engine<B> {
                                 ),
                             ));
                         }
-                        self.backend.insert_text(&resolved.element, text)
+                        self.backend
+                            .insert_text(&resolved.element, text)
+                            .map_err(|e| backend_flow(e, &resolved.label))
                     }
-                    Op::Sleep(_) | Op::Until { .. } => unreachable!("handled above"),
-                };
-                result.map_err(|e| backend_flow(e, &resolved.label))
+                    Op::Click => {
+                        // Begin first: bringing the app and window to the front
+                        // can move the element.
+                        self.takeover_session(ctx)?;
+                        let frame = self
+                            .backend
+                            .frame(&resolved.element)
+                            .map_err(|e| backend_flow(e, &resolved.label))?
+                            .filter(Rect::is_usable);
+                        let Some(frame) = frame else {
+                            return Err(fail(
+                                "offscreen",
+                                format!(
+                                    "{} has no frame on the screen (it is not shown); nothing was sent",
+                                    resolved.label
+                                ),
+                            ));
+                        };
+                        let (x, y) = frame.center();
+                        self.takeover_session(ctx)?
+                            .click(x, y)
+                            .map_err(|e| takeover_flow(e, &resolved.label))
+                    }
+                    Op::Sleep(_) | Op::Until { .. } | Op::Key(_) | Op::Type(_) => {
+                        unreachable!("handled above")
+                    }
+                }
             }
         }
     }

@@ -464,6 +464,15 @@ impl Bus {
             .deserialize()
     }
 
+    /// Whether the element lists any action.
+    pub fn has_actions(&self, target: &AtspiRef) -> BusResult<bool> {
+        let listed: Vec<(String, String, String)> = self
+            .call(target, IFACE_ACTION, "GetActions", &())?
+            .body()
+            .deserialize()?;
+        Ok(!listed.is_empty())
+    }
+
     /// The actions of an element: one `GetActions`, then every non-localized
     /// name asked at once. A name the toolkit does not give falls back to the
     /// localized one.

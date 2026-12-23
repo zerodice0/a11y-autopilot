@@ -29,7 +29,9 @@ pub const AX_ERROR_NOT_IMPLEMENTED: AxError = -25208;
 pub const AX_ERROR_API_DISABLED: AxError = -25211;
 pub const AX_ERROR_NO_VALUE: AxError = -25212;
 
-/// `kAXValueTypeCFRange`, `kAXValueTypeAXError`.
+/// `kAXValueTypeCGPoint`, `kAXValueTypeCGSize`, `kAXValueTypeCFRange`, `kAXValueTypeAXError`.
+const AX_VALUE_TYPE_CG_POINT: u32 = 1;
+const AX_VALUE_TYPE_CG_SIZE: u32 = 2;
 const AX_VALUE_TYPE_CF_RANGE: u32 = 4;
 const AX_VALUE_TYPE_AX_ERROR: u32 = 5;
 
@@ -73,6 +75,13 @@ extern "C" {
     fn AXValueGetTypeID() -> CFTypeID;
     fn AXValueGetType(value: CFTypeRef) -> u32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
+    fn AXUIElementCopyElementAtPosition(
+        element: CFTypeRef,
+        x: f32,
+        y: f32,
+        out: *mut CFTypeRef,
+    ) -> AxError;
     /// Private but long stable: the CGWindowID behind a window element.
     fn _AXUIElementGetWindow(element: CFTypeRef, window: *mut u32) -> AxError;
 }
@@ -274,6 +283,36 @@ impl AxElement {
         Ok((items, total))
     }
 
+    /// The frame of the element in global screen points (x, y, width, height), or
+    /// `None` when it has no position or size.
+    pub fn frame(&self) -> Result<Option<(f64, f64, f64, f64)>, AxError> {
+        let v = self.attributes(&["AXPosition", "AXSize"])?;
+        let pair =
+            |value: &Option<CFType>, kind| value.as_ref().and_then(|cf| ax_value_pair(cf, kind));
+        Ok(
+            match (
+                pair(&v[0], AX_VALUE_TYPE_CG_POINT),
+                pair(&v[1], AX_VALUE_TYPE_CG_SIZE),
+            ) {
+                (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
+                _ => None,
+            },
+        )
+    }
+
+    /// The deepest element at a screen position. Ask the system-wide element
+    /// for the element in front across all apps.
+    pub fn element_at(&self, x: f64, y: f64) -> Result<Option<AxElement>, AxError> {
+        let mut out: CFTypeRef = ptr::null();
+        // SAFETY: valid element and out pointer; the coordinates are floats in the API.
+        let err = unsafe { AXUIElementCopyElementAtPosition(self.0, x as f32, y as f32, &mut out) };
+        match err {
+            0 if !out.is_null() => Ok(Some(AxElement(out))),
+            0 | AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED => Ok(None),
+            e => Err(e),
+        }
+    }
+
     /// Reads a single element valued attribute (e.g. `AXFocusedApplication`).
     pub fn element_attribute(&self, name: &str) -> Result<Option<AxElement>, AxError> {
         Ok(self.attribute(name)?.map(|cf| {
@@ -358,6 +397,20 @@ impl Hash for AxElement {
 impl std::fmt::Debug for AxElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AxElement({:p})", self.0)
+    }
+}
+
+/// The two numbers of an `AXValue` that holds a point or a size.
+fn ax_value_pair(v: &CFType, kind: u32) -> Option<(f64, f64)> {
+    // SAFETY: type queries on a valid CF object; the out buffer has room for two doubles,
+    // the layout of CGPoint and CGSize.
+    unsafe {
+        let raw = v.as_CFTypeRef();
+        if CFGetTypeID(raw) != AXValueGetTypeID() || AXValueGetType(raw) != kind {
+            return None;
+        }
+        let mut out = [0f64; 2];
+        (AXValueGetValue(raw, kind, out.as_mut_ptr().cast()) != 0).then_some((out[0], out[1]))
     }
 }
 

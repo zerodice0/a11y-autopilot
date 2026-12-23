@@ -118,6 +118,28 @@ pub fn role_carries_value(role: &str) -> bool {
     )
 }
 
+/// Known leaf roles. On reusing a tree, count the children of every other
+/// role, and of any element that already exposes children despite its role.
+pub(crate) fn role_is_leaf(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "checkbox"
+            | "radiobutton"
+            | "togglebutton"
+            | "switch"
+            | "statictext"
+            | "textfield"
+            | "textarea"
+            | "securetextfield"
+            | "image"
+            | "separator"
+            | "slider"
+            | "progressindicator"
+            | "levelindicator"
+    )
+}
+
 /// Roles that expose an on/off/mixed state through their value.
 pub fn role_is_checkable(role: &str) -> bool {
     matches!(

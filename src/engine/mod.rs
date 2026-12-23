@@ -17,12 +17,14 @@ use crate::safety;
 pub mod plan;
 mod refs;
 mod run;
+mod tracked;
 mod tree;
 
 pub use run::{Failure, RunReport, StopReason, Stopped};
 
 use refs::RefTable;
-use tree::render;
+use tracked::Tracked;
+use tree::{redacted, render};
 
 /// Most per-app problems listed in a `desktop_windows` result.
 const MAX_WARNINGS: usize = 5;
@@ -181,6 +183,7 @@ pub struct Engine<B: Backend> {
     pub(crate) refs: Mutex<RefTable<B::Element>>,
     windows: Mutex<WindowRegistry<B::Element>>,
     observed: Mutex<HashMap<u32, Observed>>,
+    tracked: Mutex<HashMap<u32, Tracked<B::Element>>>,
     pub(crate) lock: InputLock,
 }
 
@@ -216,6 +219,7 @@ impl<B: Backend> Engine<B> {
             refs: Mutex::new(RefTable::new()),
             windows: Mutex::new(WindowRegistry::new()),
             observed: Mutex::new(HashMap::new()),
+            tracked: Mutex::new(HashMap::new()),
             lock,
         }
     }
@@ -227,11 +231,7 @@ impl<B: Backend> Engine<B> {
     /// Reads an element and drops the value of secure fields even if a backend
     /// returned one: password-style values never leave the engine.
     pub(crate) fn read_node(&self, el: &B::Element, opts: ReadOpts) -> BackendResult<NodeInfo> {
-        let mut info = self.backend.read(el, opts)?;
-        if info.secure {
-            info.value = None;
-        }
-        Ok(info)
+        self.backend.read(el, opts).map(redacted)
     }
 
     /// Lists windows (optionally of one app) and registers their ids.
@@ -366,18 +366,24 @@ impl<B: Backend> Engine<B> {
         diff: bool,
     ) -> Result<String, ToolError> {
         let (wid, win) = self.resolve_window(window)?;
-        let opts = ReadOpts {
-            value: ValueRead::IfLikely,
-            actions: true,
-            checked: true,
+        drop(self.take_tracked(wid));
+        let position = if max_depth.is_none() {
+            self.backend.follow(&win.element)
+        } else {
+            None
         };
-        let tree = self.collect_tree(
+        let collected = self.collect_tree(
             &win.element,
             max_depth.unwrap_or(usize::MAX),
             self.cfg.max_nodes,
-            opts,
+            ReadOpts {
+                value: ValueRead::IfLikely,
+                actions: true,
+                checked: true,
+            },
             &|| false,
         )?;
+        let tree = &collected.tree;
         let ref_ids: Vec<u32> = {
             let mut refs = self.refs.lock().unwrap();
             tree.nodes
@@ -385,7 +391,7 @@ impl<B: Backend> Engine<B> {
                 .map(|n| refs.intern(&n.element, &n.info.role, n.info.name.as_deref(), wid))
                 .collect()
         };
-        let rendered = render(&tree, &ref_ids);
+        let rendered = render(tree, &ref_ids);
         let lines: Vec<(u32, String)> = rendered
             .iter()
             .filter_map(|l| l.ref_id.map(|r| (r, l.text.clone())))
@@ -406,11 +412,18 @@ impl<B: Backend> Engine<B> {
             win.app.pid,
             tree.nodes.len()
         );
+        let truncated = tree.truncated;
+        if let Some(position) = position.filter(|_| tree.nodes.len() < self.cfg.snapshot_max_nodes)
+        {
+            if let Ok(tracked) = Tracked::new(&self.backend, collected, position) {
+                self.put_tracked(wid, tracked);
+            }
+        }
         let mut out = String::new();
         if diff {
             match previous {
                 Some(prev) => {
-                    out.push_str(&render_diff(wid, &win.title, &prev, &lines, tree.truncated));
+                    out.push_str(&render_diff(wid, &win.title, &prev, &lines, truncated));
                     return Ok(out);
                 }
                 None => {
@@ -429,7 +442,7 @@ impl<B: Backend> Engine<B> {
             out.push_str(&l.text);
             out.push('\n');
         }
-        if tree.truncated {
+        if truncated {
             out.push_str(&format!(
                 "… truncated at {} nodes or {} s; pass a smaller maxDepth to see a shallower level completely\n",
                 self.cfg.max_nodes,

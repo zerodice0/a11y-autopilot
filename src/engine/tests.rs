@@ -9,7 +9,9 @@ use serde_json::json;
 use super::plan::parse_run_args;
 use super::*;
 use crate::backend::fake::{FakeBackend, FakeEl, FakeState};
-use crate::backend::{AppInfo, Check, Interruption};
+use crate::backend::{
+    ActionKind, AppInfo, Change, Check, Children, InputGuard, Interruption, Reports, ValueArg,
+};
 use crate::cancel::CancelToken;
 use crate::lock::InputLock;
 
@@ -804,6 +806,658 @@ fn cancelling_while_the_window_is_being_walked_stops_before_any_action() {
         started.elapsed()
     );
     assert_eq!(r.stopped.unwrap().reason, StopReason::Cancelled);
+    assert!(e.backend.log().is_empty());
+}
+
+fn press_plus(target: serde_json::Value) -> serde_json::Value {
+    json!({"op": "press", "target": target})
+}
+
+#[test]
+fn bulk_tree_replaces_the_walk_for_many_query_targets() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    fake.with(|s| s.bulk = true);
+    let e = engine(fake, "batch");
+    let w = first_window(&e);
+    let steps: Vec<_> = (0..12)
+        .map(|_| press_plus(json!({"role": "button", "name": "plus"})))
+        .collect();
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": 1, "steps": steps,
+            "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": "12"}}]}),
+    );
+    assert_eq!((r.done, r.failures.len()), (1, 0), "{:?}", r.failures);
+    assert_eq!(e.backend.with(|s| s.children_calls), 0, "no tree walk");
+    assert_eq!(e.backend.with(|s| s.bulk_reads), 1);
+    assert_eq!(e.backend.log().len(), 12);
+}
+
+#[test]
+fn bulk_tree_keeps_ambiguity_and_not_found_checks() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let g = s.nodes[c.window].children[0];
+        s.add_button(g, "plus");
+        s.bulk = true;
+    });
+    let e = engine(fake, "batch-ambiguous");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "dup", "steps": [press_plus(json!({"role": "button", "name": "plus"}))]},
+            {"id": "none", "steps": [press_plus(json!({"role": "button", "name": "minus"}))]},
+            {"id": "one", "steps": [press_plus(json!({"role": "button", "name": "other"}))]},
+        ]}),
+    );
+    assert_eq!(r.done, 1);
+    assert_eq!(r.failures.len(), 2);
+    assert_eq!(r.failures[0].reason, "ambiguous");
+    let detail = r.failures[0].detail.as_deref().unwrap();
+    assert!(detail.contains("2 elements match"), "{detail}");
+    // The batch registered references, so the candidates can be told apart.
+    assert!(
+        detail.contains("e4 button") && detail.contains("e6 button"),
+        "{detail}"
+    );
+    assert_eq!(r.failures[1].reason, "not_found");
+    assert_eq!(e.backend.log(), vec![format!("press:{}", c.other)]);
+    assert_eq!(e.backend.with(|s| s.children_calls), 0);
+}
+
+#[test]
+fn bulk_tree_that_no_longer_matches_the_element_sends_nothing() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        // The batch still reports "plus"; the element has been relabelled since.
+        s.nodes[c.plus].name = Some("minus".into());
+        s.bulk_overrides
+            .insert(c.plus, ("button".into(), Some("plus".into())));
+        s.bulk = true;
+    });
+    let e = engine(fake, "batch-stale");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "x", "steps": [
+            press_plus(json!({"role": "button", "name": "plus"}))]}]}),
+    );
+    assert_eq!(r.done, 0);
+    assert_eq!(r.failures[0].reason, "stale_ref");
+    // The one retry took a fresh batch and failed the same way.
+    assert_eq!(e.backend.with(|s| s.bulk_reads), 2);
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn a_bulk_read_that_declines_falls_back_to_the_walk() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.with(|s| s.bulk = true);
+    // The window has five elements, more than the batch may return.
+    let e = engine_with(fake, "batch-limit", |cfg| cfg.snapshot_max_nodes = 3);
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "x", "steps": [
+            {"op": "focus", "target": {"role": "statictext", "name": "Display"}}]}]}),
+    );
+    assert_eq!((r.done, r.failures.len()), (1, 0), "{:?}", r.failures);
+    assert_eq!(e.backend.with(|s| s.bulk_reads), 1);
+    assert!(e.backend.with(|s| s.children_calls) > 0, "walked instead");
+}
+
+#[test]
+fn cancelling_during_a_bulk_read_stops_before_any_action_and_registers_nothing() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.with(|s| s.bulk = true);
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    fake.on_bulk(move |_| t2.cancel());
+    let e = engine(fake, "batch-cancel");
+    let w = first_window(&e);
+    let args = parse_run_args(&json!({"window": w, "items": [{"id": "x", "steps": [
+        press_plus(json!({"role": "button", "name": "plus"}))]}]}))
+    .unwrap();
+    let r = e.run(&args, &token).unwrap();
+    assert_eq!(r.stopped.unwrap().reason, StopReason::Cancelled);
+    assert!(e.backend.log().is_empty());
+    assert!(e.refs.lock().unwrap().get(1).is_none());
+}
+
+fn named_press(e: &Engine<FakeBackend>, window: &str, name: &str) -> RunReport {
+    run(
+        e,
+        json!({"window": window, "items": [{"steps": [
+            press_plus(json!({"role": "button", "name": name}))
+        ]}]}),
+    )
+}
+
+fn tracked_calc(name: &str) -> (Engine<FakeBackend>, Calc, String) {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| s.follow = true);
+    let e = engine(fake, name);
+    let w = first_window(&e);
+    (e, c, w)
+}
+
+#[test]
+fn unchanged_runs_check_only_container_counts_and_verify_targets_live() {
+    let (e, c, w) = tracked_calc("tracked-runs");
+    make_counter(&e.backend, &c);
+    let read_counts = || {
+        e.backend.with(|s| {
+            (
+                s.reads,
+                s.children_calls,
+                s.read_many_calls,
+                s.count_only_calls,
+            )
+        })
+    };
+    let plan = |expected: &str| {
+        json!({"window": w, "items": [{
+            "steps": [press_plus(json!({"role": "button", "name": "plus"}))],
+            "expect": {"target": {"role": "statictext", "name": "Display"}, "equals": expected}
+        }]})
+    };
+    assert_eq!(run(&e, plan("1")).done, 1);
+    let (reads, children, batches, counts) = read_counts();
+    assert_eq!((reads, children, counts), (8, 5, 0), "one live walk");
+    assert_eq!(run(&e, plan("2")).done, 1);
+    assert_eq!(
+        read_counts(),
+        (reads + 3, children + 2, batches + 2, counts + 2)
+    );
+    assert_eq!(run(&e, plan("3")).done, 1);
+    assert_eq!(
+        read_counts(),
+        (reads + 6, children + 4, batches + 4, counts + 4)
+    );
+}
+
+#[test]
+fn a_live_observation_seeds_the_next_run_without_another_tree_read() {
+    let (e, _, w) = tracked_calc("observe-then-run");
+    e.backend.with(|s| s.bulk = true);
+    e.observe(&w, None, true).unwrap();
+    let reads = e.backend.with(|s| s.reads);
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    assert_eq!(
+        e.backend
+            .with(|s| (s.reads, s.bulk_reads, s.count_only_calls)),
+        (reads + 2, 1, 2)
+    );
+}
+
+#[test]
+fn an_unreported_child_added_to_an_empty_container_can_make_a_target_ambiguous() {
+    let (e, c, w) = tracked_calc("tracked-unreported-duplicate");
+    let empty = e
+        .backend
+        .with(|s| s.add_node(Some(c.window), "group", None));
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    e.backend.with(|s| s.add_button(empty, "plus"));
+    let result = named_press(&e, &w, "plus");
+    assert_eq!(result.failures[0].reason, "ambiguous");
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+}
+
+#[test]
+fn a_child_reported_during_verification_can_make_a_target_ambiguous() {
+    let (e, c, w) = tracked_calc("tracked-barrier");
+    e.observe(&w, None, false).unwrap();
+    let (win, plus, other) = (c.window, c.plus, c.other);
+    e.backend.on_perform(move |s, node, _| {
+        if node == other {
+            let group = s.nodes[win].children[0];
+            s.add_button(group, "plus");
+            s.report_when_read(plus, Change::Children(FakeEl(group)));
+        }
+    });
+    let result = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [
+            press_plus(json!({"role": "button", "name": "other"})),
+            press_plus(json!({"role": "button", "name": "plus"}))
+        ]}]}),
+    );
+    assert_eq!(result.failures[0].reason, "ambiguous");
+    assert_eq!(result.failures[0].step, Some(1));
+    assert_eq!(e.backend.log(), [format!("press:{other}")]);
+}
+
+#[test]
+fn reported_identity_updates_share_the_verification_flight() {
+    let (e, c, w) = tracked_calc("tracked-rename");
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    e.backend
+        .with(|s| s.nodes[c.other].name = Some("another".into()));
+    e.backend.report(Change::Identity(FakeEl(c.other)));
+    let before = e
+        .backend
+        .with(|s| (s.reads, s.children_calls, s.read_many_calls));
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    assert_eq!(
+        e.backend
+            .with(|s| (s.reads, s.children_calls, s.read_many_calls)),
+        (before.0 + 3, before.1 + 2, before.2 + 1)
+    );
+    assert_eq!(named_press(&e, &w, "another").done, 1);
+    assert_eq!(e.backend.log().last(), Some(&format!("press:{}", c.other)));
+}
+
+#[test]
+fn unreported_identity_mismatch_is_not_acted_on() {
+    let (e, c, w) = tracked_calc("unreported-rename");
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    e.backend
+        .with(|s| s.nodes[c.plus].name = Some("minus".into()));
+    let result = named_press(&e, &w, "plus");
+    assert_eq!(result.failures[0].reason, "not_found");
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+}
+
+#[test]
+fn a_lost_position_forces_one_live_rebuild() {
+    let (e, c, w) = tracked_calc("tracked-position-lost");
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    e.backend.lose_position();
+    e.backend
+        .with(|s| s.nodes[c.plus].name = Some("replacement".into()));
+    let before = e.backend.with(|s| s.reads);
+    assert_eq!(named_press(&e, &w, "replacement").done, 1);
+    assert_eq!(e.backend.with(|s| s.reads) - before, 7);
+    assert_eq!(named_press(&e, &w, "replacement").done, 1);
+    assert_eq!(e.backend.with(|s| s.reads) - before, 9);
+}
+
+#[test]
+fn a_removed_subtree_is_missing_after_one_live_rebuild() {
+    let (e, c, w) = tracked_calc("tracked-remove");
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    e.backend.with(|s| s.nodes[c.window].children.clear());
+    e.backend.report(Change::Children(FakeEl(c.window)));
+    let before = e.backend.with(|s| (s.reads, s.children_calls));
+    let result = named_press(&e, &w, "plus");
+    assert_eq!(result.failures[0].reason, "not_found");
+    assert_eq!(
+        e.backend.with(|s| (s.reads, s.children_calls)),
+        (before.0 + 2, before.1 + 3)
+    );
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+}
+
+#[test]
+fn tracked_runs_match_live_runs_through_seeded_tree_mutations() {
+    const ROLES: [&str; 2] = ["button", "checkbox"];
+    const NAMES: [&str; 8] = [
+        "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+    ];
+
+    fn fixture(follow: bool) -> (FakeBackend, [usize; 2]) {
+        let fake = FakeBackend::new();
+        let win = fake.add_app_window("Test", None, "test", "Tree");
+        let parents = fake.with(|s| {
+            s.follow = follow;
+            let left = s.add_node(Some(win), "group", Some("left"));
+            let right = s.add_node(Some(win), "group", Some("right"));
+            for (side, parent) in [left, right].into_iter().enumerate() {
+                for name in NAMES.iter().take(4) {
+                    let el = s.add_button(parent, name);
+                    s.nodes[el].role = ROLES[side].into();
+                }
+            }
+            [left, right]
+        });
+        (fake, parents)
+    }
+
+    fn mutate(s: &mut FakeState, parents: [usize; 2], draw: u32) {
+        let side = ((draw >> 8) & 1) as usize;
+        let parent = parents[side];
+        let other = parents[1 - side];
+        let choice = (draw >> 12) as usize;
+        let name = NAMES[choice % NAMES.len()];
+        let role = ROLES[(choice >> 3) % ROLES.len()];
+        let len = s.nodes[parent].children.len();
+        let el = (len > 0).then(|| s.nodes[parent].children[choice % len]);
+        match (draw % 6, el) {
+            (0, Some(el)) => {
+                s.nodes[el].name = Some(name.into());
+                s.nodes[el].role = role.into();
+                s.report(Change::Identity(FakeEl(el)));
+            }
+            (1, Some(_)) => {
+                let moved = s.nodes[parent].children.remove(choice % len);
+                s.nodes[other].children.insert(0, moved);
+                s.report(Change::Children(FakeEl(parent)));
+                if draw & 512 != 0 {
+                    s.report(Change::Children(FakeEl(other)));
+                }
+            }
+            (2, Some(_)) => {
+                let removed = s.nodes[parent].children.remove(choice % len);
+                s.nodes[removed].dead = true;
+                s.report(Change::Children(FakeEl(parent)));
+            }
+            _ => {
+                let el = s.add_button(parent, name);
+                s.nodes[el].role = role.into();
+                if draw & 512 != 0 {
+                    s.report(Change::Children(FakeEl(parent)));
+                }
+            }
+        }
+    }
+
+    let (fake, parents) = fixture(true);
+    let tracked = engine(fake, "seeded-tracked-runs");
+    let (fake, live_parents) = fixture(false);
+    let live = engine(fake, "seeded-live-runs");
+    let tw = first_window(&tracked);
+    let lw = first_window(&live);
+    let mut seed = 0x9e37_79b9u32;
+    for tick in 0..80 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        tracked.backend.with(|s| mutate(s, parents, seed));
+        live.backend.with(|s| mutate(s, live_parents, seed));
+        let role = ROLES[((seed >> 24) as usize) % ROLES.len()];
+        let name = NAMES[((seed >> 28) as usize) % NAMES.len()];
+        let attempt = |e: &Engine<FakeBackend>, w: &str| {
+            let r = run(
+                e,
+                json!({"window": w, "items": [{"steps": [
+                    press_plus(json!({"role": role, "name": name}))
+                ]}]}),
+            );
+            let failure = r.failures.into_iter().map(|f| f.reason).collect::<Vec<_>>();
+            let actions = e.backend.with(|s| std::mem::take(&mut s.log));
+            (r.done, failure, actions)
+        };
+        assert_eq!(
+            attempt(&tracked, &tw),
+            attempt(&live, &lw),
+            "mutation {tick}: {role} {name}"
+        );
+    }
+}
+
+#[test]
+fn diff_reads_live_name_focus_and_value_changes_without_reports() {
+    let (e, c, w) = tracked_calc("live-diff");
+    e.observe(&w, None, false).unwrap();
+    let before = e.backend.with(|s| (s.reads, s.children_calls));
+    e.backend.with(|s| {
+        s.nodes[c.plus].name = Some("renamed".into());
+        s.nodes[c.other].focused = true;
+        s.nodes[c.display].value = Some("42".into());
+    });
+    let diff = e.observe(&w, None, true).unwrap();
+    assert!(diff.contains("+ button \"renamed\""), "{diff}");
+    assert!(
+        diff.contains("~ button \"other\" [ref=e5] (focused)"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("~ statictext \"Display\" [ref=e3]: \"42\""),
+        "{diff}"
+    );
+    assert_eq!(
+        e.backend.with(|s| (s.reads, s.children_calls)),
+        (before.0 + 6, before.1 + 5)
+    );
+}
+
+#[test]
+fn bulk_observations_never_expose_secure_values() {
+    let (e, c, w) = tracked_calc("tracked-secure");
+    let field = e.backend.with(|s| {
+        s.bulk = true;
+        s.leak_secure_values = true;
+        let field = s.add_node(Some(c.window), "textbox", Some("Password"));
+        s.nodes[field].secure = true;
+        s.nodes[field].value = Some("first-secret".into());
+        field
+    });
+    assert!(!e.observe(&w, None, false).unwrap().contains("first-secret"));
+    e.backend.with(|s| {
+        s.nodes[field].name = Some("New password".into());
+        s.nodes[field].value = Some("second-secret".into());
+        s.report(Change::Identity(FakeEl(field)));
+    });
+    let diff = e.observe(&w, None, true).unwrap();
+    assert!(diff.contains("+ textbox \"New password\""), "{diff}");
+    assert!(!diff.contains("secret"), "{diff}");
+    assert_eq!(e.backend.with(|s| s.bulk_reads), 2);
+}
+
+#[test]
+fn observations_cut_by_depth_or_node_limit_do_not_seed_the_tracker() {
+    for (max_depth, max_nodes) in [(Some(1), 800), (None, 4)] {
+        let fake = FakeBackend::new();
+        calc(&fake);
+        fake.with(|s| s.follow = true);
+        let e = engine_with(fake, "tracked-incomplete", |cfg| cfg.max_nodes = max_nodes);
+        let w = first_window(&e);
+        e.observe(&w, max_depth, false).unwrap();
+        let before = e.backend.with(|s| s.children_calls);
+        e.observe(&w, max_depth, true).unwrap();
+        assert!(e.backend.with(|s| s.children_calls) > before);
+        assert!(e.tracked.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn lists_that_do_not_report_their_rows_are_relisted_even_at_the_same_count() {
+    let (e, c, w) = tracked_calc("silent-list");
+    let group = e.backend.with(|s| {
+        let group = s.nodes[c.window].children[0];
+        s.nodes[group].reports = Reports::NotChildren;
+        group
+    });
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    let new = e.backend.with(|s| {
+        s.nodes[group].children.retain(|&el| el != c.plus);
+        s.add_button(group, "plus")
+    });
+    let counts = e.backend.with(|s| s.count_only_calls);
+    assert_eq!(named_press(&e, &w, "plus").done, 1);
+    assert_eq!(
+        e.backend.with(|s| s.count_only_calls),
+        counts + 1,
+        "only the window is counted"
+    );
+    assert_eq!(
+        e.backend.log(),
+        [format!("press:{}", c.plus), format!("press:{new}")]
+    );
+}
+
+#[test]
+fn windows_with_elements_that_report_nothing_are_never_kept() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        s.follow = true;
+        s.nodes[c.other].reports = Reports::Nothing;
+    });
+    let e = engine(fake, "silent");
+    let w = first_window(&e);
+    e.observe(&w, None, false).unwrap();
+    assert!(e.tracked.lock().unwrap().is_empty());
+    e.backend
+        .with(|s| s.nodes[c.other].name = Some("renamed".into()));
+    let d = e.observe(&w, None, true).unwrap();
+    assert!(d.contains("renamed"), "{d}");
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"id": "x", "steps": [
+            press_plus(json!({"role": "button", "name": "renamed"}))]}]}),
+    );
+    assert_eq!(r.done, 1);
+    assert!(e.tracked.lock().unwrap().is_empty());
+
+    // The same when such an element appears in a window that is followed.
+    let e = {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        fake.with(|s| s.follow = true);
+        let e = engine(fake, "silent-later");
+        let w = first_window(&e);
+        e.observe(&w, None, false).unwrap();
+        assert_eq!(e.tracked.lock().unwrap().len(), 1);
+        e.backend.with(|s| {
+            let g = s.nodes[c.window].children[0];
+            let cell = s.add_button(g, "cell");
+            s.nodes[cell].reports = Reports::Nothing;
+            s.report(Change::Children(FakeEl(g)));
+        });
+        assert_eq!(named_press(&e, &w, "cell").done, 1);
+        e
+    };
+    assert!(e.tracked.lock().unwrap().is_empty());
+}
+
+struct BatchedFake(FakeBackend);
+
+impl Backend for BatchedFake {
+    type Element = FakeEl;
+    const BATCH: usize = 8;
+
+    fn apps(&self) -> BackendResult<Vec<AppInfo>> {
+        self.0.apps()
+    }
+
+    fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<FakeEl>>> {
+        self.0.windows(app)
+    }
+
+    fn read(&self, el: &FakeEl, opts: ReadOpts) -> BackendResult<NodeInfo> {
+        self.0.read(el, opts)
+    }
+
+    fn children(&self, el: &FakeEl, limit: usize) -> BackendResult<Children<FakeEl>> {
+        self.0.children(el, limit)
+    }
+
+    fn read_many(&self, reads: &[(FakeEl, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
+        self.0.read_many(reads)
+    }
+
+    fn children_many(&self, els: &[FakeEl], limit: usize) -> Vec<BackendResult<Children<FakeEl>>> {
+        self.0.children_many(els, limit)
+    }
+
+    fn perform(&self, el: &FakeEl, action: ActionKind<'_>) -> BackendResult<()> {
+        self.0.perform(el, action)
+    }
+
+    fn set_value(&self, el: &FakeEl, value: &ValueArg) -> BackendResult<()> {
+        self.0.set_value(el, value)
+    }
+
+    fn insert_text(&self, el: &FakeEl, text: &str) -> BackendResult<()> {
+        self.0.insert_text(el, text)
+    }
+
+    fn focus(&self, el: &FakeEl) -> BackendResult<()> {
+        self.0.focus(el)
+    }
+
+    fn screenshot(&self, window: &WindowInfo<FakeEl>) -> BackendResult<Screenshot> {
+        self.0.screenshot(window)
+    }
+
+    fn input_guard(&self, app: &AppInfo) -> Box<dyn InputGuard> {
+        self.0.input_guard(app)
+    }
+}
+
+#[test]
+fn batched_walk_matches_the_per_element_walk_at_every_depth_and_node_limit() {
+    fn fixture() -> FakeBackend {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        fake.with(|s| {
+            let first_group = s.nodes[c.window].children[0];
+            for j in 0..5 {
+                let g = s.add_node(Some(c.window), "group", Some(&format!("group{j}")));
+                for i in 0..4 {
+                    let leaf = s.add_button(g, &format!("button{i}"));
+                    if (i + j) % 3 == 0 {
+                        s.add_node(Some(leaf), "label", Some("nested"));
+                    }
+                    if i == 0 && j % 2 == 0 {
+                        s.nodes[leaf].dead = true;
+                    }
+                }
+                s.nodes[g].children.extend([c.plus, first_group]);
+            }
+        });
+        fake
+    }
+
+    let single = Engine::new(fixture(), EngineConfig::default());
+    let batched = Engine::new(BatchedFake(fixture()), EngineConfig::default());
+    let (root, max_limit) = single
+        .backend
+        .with(|s| (FakeEl(s.apps[0].1[0]), s.nodes.len() + 1));
+    for depth in [0, 1, 2, 3, 4, usize::MAX] {
+        for limit in 0..=max_limit {
+            let a = single
+                .collect_tree(&root, depth, limit, ReadOpts::IDENTITY, &|| false)
+                .unwrap();
+            let b = batched
+                .collect_tree(&root, depth, limit, ReadOpts::IDENTITY, &|| false)
+                .unwrap();
+            assert_eq!(
+                format!("{:?}", a.tree),
+                format!("{:?}", b.tree),
+                "depth {depth}, limit {limit}"
+            );
+        }
+    }
+    assert!(
+        batched.backend.0.with(|s| s.children_many_calls)
+            < single.backend.with(|s| s.children_many_calls)
+    );
+    assert!(
+        batched.backend.0.with(|s| s.read_many_calls) < single.backend.with(|s| s.read_many_calls)
+    );
+}
+
+#[test]
+fn a_cancel_that_arrives_while_the_target_is_checked_sends_nothing() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "cancel-verify");
+    let w = first_window(&e);
+    let tree = e.observe(&w, None, false).unwrap();
+    let plus_ref = ref_of(&tree, "button \"plus\"");
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    let plus = c.plus;
+    e.backend.on_read(move |node| {
+        if node == plus {
+            t2.cancel();
+        }
+    });
+    let args = parse_run_args(&json!({"window": w, "items": [{"id": "x", "steps": [
+        press_plus(json!(plus_ref))]}]}))
+    .unwrap();
+    let r = e.run(&args, &token).unwrap();
+    let stopped = r.stopped.expect("stopped");
+    assert_eq!(stopped.reason, StopReason::Cancelled);
+    assert_eq!(stopped.step, Some(0));
     assert!(e.backend.log().is_empty());
 }
 

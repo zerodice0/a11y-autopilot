@@ -93,6 +93,18 @@ pub struct States {
     pub focused: bool,
 }
 
+/// Which changes of an element an app that is followed (see
+/// [`Backend::follow`]) reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reports {
+    #[default]
+    All,
+    /// Its list of children can change without a report.
+    NotChildren,
+    /// Nothing reliable, about itself or the elements below it.
+    Nothing,
+}
+
 /// Everything the engine needs to know about one element.
 #[derive(Clone, Debug, Default)]
 pub struct NodeInfo {
@@ -106,6 +118,7 @@ pub struct NodeInfo {
     pub actions: Vec<String>,
     /// Password-style field: its value is never read and it is never written.
     pub secure: bool,
+    pub reports: Reports,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +203,42 @@ impl std::error::Error for BackendError {}
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
+/// One element of a [`Tree`].
+#[derive(Clone, Debug)]
+pub struct TreeNode<E> {
+    pub element: E,
+    pub info: NodeInfo,
+    pub depth: usize,
+    /// Indices into [`Tree::nodes`], in document order.
+    pub children: Vec<usize>,
+    /// Children that exist but were not collected (node limit or depth limit).
+    pub hidden_children: usize,
+}
+
+/// A window's elements, `nodes[0]` being the root.
+#[derive(Clone, Debug)]
+pub struct Tree<E> {
+    pub nodes: Vec<TreeNode<E>>,
+    /// The node limit or the time budget stopped the walk before every node was visited.
+    pub truncated: bool,
+    /// The caller asked to stop (cancellation) before the walk finished.
+    pub stopped: bool,
+}
+
+/// A point in the stream of changes an app reports. Later points compare greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position(pub u64);
+
+/// Something an app reported about one of its elements. It says what to read
+/// again, never the new content.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Change<E> {
+    /// The role or the name may be different.
+    Identity(E),
+    /// The list of children may be different.
+    Children(E),
+}
+
 /// Which accessibility action to send.
 #[derive(Clone, Copy, Debug)]
 pub enum ActionKind<'a> {
@@ -261,6 +310,77 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Returns up to `limit` children (`limit == 0` only counts them).
     fn children(&self, el: &Self::Element, limit: usize) -> BackendResult<Children<Self::Element>>;
+
+    /// How many elements are worth asking about in one `read_many` or
+    /// `children_many` call. Between two batches the engine checks cancellation
+    /// and its time limit, so 1 (the default) keeps those checks per element.
+    const BATCH: usize = 1;
+
+    /// Reads several elements, each with its own options; results keep the order.
+    fn read_many(&self, reads: &[(Self::Element, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
+        reads
+            .iter()
+            .map(|(el, opts)| self.read(el, *opts))
+            .collect()
+    }
+
+    /// `children` of several elements; results keep the order.
+    fn children_many(
+        &self,
+        els: &[Self::Element],
+        limit: usize,
+    ) -> Vec<BackendResult<Children<Self::Element>>> {
+        els.iter().map(|el| self.children(el, limit)).collect()
+    }
+
+    /// Reads the live tree below `root` in bulk. The result must be exactly what
+    /// a breadth-first walk of `read`/`children` with the same limits would
+    /// collect (nodes in that order, `children`, `hidden_children` and
+    /// `truncated` included). `None` when the backend cannot promise that; the
+    /// caller then walks the tree itself.
+    fn bulk_tree(
+        &self,
+        root: &Self::Element,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+    ) -> Option<Tree<Self::Element>> {
+        let _ = (root, max_depth, max_nodes, opts);
+        None
+    }
+
+    /// Starts or continues following changes from the app that owns `window`
+    /// and returns the current position. `None` unless the app reliably reports
+    /// removals and most identity changes, subject to [`NodeInfo::reports`].
+    /// Additions can go unreported, so callers compare live child counts before
+    /// reusing a tree. A kept tree is only for finding candidates to verify
+    /// live; it must never supply observation output.
+    fn follow(&self, window: &Self::Element) -> Option<Position> {
+        let _ = window;
+        None
+    }
+
+    /// Whether changes of `el`, found below `window`, are among those `changes`
+    /// returns for `window` (another process may own a part of a window).
+    fn covers(&self, window: &Self::Element, el: &Self::Element) -> bool {
+        let _ = (window, el);
+        true
+    }
+
+    /// Changes reported after `since` by the app that owns `window` (in any of
+    /// its windows, without duplicates), and the position they lead to. This
+    /// never waits, yet it includes everything the app reported before it sent
+    /// the last answer this backend has returned: once an element has been read,
+    /// no earlier change is missing. `None` when `since` is no longer covered;
+    /// the caller must read the tree again.
+    fn changes(
+        &self,
+        window: &Self::Element,
+        since: Position,
+    ) -> Option<(Vec<Change<Self::Element>>, Position)> {
+        let _ = (window, since);
+        None
+    }
 
     fn perform(&self, el: &Self::Element, action: ActionKind<'_>) -> BackendResult<()>;
 

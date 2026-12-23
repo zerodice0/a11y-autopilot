@@ -5,6 +5,7 @@
 //! this process, so a step costs one or two accessibility round trips instead
 //! of a model turn.
 
+use std::collections::HashSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,12 @@ use serde_json::{json, Value};
 
 use super::plan::{Condition, Expect, Item, Op, RunArgs, StateCheck, Step, Target, WindowRef};
 use super::refs::format_ref;
+use super::tracked::{Tracked, MAX_ROUNDS};
+use super::tree::redacted;
 use super::{Engine, ToolError};
 use crate::backend::{
     ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, Interruption, NodeInfo,
-    ReadOpts, States, ValueRead,
+    ReadOpts, States, Tree, ValueRead,
 };
 use crate::cancel::CancelToken;
 use crate::lock::LockError;
@@ -189,10 +192,27 @@ fn is_transient(reason: &str) -> bool {
     )
 }
 
-struct SnapNode<E> {
-    element: E,
-    role: String,
-    name: Option<String>,
+struct Query<'a> {
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    label: String,
+}
+
+impl Query<'_> {
+    fn matches(&self, info: &NodeInfo) -> bool {
+        self.role.is_none_or(|r| info.role == r)
+            && self.name.is_none_or(|nm| info.name.as_deref() == Some(nm))
+    }
+}
+
+enum Lookup {
+    /// A live read revealed a change. Try the updated tree again.
+    Retry,
+    /// Query was not unique on a tree inherited from a previous call.
+    Refresh,
+    /// The tree could not be kept current. A live attempt can still decide.
+    Invalid(Option<Flow>),
+    Fail(Flow),
 }
 
 struct Resolved<E> {
@@ -206,8 +226,9 @@ struct Resolved<E> {
 struct RunCtx<'a, E> {
     window_id: u32,
     window: E,
-    /// Flat copy of the window's tree used to resolve `{role, name}` targets.
-    snapshot: Option<Vec<SnapNode<E>>>,
+    tracked: Option<Tracked<E>>,
+    live: Option<Tree<E>>,
+    read_live: bool,
     cancel: &'a CancelToken,
     guard: Box<dyn InputGuard>,
     settle: Duration,
@@ -311,8 +332,10 @@ impl<B: Backend> Engine<B> {
             .unwrap_or(self.cfg.default_settle);
         let mut ctx = RunCtx {
             window_id,
-            window: win.element.clone(),
-            snapshot: None,
+            window: win.element,
+            tracked: None,
+            live: None,
+            read_live: false,
             cancel,
             guard,
             settle,
@@ -350,6 +373,9 @@ impl<B: Backend> Engine<B> {
                     break;
                 }
             }
+        }
+        if let Some(tree) = ctx.tracked {
+            self.put_tracked(window_id, tree);
         }
         drop(lock);
         report.ms = started.elapsed().as_millis() as u64;
@@ -413,6 +439,11 @@ impl<B: Backend> Engine<B> {
                         "disabled",
                         format!("{} is disabled; nothing was sent", resolved.label),
                     ));
+                }
+                // Resolving can be slow; a cancel that arrived meanwhile must
+                // not be followed by one more input.
+                if ctx.cancel.is_cancelled() {
+                    return Err(Flow::Stop(StopReason::Cancelled));
                 }
                 let result = match op {
                     Op::Press => self.backend.perform(&resolved.element, ActionKind::Press),
@@ -520,66 +551,17 @@ impl<B: Backend> Engine<B> {
         Ok(Eval::Mismatch(actual))
     }
 
-    /// Resolves a target and checks that the element still has the role and
-    /// name it was read with. `{role, name}` targets get one retry against a
-    /// fresh walk of the window, because they name what to find, not an element.
+    /// No cached identity is enough to send input or evaluate an expectation.
     fn resolve_verified(
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
         target: &Target,
         opts: ReadOpts,
     ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
-        let attempts = if matches!(target, Target::Query { .. }) {
-            2
-        } else {
-            1
-        };
-        let mut last = None;
-        for attempt in 0..attempts {
-            let resolved = self.resolve(ctx, target, attempt > 0)?;
-            match self.verify(&resolved, opts) {
-                Ok(info) => return Ok((resolved, info)),
-                Err(flow) => last = Some(flow),
-            }
-        }
-        Err(last.expect("at least one attempt"))
-    }
-
-    fn verify(&self, r: &Resolved<B::Element>, opts: ReadOpts) -> Result<NodeInfo, Flow> {
-        match self.read_node(&r.element, opts) {
-            Ok(info) => {
-                if info.role == r.role && info.name == r.name {
-                    Ok(info)
-                } else {
-                    Err(fail(
-                        "stale_ref",
-                        format!(
-                            "{} was {} but now reads as {}; nothing was sent",
-                            r.label,
-                            describe_identity(&r.role, r.name.as_deref()),
-                            describe_identity(&info.role, info.name.as_deref())
-                        ),
-                    ))
-                }
-            }
-            Err(e) if e.kind == ErrorKind::Stale => Err(fail(
-                "stale_ref",
-                format!("{} no longer exists; nothing was sent", r.label),
-            )),
-            Err(e) => Err(backend_flow(e, &r.label)),
-        }
-    }
-
-    fn resolve(
-        &self,
-        ctx: &mut RunCtx<'_, B::Element>,
-        target: &Target,
-        force_refresh: bool,
-    ) -> Result<Resolved<B::Element>, Flow> {
         match target {
-            Target::Ref(n) => {
-                let entry = self.refs.lock().unwrap().get(*n).cloned();
-                let label = format_ref(*n);
+            Target::Ref(id) => {
+                let entry = self.refs.lock().unwrap().get(*id).cloned();
+                let label = format_ref(*id);
                 let Some(entry) = entry else {
                     return Err(fail(
                         "unknown_ref",
@@ -597,95 +579,316 @@ impl<B: Backend> Engine<B> {
                         ),
                     ));
                 }
-                Ok(Resolved {
+                let resolved = Resolved {
                     element: entry.element,
                     role: entry.role,
                     name: entry.name,
                     label,
-                })
+                };
+                let info = verify_read(&resolved, self.read_node(&resolved.element, opts))?;
+                Ok((resolved, info))
             }
             Target::Query { role, name } => {
                 let role = role.as_deref().map(normalize_role);
-                let label = target.describe();
-                let mut rebuilt = false;
-                if force_refresh || ctx.snapshot.is_none() {
-                    ctx.snapshot = Some(self.build_snapshot(ctx)?);
-                    rebuilt = true;
-                }
-                loop {
-                    let found: Vec<usize> = ctx
-                        .snapshot
-                        .as_ref()
-                        .map(|snap| {
-                            snap.iter()
-                                .enumerate()
-                                .filter(|(_, n)| {
-                                    role.as_deref().is_none_or(|r| n.role == r)
-                                        && name
-                                            .as_deref()
-                                            .is_none_or(|nm| n.name.as_deref() == Some(nm))
-                                })
-                                .map(|(i, _)| i)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    match found.len() {
-                        1 => {
-                            let n = &ctx.snapshot.as_ref().expect("snapshot")[found[0]];
-                            return Ok(Resolved {
-                                element: n.element.clone(),
-                                role: n.role.clone(),
-                                name: n.name.clone(),
-                                label,
-                            });
-                        }
-                        0 if !rebuilt => {
-                            ctx.snapshot = Some(self.build_snapshot(ctx)?);
-                            rebuilt = true;
-                        }
-                        0 => {
-                            return Err(fail(
-                                "not_found",
-                                format!("no element matches {label}; run desktop_observe to see what is there"),
-                            ))
-                        }
-                        _ => {
-                            let snap = ctx.snapshot.as_ref().expect("snapshot");
-                            let refs = self.refs.lock().unwrap();
-                            let shown: Vec<String> = found
-                                .iter()
-                                .take(6)
-                                .map(|&i| {
-                                    let n = &snap[i];
-                                    let id = refs.lookup(&n.element, &n.role, n.name.as_deref());
-                                    match id {
-                                        Some(id) => format!("{} {}", format_ref(id), describe_identity(&n.role, n.name.as_deref())),
-                                        None => describe_identity(&n.role, n.name.as_deref()),
-                                    }
-                                })
-                                .collect();
-                            return Err(fail(
-                                "ambiguous",
-                                format!(
-                                    "{} elements match {label}: {}; use a ref or a more specific name",
-                                    found.len(),
-                                    shown.join(", ")
-                                ),
-                            ));
-                        }
-                    }
-                }
+                let query = Query {
+                    role: role.as_deref(),
+                    name: name.as_deref(),
+                    label: target.describe(),
+                };
+                self.resolve_query(ctx, &query, opts)
             }
         }
     }
 
-    /// Walks the whole window once (identity fields only) and registers
-    /// references for what it finds.
-    fn build_snapshot(
+    fn resolve_query(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        query: &Query<'_>,
+        opts: ReadOpts,
+    ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
+        let mut built_here = false;
+        if ctx.tracked.is_none() && ctx.live.is_none() {
+            if let Some(mut tree) = self.take_tracked(ctx.window_id) {
+                let deadline = Instant::now() + self.cfg.walk_budget;
+                let checked = tree.sync(&self.backend, &ctx.window).is_some()
+                    && tree
+                        .check_structure(&self.backend, &|| {
+                            ctx.cancel.is_cancelled() || Instant::now() >= deadline
+                        })
+                        .is_some();
+                if checked {
+                    ctx.tracked = Some(tree);
+                }
+            }
+            if ctx.tracked.is_none() {
+                self.build_snapshot(ctx)?;
+                built_here = true;
+            }
+        }
+
+        if let Some(mut tree) = ctx.tracked.take() {
+            let mut reusable = true;
+            for _ in 0..MAX_ROUNDS {
+                match self.tracked_lookup(ctx, &mut tree, query, opts) {
+                    Ok(result) => {
+                        ctx.tracked = Some(tree);
+                        return Ok(result);
+                    }
+                    Err(Lookup::Fail(flow)) => {
+                        ctx.tracked = Some(tree);
+                        return Err(flow);
+                    }
+                    Err(Lookup::Retry) => {}
+                    Err(Lookup::Refresh) => break,
+                    Err(Lookup::Invalid(_)) => {
+                        reusable = false;
+                        break;
+                    }
+                }
+            }
+            if reusable {
+                ctx.tracked = Some(tree);
+            }
+        } else if let Some(tree) = &ctx.live {
+            match self.find_query(tree, query) {
+                Ok(resolved) => {
+                    if let Ok(info) =
+                        verify_read(&resolved, self.read_node(&resolved.element, opts))
+                    {
+                        return Ok((resolved, info));
+                    }
+                }
+                Err(flow) if built_here || !is_not_found(&flow) => return Err(flow),
+                Err(_) => {}
+            }
+        }
+
+        // A cached miss or a failed verification gets one fresh walk. If the
+        // fresh read itself races with an announced change, do not send input.
+        self.build_snapshot(ctx)?;
+        if let Some(mut tree) = ctx.tracked.take() {
+            let result = self.tracked_lookup(ctx, &mut tree, query, opts);
+            match result {
+                Err(Lookup::Invalid(flow)) => {
+                    return Err(flow.unwrap_or_else(|| changed_during_lookup(query)));
+                }
+                result => {
+                    ctx.tracked = Some(tree);
+                    return result.map_err(|e| match e {
+                        Lookup::Fail(flow) => flow,
+                        _ => changed_during_lookup(query),
+                    });
+                }
+            }
+        }
+        let tree = ctx.live.as_ref().expect("snapshot was built");
+        let resolved = self.find_query(tree, query)?;
+        let info = verify_read(&resolved, self.read_node(&resolved.element, opts))?;
+        Ok((resolved, info))
+    }
+
+    fn tracked_lookup(
         &self,
         ctx: &RunCtx<'_, B::Element>,
-    ) -> Result<Vec<SnapNode<B::Element>>, Flow> {
-        let tree = self
+        tree: &mut Tracked<B::Element>,
+        query: &Query<'_>,
+        opts: ReadOpts,
+    ) -> Result<(Resolved<B::Element>, NodeInfo), Lookup> {
+        let invalid = || Lookup::Invalid(None);
+        if ctx.cancel.is_cancelled() {
+            return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
+        }
+        tree.sync(&self.backend, &ctx.window).ok_or_else(invalid)?;
+        if !tree.children.is_empty() {
+            let deadline = Instant::now() + self.cfg.walk_budget;
+            tree.apply_children(self, self.cfg.snapshot_max_nodes, &|| {
+                ctx.cancel.is_cancelled() || Instant::now() >= deadline
+            })
+            .ok_or_else(invalid)?;
+            self.intern_tree(ctx.window_id, &tree.tree);
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
+        }
+
+        let candidate = unique_match(&tree.tree, query);
+        let resolved = candidate.map(|i| resolve_node(&tree.tree, i, query));
+        let target_read = resolved.as_ref().map(|r| (r.element.clone(), opts));
+        let announced = resolved
+            .as_ref()
+            .is_some_and(|r| tree.identity.contains(&r.element));
+        let mut pending = Vec::new();
+        if !tree.identity.is_empty() {
+            pending.extend(
+                std::mem::take(&mut tree.identity)
+                    .into_iter()
+                    .filter_map(|el| {
+                        let i = tree.index(&el)?;
+                        (Some(i) != candidate).then_some((i, el))
+                    }),
+            );
+            pending.sort_unstable_by_key(|(i, _)| *i);
+        }
+        let results = if pending.is_empty() {
+            target_read.as_ref().map_or_else(Vec::new, |read| {
+                self.backend.read_many(std::slice::from_ref(read))
+            })
+        } else {
+            let reads: Vec<_> = target_read
+                .into_iter()
+                .chain(
+                    pending
+                        .iter()
+                        .map(|(_, el)| (el.clone(), ReadOpts::IDENTITY)),
+                )
+                .collect();
+            self.backend.read_many(&reads)
+        };
+        if results.len() != usize::from(candidate.is_some()) + pending.len() {
+            return Err(invalid());
+        }
+        let mut results = results.into_iter();
+        let mut verified = None;
+        let mut failure = None;
+        let mut retry = false;
+        let mut stale = HashSet::new();
+        if let Some(i) = candidate {
+            let r = resolved.as_ref().expect("unique candidate");
+            let result = results.next().expect("one result per read").map(redacted);
+            match result {
+                Ok(info) if announced => {
+                    let unchanged = info.role == r.role && info.name == r.name;
+                    if !unchanged {
+                        self.intern_node(ctx.window_id, &r.element, &info);
+                    }
+                    tree.update_identity(i, &info).ok_or_else(invalid)?;
+                    if unchanged {
+                        verified = Some(info);
+                    } else {
+                        retry = true;
+                    }
+                }
+                result => {
+                    if result.as_ref().is_err_and(|e| e.kind == ErrorKind::Stale) {
+                        stale.insert(i);
+                    }
+                    match verify_read(r, result) {
+                        Ok(info) => {
+                            if info.reports != tree.tree.nodes[i].info.reports {
+                                tree.update_identity(i, &info).ok_or_else(invalid)?;
+                            }
+                            verified = Some(info);
+                        }
+                        Err(flow) => failure = Some(flow),
+                    }
+                }
+            }
+        }
+        for ((i, el), result) in pending.into_iter().zip(results) {
+            match result {
+                Ok(info) => {
+                    let before = &tree.tree.nodes[i].info;
+                    let changed = before.role != info.role || before.name != info.name;
+                    retry |= changed && (query.matches(before) || query.matches(&info));
+                    if changed {
+                        self.intern_node(ctx.window_id, &el, &info);
+                    }
+                    tree.update_identity(i, &info).ok_or_else(invalid)?;
+                }
+                Err(e) if e.kind == ErrorKind::Stale => {
+                    stale.insert(i);
+                    retry = true;
+                }
+                Err(_) => return Err(invalid()),
+            }
+        }
+        tree.remove_stale(&stale).ok_or_else(invalid)?;
+        let changed = tree.sync(&self.backend, &ctx.window).ok_or_else(invalid)?;
+        if ctx.cancel.is_cancelled() {
+            return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
+        }
+        if let Some(flow) = failure {
+            return Err(Lookup::Invalid(Some(flow)));
+        }
+        if retry || changed || !tree.children.is_empty() {
+            return Err(Lookup::Retry);
+        }
+        if let Some((r, info)) = resolved.zip(verified) {
+            return Ok((r, info));
+        }
+        if !ctx.read_live {
+            return Err(Lookup::Refresh);
+        }
+        Err(Lookup::Fail(self.query_failure(&tree.tree, query)))
+    }
+
+    fn find_query(
+        &self,
+        tree: &Tree<B::Element>,
+        query: &Query<'_>,
+    ) -> Result<Resolved<B::Element>, Flow> {
+        unique_match(tree, query)
+            .map(|i| resolve_node(tree, i, query))
+            .ok_or_else(|| self.query_failure(tree, query))
+    }
+
+    fn query_failure(&self, tree: &Tree<B::Element>, query: &Query<'_>) -> Flow {
+        let label = &query.label;
+        let matches = || tree.nodes.iter().filter(|n| query.matches(&n.info));
+        let count = matches().count();
+        if count == 0 {
+            return fail(
+                "not_found",
+                format!("no element matches {label}; run desktop_observe to see what is there"),
+            );
+        }
+        let refs = self.refs.lock().unwrap();
+        let shown: Vec<_> = matches()
+            .take(6)
+            .map(|n| {
+                let role = &n.info.role;
+                let name = n.info.name.as_deref();
+                let identity = describe_identity(role, name);
+                match refs.lookup(&n.element, role, name) {
+                    Some(id) => format!("{} {identity}", format_ref(id)),
+                    None => identity,
+                }
+            })
+            .collect();
+        fail(
+            "ambiguous",
+            format!(
+                "{count} elements match {label}: {}; use a ref or a more specific name",
+                shown.join(", ")
+            ),
+        )
+    }
+
+    fn intern_node(&self, window: u32, el: &B::Element, info: &NodeInfo) {
+        self.refs
+            .lock()
+            .unwrap()
+            .intern(el, &info.role, info.name.as_deref(), window);
+    }
+
+    fn intern_tree(&self, window: u32, tree: &Tree<B::Element>) {
+        let mut refs = self.refs.lock().unwrap();
+        for node in &tree.nodes {
+            refs.intern(
+                &node.element,
+                &node.info.role,
+                node.info.name.as_deref(),
+                window,
+            );
+        }
+    }
+
+    fn build_snapshot(&self, ctx: &mut RunCtx<'_, B::Element>) -> Result<(), Flow> {
+        if ctx.cancel.is_cancelled() {
+            return Err(Flow::Stop(StopReason::Cancelled));
+        }
+        let position = self.backend.follow(&ctx.window);
+        let collected = self
             .collect_tree(
                 &ctx.window,
                 usize::MAX,
@@ -694,26 +897,80 @@ impl<B: Backend> Engine<B> {
                 &|| ctx.cancel.is_cancelled(),
             )
             .map_err(|e| backend_flow(e, "window"))?;
-        if tree.stopped {
+        if collected.tree.stopped || ctx.cancel.is_cancelled() {
             return Err(Flow::Stop(StopReason::Cancelled));
         }
-        let mut refs = self.refs.lock().unwrap();
-        Ok(tree
-            .nodes
-            .into_iter()
-            .map(|n| {
-                refs.intern(
-                    &n.element,
-                    &n.info.role,
-                    n.info.name.as_deref(),
-                    ctx.window_id,
-                );
-                SnapNode {
-                    element: n.element,
-                    role: n.info.role,
-                    name: n.info.name,
-                }
-            })
-            .collect())
+        self.intern_tree(ctx.window_id, &collected.tree);
+        ctx.read_live = true;
+        ctx.tracked = None;
+        ctx.live = None;
+        if let Some(position) =
+            position.filter(|_| collected.tree.nodes.len() < self.cfg.snapshot_max_nodes)
+        {
+            match Tracked::new(&self.backend, collected, position) {
+                Ok(tree) => ctx.tracked = Some(tree),
+                Err(tree) => ctx.live = Some(tree),
+            }
+        } else {
+            ctx.live = Some(collected.tree);
+        }
+        Ok(())
+    }
+}
+
+fn unique_match<E>(tree: &Tree<E>, query: &Query<'_>) -> Option<usize> {
+    let mut hits = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| query.matches(&n.info));
+    let first = hits.next()?.0;
+    hits.next().is_none().then_some(first)
+}
+
+fn resolve_node<E: Clone>(tree: &Tree<E>, i: usize, query: &Query<'_>) -> Resolved<E> {
+    let n = &tree.nodes[i];
+    Resolved {
+        element: n.element.clone(),
+        role: n.info.role.clone(),
+        name: n.info.name.clone(),
+        label: query.label.clone(),
+    }
+}
+
+fn is_not_found(flow: &Flow) -> bool {
+    matches!(flow, Flow::Fail(f) if f.reason == "not_found")
+}
+
+fn changed_during_lookup(query: &Query<'_>) -> Flow {
+    fail(
+        "stale_ref",
+        format!(
+            "{} changed while it was being checked; nothing was sent",
+            query.label
+        ),
+    )
+}
+
+fn verify_read<E>(
+    r: &Resolved<E>,
+    result: Result<NodeInfo, BackendError>,
+) -> Result<NodeInfo, Flow> {
+    match result {
+        Ok(info) if info.role == r.role && info.name == r.name => Ok(info),
+        Ok(info) => Err(fail(
+            "stale_ref",
+            format!(
+                "{} was {} but now reads as {}; nothing was sent",
+                r.label,
+                describe_identity(&r.role, r.name.as_deref()),
+                describe_identity(&info.role, info.name.as_deref())
+            ),
+        )),
+        Err(e) if e.kind == ErrorKind::Stale => Err(fail(
+            "stale_ref",
+            format!("{} no longer exists; nothing was sent", r.label),
+        )),
+        Err(e) => Err(backend_flow(e, &r.label)),
     }
 }

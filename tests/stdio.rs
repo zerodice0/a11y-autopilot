@@ -100,6 +100,35 @@ fn the_binary_speaks_mcp_over_stdio() {
     assert_eq!(reply(&replies, 6)["error"]["code"], -32602);
 }
 
+/// A screenshot that cannot be taken answers with a readable tool error, never
+/// with an image part and never through the desktop portal.
+#[test]
+fn screenshot_errors_are_tool_errors_without_an_image() {
+    let call = |id: i64, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "desktop_screenshot", "arguments": arguments}})
+    };
+    let replies = converse(&[
+        call(1, json!({})),
+        call(2, json!({"window": "nope"})),
+        call(3, json!({"window": "w1"})),
+    ]);
+    for (id, code) in [
+        (1, "invalid_arguments"),
+        (2, "invalid_window"),
+        (3, "unknown_window"),
+    ] {
+        let result = &reply(&replies, id)["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], code, "{result}");
+        let content = result["content"].as_array().expect("content");
+        assert_eq!(content.len(), 1, "{result}");
+        assert_eq!(content[0]["type"], "text", "{result}");
+        let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"], "{result}");
+    }
+}
+
 #[test]
 fn version_and_help_do_not_start_the_server() {
     let version = Command::new(BIN)

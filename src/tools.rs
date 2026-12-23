@@ -9,9 +9,11 @@ use crate::engine::{Engine, ToolError};
 
 pub enum Content {
     Text(String),
-    /// Base64 encoded image data.
+    /// Raw image bytes. They are Base64 encoded only when the reply is written,
+    /// straight into the output buffer, so a large screenshot is never held a
+    /// second time as a Base64 string.
     Image {
-        data: String,
+        data: Vec<u8>,
         mime: &'static str,
     },
 }
@@ -48,6 +50,59 @@ impl ToolOutput {
         Self::error(&ToolError::new("invalid_arguments", message))
     }
 
+    /// A size to start the reply buffer with, so that writing it rarely has to grow.
+    pub fn size_hint(&self) -> usize {
+        let text: usize = self
+            .content
+            .iter()
+            .map(|c| match c {
+                Content::Text(t) => t.len() + 32,
+                Content::Image { data, mime } => data.len().div_ceil(3) * 4 + mime.len() + 48,
+            })
+            .sum();
+        let structured = match (&self.structured, self.content.first()) {
+            // `json` repeats the structured value as the first text.
+            (Some(_), Some(Content::Text(t))) => t.len(),
+            _ => 0,
+        };
+        text + structured + 64
+    }
+
+    /// Appends the same JSON as [`ToolOutput::to_json`] to `out`, without
+    /// building a `Value` tree or copying the image bytes.
+    pub fn write_json(&self, out: &mut Vec<u8>) {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            serde_json::to_writer(out, s).expect("writing a string to a Vec cannot fail");
+        }
+        out.extend_from_slice(br#"{"content":["#);
+        for (i, c) in self.content.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            match c {
+                Content::Text(t) => {
+                    out.extend_from_slice(br#"{"text":"#);
+                    string(out, t);
+                    out.extend_from_slice(br#","type":"text"}"#);
+                }
+                Content::Image { data, mime } => {
+                    out.extend_from_slice(br#"{"data":""#);
+                    base64_encode_into(data, out);
+                    out.extend_from_slice(br#"","mimeType":"#);
+                    string(out, mime);
+                    out.extend_from_slice(br#","type":"image"}"#);
+                }
+            }
+        }
+        out.extend_from_slice(br#"],"isError":"#);
+        out.extend_from_slice(if self.is_error { b"true" } else { b"false" });
+        if let Some(s) = &self.structured {
+            out.extend_from_slice(br#","structuredContent":"#);
+            serde_json::to_writer(&mut *out, s).expect("writing a Value to a Vec cannot fail");
+        }
+        out.push(b'}');
+    }
+
     /// The MCP `CallToolResult` object.
     pub fn to_json(&self) -> Value {
         let content: Vec<Value> = self
@@ -56,7 +111,7 @@ impl ToolOutput {
             .map(|c| match c {
                 Content::Text(t) => json!({ "type": "text", "text": t }),
                 Content::Image { data, mime } => {
-                    json!({ "type": "image", "data": data, "mimeType": mime })
+                    json!({ "type": "image", "data": base64_encode(data), "mimeType": mime })
                 }
             })
             .collect();
@@ -195,25 +250,32 @@ pub fn definitions() -> Value {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(BASE64[(n >> 18) as usize & 63] as char);
-        out.push(BASE64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            BASE64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            BASE64[n as usize & 63] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    base64_encode_into(bytes, &mut out);
+    // The alphabet and the padding are ASCII.
+    String::from_utf8(out).expect("Base64 is ASCII")
+}
+
+/// Appends the standard Base64 encoding (with padding) of `bytes` to `out`.
+pub fn base64_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(bytes.len().div_ceil(3) * 4);
+    let sextet = |n: u32, shift: u32| BASE64[(n >> shift) as usize & 63];
+    let mut chunks = bytes.chunks_exact(3);
+    for c in &mut chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.extend_from_slice(&[sextet(n, 18), sextet(n, 12), sextet(n, 6), sextet(n, 0)]);
     }
-    out
+    match *chunks.remainder() {
+        [a] => {
+            let n = u32::from(a) << 16;
+            out.extend_from_slice(&[sextet(n, 18), sextet(n, 12), b'=', b'=']);
+        }
+        [a, b] => {
+            let n = (u32::from(a) << 16) | (u32::from(b) << 8);
+            out.extend_from_slice(&[sextet(n, 18), sextet(n, 12), sextet(n, 6), b'=']);
+        }
+        _ => {}
+    }
 }
 
 fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolOutput> {
@@ -292,7 +354,7 @@ fn screenshot<B: Backend>(engine: &Engine<B>, args: &Value) -> ToolOutput {
     match engine.screenshot(window) {
         Ok(shot) => {
             let mut content = vec![Content::Image {
-                data: base64_encode(&shot.png),
+                data: shot.png,
                 mime: "image/png",
             }];
             if let Some(note) = shot.note {
@@ -320,6 +382,65 @@ mod tests {
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd, 0xfc]), "//79/A==");
+    }
+
+    #[test]
+    fn base64_appends_to_existing_output() {
+        let mut out = b"x".to_vec();
+        base64_encode_into(b"foobar", &mut out);
+        base64_encode_into(b"f", &mut out);
+        assert_eq!(out, b"xZm9vYmFyZg==");
+    }
+
+    #[test]
+    fn the_written_reply_is_the_same_json_as_the_value_tree() {
+        // Every length modulo 3, bytes that need all sextets, and text that needs escaping.
+        for len in [0usize, 1, 2, 3, 4, 5, 300] {
+            let png: Vec<u8> = (0..len).map(|i| (i * 37 + 250) as u8).collect();
+            let outputs = [
+                ToolOutput {
+                    content: vec![
+                        Content::Image {
+                            data: png.clone(),
+                            mime: "image/png",
+                        },
+                        Content::Text("note \"quoted\"\n\u{1}".to_string()),
+                    ],
+                    structured: None,
+                    is_error: false,
+                },
+                ToolOutput::json(json!({"error": "stale", "message": "a\tb \u{e9}"}), true),
+                ToolOutput::text("tree\nline".to_string()),
+            ];
+            for output in outputs {
+                let mut written = Vec::with_capacity(output.size_hint());
+                output.write_json(&mut written);
+                assert!(!written.contains(&b'\n'), "one reply stays on one line");
+                let parsed: Value = serde_json::from_slice(&written).unwrap();
+                assert_eq!(parsed, output.to_json());
+            }
+        }
+    }
+
+    #[test]
+    fn a_screenshot_reply_carries_the_png_as_one_base64_string() {
+        let png = vec![0x89, b'P', b'N', b'G', 0, 255, 254];
+        let output = ToolOutput {
+            content: vec![Content::Image {
+                data: png.clone(),
+                mime: "image/png",
+            }],
+            structured: None,
+            is_error: false,
+        };
+        let mut written = Vec::new();
+        output.write_json(&mut written);
+        let parsed: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(parsed["content"][0]["type"], "image");
+        assert_eq!(parsed["content"][0]["mimeType"], "image/png");
+        assert_eq!(parsed["content"][0]["data"], base64_encode(&png));
+        assert_eq!(parsed["isError"], false);
+        assert!(parsed.get("structuredContent").is_none());
     }
 
     #[test]

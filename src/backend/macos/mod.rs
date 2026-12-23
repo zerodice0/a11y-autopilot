@@ -219,6 +219,7 @@ impl Backend for MacBackend {
             states,
             actions,
             secure,
+            ..NodeInfo::default()
         })
     }
 

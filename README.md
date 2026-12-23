@@ -122,7 +122,7 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 | `focus` | `target` | 요소에 포커스를 줍니다. |
 | `wait` | `ms` 또는 `until`, `timeoutMs` | `ms`만큼 멈추거나, `until`(아래 `expect`와 같은 형식)이 참이 될 때까지 기다립니다. 한 번에 60초까지 쓸 수 있습니다. |
 
-대상(`target`)은 `{"ref": "e12"}` 또는 `{"role": "button", "name": "7"}`로 지정합니다. 이름은 정확히 일치해야 하며, 여러 요소가 맞으면 `ambiguous` 오류입니다. `role`만 쓰거나 `name`만 쓸 수도 있습니다. 편의상 `"target": "e12"`나 단계에 `ref`/`role`/`name`을 직접 쓰는 형태도 받습니다. `{role, name}` 대상은 실행을 시작한 뒤 처음 쓸 때 창을 한 번만 훑어서 찾고, 찾지 못하면 한 번 더 훑습니다.
+대상(`target`)은 `{"ref": "e12"}` 또는 `{"role": "button", "name": "7"}`로 지정합니다. 이름은 정확히 일치해야 하며, 여러 요소가 맞으면 `ambiguous` 오류입니다. `role`만 쓰거나 `name`만 쓸 수도 있습니다. 편의상 `"target": "e12"`나 단계에 `ref`/`role`/`name`을 직접 쓰는 형태도 받습니다. `{role, name}` 대상은 실행을 시작한 뒤 처음 쓸 때 창을 한 번만 훑어서 찾고, 찾지 못하면 한 번 더 훑습니다. Linux의 GTK 3 앱에서는 앞선 호출에서 읽은 요소 목록을 다시 써서 창을 훑지 않습니다(아래 「Linux」 참고).
 
 `expect`는 `target`과 다음 중 하나로 이루어집니다.
 
@@ -268,6 +268,9 @@ macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자�
   - Chromium과 Electron 앱: `--force-renderer-accessibility` 옵션으로 실행합니다.
 - 동작 이름은 툴킷이 번역한 이름이 아니라 번역하지 않은 이름(`click`, `activate` 등)으로 보여 줍니다. `perform`은 두 이름을 모두 받습니다.
 - 값은 Text 인터페이스(없으면 Value 인터페이스)에서 읽고, 4096자까지만 읽습니다.
+- GTK 3 창은 툴킷의 접근성 캐시를 한 번에 요청해 읽습니다. 캐시 내용이 서로 맞지 않거나 창에 `GtkListBox`, `GtkTreeView`처럼 캐시에 자식이 없는 위젯이 있으면 요소를 묶음으로 나눠 읽습니다. Qt, Chromium, GTK 4 앱도 묶음으로 읽습니다.
+- GTK 3 앱에서는 `desktop_run`이 `{role, name}` 대상을 찾을 때 쓰는 요소 목록을 호출 사이에 유지합니다. 앱이 보내는 변경 이벤트를 반영하고, 이벤트 없이 추가되는 요소가 있어서 실행마다 한 번 자식 수를 실제 창과 비교합니다. 이 목록은 후보를 찾는 데만 씁니다. 동작 직전의 역할·이름 확인과 `expect`는 항상 실제 창을 읽고, 찾지 못하거나 여럿이 맞으면 창을 새로 읽은 뒤 판정합니다. `desktop_observe`는 `diff`를 포함해 항상 실제 창을 읽습니다.
+- 위 방식의 한계로, 버튼 안쪽의 라벨 위젯만 바뀌어 버튼 이름이 달라지면 GTK 3가 이벤트를 보내지 않습니다. 이 때문에 이름이 같아진 버튼이 새로 생겨도 `ambiguous`가 되지 않고, 원래 그 이름이던 버튼에 동작을 보낼 수 있습니다. `desktop_observe`를 호출하면 목록이 새로 만들어집니다.
 - `insertText`는 툴킷마다 캐럿 위치가 달라서(GTK는 값을 설정한 뒤에도 0을 보고합니다) 항상 끝에 덧붙입니다. macOS도 같은 규칙을 씁니다.
 - 스크린샷은 xdg-desktop-portal에 의존합니다. 개발에 쓴 CachyOS KDE Plasma(Wayland) 환경의 첫 시도에서는 38일 동안 떠 있던 KDE 포털 백엔드가 그 사이 패키지 업그레이드로 바이너리가 교체된 상태에서 QML을 불러오다 SEGV로 종료했습니다. 두 포털 서비스를 재시작한 뒤의 시도에서는 포털이 비대화형 Screenshot 요청에 응답하지 않았습니다. 원인은 서버가 앱 ID를 밝히지 않아 포털이 접근 확인 창을 요청한 것이었고, 서버가 앱 ID를 등록하고 `install`로 권한을 기록하도록 바꾸었습니다. 이 방식은 CachyOS(xdg-desktop-portal 1.22.1, xdg-desktop-portal-kde 6.8.3)에 격리한 KDE Wayland 세션(가상 kwin)을 만들어 시험했습니다. `install` 전에는 위 시도와 같이 15초 시간 제한에 걸렸고(요청 취소까지 17초), 그 오류는 `install`을 안내했습니다. `install` 뒤에는 확인 창 없이 약 0.1초 만에 전체 화면 PNG(1280×800)가 돌아왔고, `uninstall`하면 다시 시간 제한에 걸렸습니다. KDE 포털 백엔드는 스크린샷 파일을 `~/Pictures`에 저장하며, 이 시험에서는 그 폴더가 없을 때 요청이 실패했습니다. 포털이 멈췄다면 `systemctl --user restart xdg-desktop-portal`로 복구할 수 있습니다.
 
@@ -281,6 +284,21 @@ macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자�
 | 체크박스 20개 중 홀수 10개 켜기(AppKit) | macOS | 10/10 | 0 | 1003 ms (992~1102 ms) |
 | 체크박스 20개 중 홀수 10개 켜기(GTK3, KDE Wayland) | Linux | 10/10 | 0 | 21 ms (20~21 ms) |
 
+요소가 630개인 GTK 3 창(목록 600행)에서 `8a62e46`과 비교한 결과입니다. 격리한 KDE Wayland 세션에서 10회씩 번갈아 실행했고, 값은 MCP 왕복 시간의 중앙값입니다. 다른 작업이 함께 돌던 장비(1분 평균 부하 9~14)에서 쟀으므로 절대값보다 배율을 참고합니다.
+
+| 호출 | 이전 | 이후 | 배율 |
+| --- | ---: | ---: | ---: |
+| `desktop_run` 이름으로 `press`(창 id, 두 번째 호출부터) | 307.3 ms | 1.8 ms | 173배 |
+| `desktop_run` 이름으로 `press`(앱 이름, 두 번째 호출부터) | 315.4 ms | 1.8 ms | 174배 |
+| `desktop_run` `expect`만 확인 | 299.3 ms | 1.2 ms | 259배 |
+| `desktop_run` 서로 다른 이름 20개 `press` | 324.2 ms | 11.9 ms | 27배 |
+| `desktop_run` 이름으로 `press`(서버를 켠 뒤 첫 호출) | 320.5 ms | 20.0 ms | 16배 |
+| `desktop_run` 없는 이름(`not_found`) | 348.8 ms | 19.3 ms | 18배 |
+| `desktop_observe` | 403.6 ms | 19.3 ms | 21배 |
+| `desktop_observe`(`diff`) | 480.0 ms | 19.1 ms | 25배 |
+| `desktop_run` ref로 `press` | 2.2 ms | 1.3 ms | 1.6배 |
+
+- 창 전체를 읽는 호출의 시간은 대부분 GTK가 요소 630개의 상태를 계산하는 시간입니다. 이름으로 여러 번 누르는 호출은 누를 때마다 확인과 동작에 왕복이 한 번씩 필요합니다.
 - macOS 체크박스 시간은 서버 오버헤드가 아니라 앱의 처리 시간입니다. Swift로 `AXUIElementPerformAction`을 직접 호출해도 체크박스 한 번에 약 100 ms가 걸렸습니다.
 - 사용자의 맨 앞 앱은 모든 macOS 실행에서 바뀌지 않았습니다.
 - 비교용 참고 수치입니다(이 서버가 아니라 과제 배경에서 따로 측정한 값입니다). omp `computer`로 같은 계산기 작업을 하면 41.7초이고, macOS AX를 직접 호출하면 0.46~0.53초입니다.
@@ -297,9 +315,14 @@ scripts/verify_live.py --scenario calculator  # macOS: 계산기 곱셈 10개
 scripts/verify_live.py --scenario checkboxes  # 체크박스 앱(AppKit/GTK3) 홀수 10개
 scripts/verify_live.py --scenario extras      # setValue, insertText, focus, 비밀번호 필드, diff, 스크린샷
 scripts/verify_live.py --scenario guard       # macOS: 사용자 개입 감지(합성 키 입력)
+
+# Linux: 화면에 창을 띄우지 않는 격리 세션에서 실행
+scripts/isolated_session.sh /usr/bin/python3 scripts/verify_tracking.py --binary target/release/a11y-autopilot
+scripts/isolated_session.sh /usr/bin/python3 scripts/benchmark_linux.py --baseline <이전 바이너리> --candidate target/release/a11y-autopilot
 ```
 
 - 실제 검증은 모두 서버를 stdio로 실행하는 MCP 클라이언트(`scripts/mcp_client.py`)를 통해 진행합니다. 시험 앱은 검증이 끝나면 종료합니다.
+- `verify_tracking.py`는 GTK 3 시험 앱을 무작위로 바꾸면서(추가, 삭제, 이동, 이름 변경 등) `diff`가 실제 창과 같은지, 이름으로 찾은 결과(`not_found`, `ambiguous` 포함)가 맞는지 확인합니다. `--seed`로 재현하고, `--no-listbox`로 캐시를 한 번에 읽는 경로를 시험합니다.
 - `guard` 시나리오는 계산기와 시험 앱을 잠깐 맨 앞으로 가져온 뒤 원래 앱을 복원하므로 기본 실행에 포함하지 않습니다.
 - Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다. 스크린샷 확인까지 통과하려면 시험에 쓰는 바이너리로 먼저 `install`을 실행합니다. 하지 않으면 확인 창 때문에 포털 오류가 나며, 스크립트는 이를 문서화된 동작으로 처리합니다.
 - 임시 서버 하나로 호출해 보려면 `scripts/mcp_client.py windows '{"app":"Calculator"}'`처럼 실행합니다.
@@ -321,6 +344,7 @@ src/
     plan.rs               계획 모델과 파서(오류에 경로를 적음)
     run.rs                계획 실행, 대상 해석, 신원 확인, 조건 대기
     refs.rs               ref 표
+    tracked.rs            호출 사이에 유지하는 요소 목록(대상 후보 찾기)
     tree.rs               트리 수집과 텍스트 출력
     tests.rs              가짜 백엔드로 하는 엔진 테스트
   backend/
@@ -335,6 +359,9 @@ tests/
 scripts/
   mcp_client.py           최소 MCP 클라이언트
   verify_live.py          실제 데스크톱 검증
+  verify_tracking.py      무작위 변경과 실제 창 대조(Linux)
+  benchmark_linux.py      두 바이너리의 속도 비교(Linux)
+  isolated_session.sh     가상 KWin과 별도 버스로 명령 실행(Linux)
 ```
 
 ## 라이선스

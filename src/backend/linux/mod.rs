@@ -15,15 +15,17 @@ mod test_peer;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_lite::future::block_on;
 use zbus::zvariant::Value;
 
-use atspi::{backend_error, state, value_f64, value_i32, value_string, AtspiRef, Bus};
+use atspi::{backend_error, state, value_f64, value_i32, AtspiRef, Bus};
 
 use crate::backend::{
-    ActionKind, AppInfo, Backend, BackendError, BackendResult, Check, Children, ErrorKind,
-    InputGuard, NoGuard, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
+    ActionKind, AppInfo, Backend, BackendError, BackendResult, Change, Check, Children, ErrorKind,
+    InputGuard, NoGuard, NodeInfo, Position, ReadOpts, Reports, Screenshot, States, Tree, ValueArg,
+    ValueRead, WindowInfo,
 };
-use crate::roles::{normalize_atspi_role, role_carries_value};
+use crate::roles::role_carries_value;
 
 /// The application id under which this server introduces itself to
 /// xdg-desktop-portal. The portal keys its permissions by application id and
@@ -118,29 +120,31 @@ fn process_names(pid: u32, fallback: &str) -> (String, Vec<String>) {
     (process, aliases)
 }
 
-fn text_of(bus: &Bus, el: &AtspiRef) -> Option<String> {
+async fn text_of(bus: &Bus, el: &AtspiRef) -> Option<String> {
     let count = value_i32(
-        &bus.get_property(el, atspi::IFACE_TEXT, "CharacterCount")
+        &bus.get_property_async(el, atspi::IFACE_TEXT, "CharacterCount")
+            .await
             .ok()?,
     )?;
     if count <= 0 {
         return Some(String::new());
     }
-    bus.text(el, 0, count.min(MAX_TEXT_CHARS)).ok()
+    bus.text_async(el, 0, count.min(MAX_TEXT_CHARS)).await.ok()
 }
 
-/// Lower-case, non-localized names of an element's actions, by index.
-fn action_names(bus: &Bus, el: &AtspiRef) -> Vec<String> {
-    let localized = bus.actions(el).unwrap_or_default();
-    (0..localized.len())
-        .map(|i| {
-            bus.action_name(el, i as i32)
-                .ok()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| localized[i].0.clone())
-                .to_lowercase()
+async fn number_of(bus: &Bus, el: &AtspiRef) -> Option<String> {
+    bus.get_property_async(el, atspi::IFACE_VALUE, "CurrentValue")
+        .await
+        .ok()
+        .as_ref()
+        .and_then(value_f64)
+        .map(|n| {
+            if n.fract() == 0.0 {
+                format!("{}", n as i64)
+            } else {
+                n.to_string()
+            }
         })
-        .collect()
 }
 
 fn is_checkable(role_name: &str, states: &[u32]) -> bool {
@@ -155,8 +159,62 @@ fn is_checkable(role_name: &str, states: &[u32]) -> bool {
     ) || state::has(states, state::CHECKABLE)
 }
 
+/// The check state of a checkable element, `None` for any other.
+fn check_state(role_name: &str, words: &[u32]) -> Option<Check> {
+    is_checkable(role_name, words).then(|| {
+        if state::has(words, state::INDETERMINATE) {
+            Check::Mixed
+        } else if state::has(words, state::CHECKED) {
+            Check::On
+        } else {
+            Check::Off
+        }
+    })
+}
+
+fn node_info<N: AsRef<str> + Into<String>>(
+    role: String,
+    name: Option<N>,
+    role_name: &str,
+    words: &[u32],
+) -> NodeInfo {
+    NodeInfo {
+        secure: role == "securetextfield",
+        role,
+        name: name
+            .filter(|n| !n.as_ref().trim().is_empty())
+            .map(Into::into),
+        states: States {
+            checked: check_state(role_name, words),
+            selected: state::has(words, state::SELECTED),
+            disabled: !state::has(words, state::ENABLED) && !state::has(words, state::SENSITIVE),
+            focused: state::has(words, state::FOCUSED),
+        },
+        // atk-bridge withholds the events of these objects.
+        reports: if state::has(words, state::TRANSIENT) {
+            Reports::Nothing
+        } else if state::has(words, state::MANAGES_DESCENDANTS) {
+            Reports::NotChildren
+        } else {
+            Reports::All
+        },
+        ..NodeInfo::default()
+    }
+}
+
+fn wants_value(info: &NodeInfo, value: ValueRead) -> bool {
+    !info.secure
+        && info.states.checked.is_none()
+        && match value {
+            ValueRead::Skip => false,
+            ValueRead::IfLikely => role_carries_value(&info.role),
+            ValueRead::Always => true,
+        }
+}
+
 impl Backend for LinuxBackend {
     type Element = AtspiRef;
+    const BATCH: usize = 64;
 
     fn apps(&self) -> BackendResult<Vec<AppInfo>> {
         let bus = self.bus()?;
@@ -166,18 +224,20 @@ impl Backend for LinuxBackend {
             .map_err(|e| backend_error(&e, "listing accessible applications"))?;
         let own = std::process::id();
         let mut apps = Vec::new();
-        for root in roots {
+        // Every application is asked at once.
+        let probes = bus.app_probes(&roots);
+        for (root, (name, pid)) in roots.into_iter().zip(probes) {
             // Applications that vanished or do not answer are simply not listed.
-            let Ok(props) = bus.get_all(&root, atspi::IFACE_ACCESSIBLE) else {
+            let Ok(name) = name else {
                 continue;
             };
-            let Ok(pid) = bus.process_id(&root.bus) else {
+            let Ok(pid) = pid else {
                 continue;
             };
             if pid == own {
                 continue;
             }
-            let name = props.get("Name").and_then(value_string).unwrap_or_default();
+            let name = name.unwrap_or_default();
             let (process, aliases) = process_names(pid, &name);
             apps.push(AppInfo {
                 name: if name.is_empty() {
@@ -202,11 +262,12 @@ impl Backend for LinuxBackend {
         let children = bus
             .children(&root)
             .map_err(|e| backend_error(&e, &format!("listing the windows of {}", app.name)))?;
+        let titles = bus.names(&children);
         Ok(children
             .into_iter()
-            .filter_map(|element| {
-                let props = bus.get_all(&element, atspi::IFACE_ACCESSIBLE).ok()?;
-                let title = props.get("Name").and_then(value_string).unwrap_or_default();
+            .zip(titles)
+            .filter_map(|(element, title)| {
+                let title = title.ok()?.unwrap_or_default();
                 Some(WindowInfo {
                     element,
                     app: app.clone(),
@@ -217,100 +278,35 @@ impl Backend for LinuxBackend {
     }
 
     fn read(&self, el: &AtspiRef, opts: ReadOpts) -> BackendResult<NodeInfo> {
-        let bus = self.bus()?;
-        let ctx = "reading an element";
-        let props = bus
-            .get_all(el, atspi::IFACE_ACCESSIBLE)
-            .map_err(|e| backend_error(&e, ctx))?;
-        let role_name = bus.role_name(el).map_err(|e| backend_error(&e, ctx))?;
-        let words = bus.state_words(el).map_err(|e| backend_error(&e, ctx))?;
-        let interfaces = bus.interfaces(el).map_err(|e| backend_error(&e, ctx))?;
-        let has_interface = |suffix: &str| interfaces.iter().any(|i| i.ends_with(suffix));
+        block_on(self.bus()?.read_node_async(el, opts))
+    }
 
-        let role = normalize_atspi_role(&role_name, state::has(&words, state::MULTI_LINE));
-        let secure = role == "securetextfield";
-        let name = props
-            .get("Name")
-            .and_then(value_string)
-            .filter(|n| !n.trim().is_empty());
-
-        let checked = is_checkable(&role_name, &words).then(|| {
-            if state::has(&words, state::INDETERMINATE) {
-                Check::Mixed
-            } else if state::has(&words, state::CHECKED) {
-                Check::On
-            } else {
-                Check::Off
-            }
-        });
-        let states = States {
-            checked,
-            selected: state::has(&words, state::SELECTED),
-            disabled: !state::has(&words, state::ENABLED) && !state::has(&words, state::SENSITIVE),
-            focused: state::has(&words, state::FOCUSED),
-        };
-
-        // The value of a secure field is never requested from the toolkit.
-        let wants_value = match opts.value {
-            ValueRead::Skip => false,
-            ValueRead::IfLikely => role_carries_value(&role),
-            ValueRead::Always => true,
-        };
-        let mut value = None;
-        if wants_value && !secure && checked.is_none() {
-            if has_interface("Text") {
-                value = text_of(&bus, el);
-            } else if has_interface("Value") {
-                value = bus
-                    .get_property(el, atspi::IFACE_VALUE, "CurrentValue")
-                    .ok()
-                    .as_ref()
-                    .and_then(value_f64)
-                    .map(|n| {
-                        if n.fract() == 0.0 {
-                            format!("{}", n as i64)
-                        } else {
-                            n.to_string()
-                        }
-                    });
-            }
+    fn read_many(&self, reads: &[(AtspiRef, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
+        if reads.is_empty() {
+            return Vec::new();
         }
-
-        let actions = if opts.actions && has_interface("Action") {
-            action_names(&bus, el)
-        } else {
-            Vec::new()
-        };
-
-        Ok(NodeInfo {
-            role,
-            name,
-            value,
-            states,
-            actions,
-            secure,
-        })
+        match self.bus() {
+            Ok(bus) => bus.read_nodes(reads),
+            Err(err) => vec![Err(err); reads.len()],
+        }
     }
 
     fn children(&self, el: &AtspiRef, limit: usize) -> BackendResult<Children<AtspiRef>> {
-        let bus = self.bus()?;
-        if limit == 0 {
-            let count = bus
-                .get_property(el, atspi::IFACE_ACCESSIBLE, "ChildCount")
-                .map_err(|e| backend_error(&e, "counting children"))?;
-            return Ok(Children {
-                items: Vec::new(),
-                total: value_i32(&count).unwrap_or(0).max(0) as usize,
-            });
+        block_on(self.bus()?.limited_children_async(el, limit))
+    }
+
+    fn children_many(
+        &self,
+        els: &[AtspiRef],
+        limit: usize,
+    ) -> Vec<BackendResult<Children<AtspiRef>>> {
+        if els.is_empty() {
+            return Vec::new();
         }
-        let all = bus
-            .children(el)
-            .map_err(|e| backend_error(&e, "listing children"))?;
-        let total = all.len();
-        Ok(Children {
-            items: all.into_iter().take(limit).collect(),
-            total,
-        })
+        match self.bus() {
+            Ok(bus) => bus.limited_children_many(els, limit),
+            Err(err) => vec![Err(err); els.len()],
+        }
     }
 
     fn perform(&self, el: &AtspiRef, action: ActionKind<'_>) -> BackendResult<()> {
@@ -319,8 +315,8 @@ impl Backend for LinuxBackend {
         let index = match action {
             ActionKind::Press => 0,
             ActionKind::Named(wanted) => {
-                let localized = bus.actions(el).map_err(|e| backend_error(&e, ctx))?;
-                let names = action_names(&bus, el);
+                let atspi::Actions { localized, names } =
+                    block_on(bus.actions_async(el)).map_err(|e| backend_error(&e, ctx))?;
                 let want = wanted.trim().to_lowercase();
                 names
                     .iter()
@@ -354,6 +350,19 @@ impl Backend for LinuxBackend {
     fn set_value(&self, el: &AtspiRef, value: &ValueArg) -> BackendResult<()> {
         let bus = self.bus()?;
         let ctx = "setting the value";
+        // A checkbox is flipped by its default action; no interface list is needed.
+        if let ValueArg::Bool(want) = value {
+            let (role_name, words) = bus
+                .role_and_state(el)
+                .map_err(|e| backend_error(&e, "reading an element"))?;
+            let current = check_state(&role_name, &words)
+                .ok_or_else(|| BackendError::unsupported("the element is not checkable"))?;
+            return if (current == Check::On) == *want {
+                Ok(())
+            } else {
+                self.perform(el, ActionKind::Press)
+            };
+        }
         let interfaces = bus.interfaces(el).map_err(|e| backend_error(&e, ctx))?;
         let has_interface = |suffix: &str| interfaces.iter().any(|i| i.ends_with(suffix));
         match value {
@@ -394,26 +403,6 @@ impl Backend for LinuxBackend {
                     Err(BackendError::failed(
                         "the element refused the new text (read-only?)",
                     ))
-                }
-            }
-            ValueArg::Bool(want) => {
-                // Checkable elements flip through their default action.
-                let current = self
-                    .read(
-                        el,
-                        ReadOpts {
-                            value: ValueRead::Skip,
-                            actions: false,
-                            checked: true,
-                        },
-                    )?
-                    .states
-                    .checked
-                    .ok_or_else(|| BackendError::unsupported("the element is not checkable"))?;
-                if (current == Check::On) == *want {
-                    Ok(())
-                } else {
-                    self.perform(el, ActionKind::Press)
                 }
             }
             _ => Err(BackendError::unsupported(
@@ -482,6 +471,32 @@ impl Backend for LinuxBackend {
                     .to_string(),
             ),
         })
+    }
+
+    fn bulk_tree(
+        &self,
+        root: &AtspiRef,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+    ) -> Option<Tree<AtspiRef>> {
+        self.bus().ok()?.bulk_tree(root, max_depth, max_nodes, opts)
+    }
+
+    fn follow(&self, window: &AtspiRef) -> Option<Position> {
+        self.bus().ok()?.follow(window)
+    }
+
+    fn covers(&self, window: &AtspiRef, el: &AtspiRef) -> bool {
+        window.bus == el.bus
+    }
+
+    fn changes(
+        &self,
+        window: &AtspiRef,
+        since: Position,
+    ) -> Option<(Vec<Change<AtspiRef>>, Position)> {
+        self.bus().ok()?.changes(window, since)
     }
 
     fn input_guard(&self, _app: &AppInfo) -> Box<dyn InputGuard> {

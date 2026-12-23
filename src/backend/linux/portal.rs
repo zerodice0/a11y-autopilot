@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -30,6 +32,30 @@ const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
+const DBUS_BUS: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+
+/// A bus connection that the portal accepted as [`APP_ID`], kept for the next
+/// screenshot so that it does not pay for a new connection (and its executor
+/// thread) and a new registration every time. Only a successful registration is
+/// kept: a refused or missing one is looked at again on every request, because
+/// the user may fix it (`a11y-autopilot install`) while the server runs.
+struct Session {
+    conn: Connection,
+    /// The unique bus name of the portal process that accepted the registration.
+    /// The registration lives in that process; when the portal restarts, the
+    /// name changes and the registration is gone.
+    portal: String,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Makes every request handle on a shared connection distinct.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+fn session_slot() -> MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn failed(message: impl Into<String>) -> BackendError {
     BackendError::failed(message)
@@ -64,6 +90,11 @@ fn registry_missing(error_name: &str) -> bool {
 /// Tells the portal that this process is [`APP_ID`]. The portal accepts the id
 /// once per connection, and only as the first portal call on it.
 pub async fn register_app_id(conn: &Connection) -> zbus::Result<Registration> {
+    register(conn).await.map(|(registration, _)| registration)
+}
+
+/// [`register_app_id`], plus the unique bus name of the portal that accepted the id.
+async fn register(conn: &Connection) -> zbus::Result<(Registration, Option<String>)> {
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let reply = conn
         .call_method(
@@ -75,15 +106,61 @@ pub async fn register_app_id(conn: &Connection) -> zbus::Result<Registration> {
         )
         .await;
     match reply {
-        Ok(_) => Ok(Registration::Registered),
+        Ok(reply) => Ok((
+            Registration::Registered,
+            reply.header().sender().map(|s| s.to_string()),
+        )),
         Err(zbus::Error::MethodError(name, _, _)) if registry_missing(name.as_str()) => {
-            Ok(Registration::Unavailable)
+            Ok((Registration::Unavailable, None))
         }
-        Err(zbus::Error::MethodError(name, detail, _)) => Ok(Registration::Refused(
-            detail.unwrap_or_else(|| name.to_string()),
+        Err(zbus::Error::MethodError(name, detail, _)) => Ok((
+            Registration::Refused(detail.unwrap_or_else(|| name.to_string())),
+            None,
         )),
         Err(other) => Err(other),
     }
+}
+
+/// Whether the connection that took this screenshot request stays registered
+/// and healthy for the next one. A portal that answered, even with a refusal of
+/// this request, is healthy; anything else (a timeout, a closed bus, a reply
+/// that makes no sense) may have left the connection in an unknown state.
+fn keeps_session(registration: &Registration, outcome: &Result<Vec<u8>, BackendError>) -> bool {
+    matches!(registration, Registration::Registered)
+        && match outcome {
+            Ok(_) => true,
+            Err(e) => matches!(e.kind, ErrorKind::Permission),
+        }
+}
+
+/// The error for a Response code other than 0.
+fn response_refused(code: u32) -> BackendError {
+    let why = match code {
+        1 => "the request was cancelled",
+        _ => "the portal ended the request without a screenshot",
+    };
+    BackendError::new(
+        ErrorKind::Permission,
+        format!(
+            "the screenshot portal refused the non-interactive request ({why}, response {code}); \
+             allow screenshots for this app in the desktop's privacy settings"
+        ),
+    )
+}
+
+/// The unique bus name that currently owns the portal's well-known name.
+async fn portal_owner(conn: &Connection) -> Option<String> {
+    let reply = conn
+        .call_method(
+            Some(DBUS_BUS),
+            DBUS_PATH,
+            Some(DBUS_BUS),
+            "GetNameOwner",
+            &(PORTAL_BUS,),
+        )
+        .await
+        .ok()?;
+    reply.body().deserialize().ok()
 }
 
 /// What to tell the user when a request ran out of time, given how the
@@ -134,22 +211,75 @@ async fn within<T>(
     .await
 }
 
-async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
-    let deadline = Instant::now() + wait;
-    let left = || deadline.saturating_duration_since(Instant::now());
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
 
-    let conn = within(left(), "the bus connection", Connection::session())
-        .await?
-        .map_err(|e| failed(format!("cannot connect to the D-Bus session bus: {e}")))?;
-
-    // This has to be the first portal call on the connection.
-    let registration = within(
-        left(),
+/// Connects and registers [`APP_ID`]; this has to be the first portal call on
+/// the connection.
+async fn open(
+    deadline: Instant,
+) -> Result<(Connection, Registration, Option<String>), BackendError> {
+    let conn = within(
+        time_left(deadline),
+        "the bus connection",
+        Connection::session(),
+    )
+    .await?
+    .map_err(|e| failed(format!("cannot connect to the D-Bus session bus: {e}")))?;
+    let (registration, portal) = within(
+        time_left(deadline),
         "the application id registration",
-        register_app_id(&conn),
+        register(&conn),
     )
     .await?
     .map_err(|e| failed(format!("the screenshot portal call failed: {e}")))?;
+    Ok((conn, registration, portal))
+}
+
+async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
+    let deadline = Instant::now() + wait;
+
+    // The previous connection is only reused while the same portal process that
+    // registered it is still running. Taking it out of the slot gives this call
+    // the connection to itself; a concurrent call opens its own.
+    let cached = session_slot().take();
+    let reused = match cached {
+        Some(s) => {
+            let owner = within(
+                time_left(deadline),
+                "the portal lookup",
+                portal_owner(&s.conn),
+            )
+            .await
+            .ok()
+            .flatten();
+            (owner.as_deref() == Some(s.portal.as_str())).then_some(s)
+        }
+        None => None,
+    };
+    let (conn, registration, portal) = match reused {
+        Some(s) => (s.conn, Registration::Registered, Some(s.portal)),
+        None => open(deadline).await?,
+    };
+
+    let outcome = request(&conn, &registration, wait, deadline).await;
+    if let Some(portal) = portal {
+        if keeps_session(&registration, &outcome) {
+            *session_slot() = Some(Session { conn, portal });
+        }
+    }
+    outcome
+}
+
+/// One non-interactive Screenshot request on a connection that is already set up.
+async fn request(
+    conn: &Connection,
+    registration: &Registration,
+    wait: Duration,
+    deadline: Instant,
+) -> Result<Vec<u8>, BackendError> {
+    let left = || time_left(deadline);
 
     // Listen for every Response signal before asking, so a fast answer is not missed.
     let rule = MatchRule::builder()
@@ -161,14 +291,15 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
     let mut responses = within(
         left(),
         "the signal subscription",
-        MessageStream::for_match_rule(rule, &conn, None),
+        MessageStream::for_match_rule(rule, conn, None),
     )
     .await?
     .map_err(|e| failed(format!("cannot subscribe to portal responses: {e}")))?;
 
     let token = format!(
-        "a11y_autopilot_{}_{}",
+        "a11y_autopilot_{}_{}_{}",
         std::process::id(),
+        REQUESTS.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -234,7 +365,7 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
                     within(
                         Duration::from_secs(2),
                         "the permission lookup",
-                        permission_store::access(&conn, APP_ID),
+                        permission_store::access(conn, APP_ID),
                     )
                     .await
                     .ok()
@@ -246,7 +377,7 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
                      the request was cancelled",
                     wait.as_secs()
                 );
-                if let Some(advice) = setup_advice(&registration, access.as_ref()) {
+                if let Some(advice) = setup_advice(registration, access.as_ref()) {
                     message.push_str(". ");
                     message.push_str(&advice);
                 }
@@ -268,17 +399,7 @@ async fn capture(wait: Duration) -> Result<Vec<u8>, BackendError> {
             .deserialize()
             .map_err(|e| failed(format!("unexpected portal response: {e}")))?;
         if code != 0 {
-            let why = match code {
-                1 => "the request was cancelled",
-                _ => "the portal ended the request without a screenshot",
-            };
-            return Err(BackendError::new(
-                ErrorKind::Permission,
-                format!(
-                    "the screenshot portal refused the non-interactive request ({why}, response {code}); \
-                     allow screenshots for this app in the desktop's privacy settings"
-                ),
-            ));
+            return Err(response_refused(code));
         }
         break results;
     };
@@ -449,6 +570,57 @@ mod tests {
                 Registration::Refused(reason) => assert!(reason.contains("App info not found")),
                 other => panic!("expected a refusal, got {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn only_a_registered_healthy_connection_is_kept_for_the_next_screenshot() {
+        let permission = || Err(response_refused(2));
+        let timeout = || Err(failed("the screenshot portal did not answer"));
+        let busy = || Err(BackendError::new(ErrorKind::Busy, "stuck"));
+
+        assert!(keeps_session(&Registration::Registered, &Ok(vec![1])));
+        // The portal answered and said no: it is healthy, the permission may change.
+        assert!(keeps_session(&Registration::Registered, &permission()));
+        // Anything that may have left the connection in an unknown state.
+        assert!(!keeps_session(&Registration::Registered, &timeout()));
+        assert!(!keeps_session(&Registration::Registered, &busy()));
+        // A refused or missing registration is never remembered, even when the
+        // request itself worked: the next screenshot registers again.
+        let refused = Registration::Refused("App info not found".to_string());
+        assert!(!keeps_session(&refused, &Ok(vec![1])));
+        assert!(!keeps_session(&Registration::Unavailable, &Ok(vec![1])));
+        assert!(!keeps_session(&refused, &permission()));
+    }
+
+    #[test]
+    fn a_portal_response_other_than_success_is_a_permission_error() {
+        for code in [1, 2, 7] {
+            let e = response_refused(code);
+            assert!(matches!(e.kind, ErrorKind::Permission), "{e:?}");
+            assert!(e.message.contains(&format!("response {code}")), "{e:?}");
+            assert!(e.message.contains("privacy settings"), "{e:?}");
+        }
+        assert!(response_refused(1).message.contains("cancelled"));
+        assert!(!response_refused(2).message.contains("cancelled"));
+    }
+
+    #[test]
+    fn registration_without_a_bus_has_no_portal_name_to_remember() {
+        run(async {
+            let registry = Registry {
+                seen: Arc::default(),
+                refusal: None,
+            };
+            let (_server, client) = serving(|b| b.serve_at(PORTAL_PATH, registry)).await;
+            let (registration, _) = register(&client).await.unwrap();
+            assert_eq!(registration, Registration::Registered);
+
+            let (_server, client) = serving(|b| b.serve_at("/somewhere/else", Settings)).await;
+            assert_eq!(
+                register(&client).await.unwrap(),
+                (Registration::Unavailable, None)
+            );
         });
     }
 

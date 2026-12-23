@@ -1,33 +1,28 @@
 //! Accessibility tree collection and its text rendering.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use super::refs::format_ref;
 use super::Engine;
-use crate::backend::{Backend, BackendResult, Check, NodeInfo, ReadOpts};
+use crate::backend::{Backend, BackendResult, Check, NodeInfo, ReadOpts, Tree, TreeNode};
 
 /// Longest name printed on a line, in characters.
 const NAME_CLIP: usize = 120;
 /// Longest value printed on a line, in characters.
 const VALUE_CLIP: usize = 200;
 
-pub(crate) struct TreeNode<E> {
-    pub element: E,
-    pub info: NodeInfo,
-    pub depth: usize,
-    /// Indices into [`Tree::nodes`].
-    pub children: Vec<usize>,
-    /// Children that exist but were not collected (node limit or depth limit).
-    pub hidden_children: usize,
+pub(super) struct Collected<E> {
+    pub tree: Tree<E>,
+    /// Some failed reads can be skipped when printing, but not when caching.
+    pub reliable: bool,
 }
 
-pub(crate) struct Tree<E> {
-    pub nodes: Vec<TreeNode<E>>,
-    /// The node limit or the time budget stopped the walk before every node was visited.
-    pub truncated: bool,
-    /// The caller asked to stop (cancellation) before the walk finished.
-    pub stopped: bool,
+pub(super) fn redacted(mut info: NodeInfo) -> NodeInfo {
+    if info.secure {
+        info.value = None;
+    }
+    info
 }
 
 impl<B: Backend> Engine<B> {
@@ -35,83 +30,211 @@ impl<B: Backend> Engine<B> {
     /// levels first and the overall structure stays visible. The walk also ends
     /// when `cfg.walk_budget` has passed (an app that answers slowly must not
     /// hold a call for minutes) or when `should_stop` says so.
-    pub(crate) fn collect_tree(
+    pub(super) fn collect_tree(
         &self,
         root: &B::Element,
         max_depth: usize,
         max_nodes: usize,
         opts: ReadOpts,
         should_stop: &dyn Fn() -> bool,
-    ) -> BackendResult<Tree<B::Element>> {
+    ) -> BackendResult<Collected<B::Element>> {
         let deadline = Instant::now() + self.cfg.walk_budget;
-        let root_info = self.read_node(root, opts)?;
-        let mut nodes = vec![TreeNode {
-            element: root.clone(),
-            info: root_info,
-            depth: 0,
-            children: Vec::new(),
-            hidden_children: 0,
-        }];
-        let mut seen: HashSet<B::Element> = HashSet::new();
-        seen.insert(root.clone());
-        let mut queue = VecDeque::from([0usize]);
-        let mut truncated = false;
-        let mut stopped = false;
-
-        'walk: while let Some(i) = queue.pop_front() {
-            let depth = nodes[i].depth;
-            let element = nodes[i].element.clone();
-            if depth >= max_depth {
-                if let Ok(c) = self.backend.children(&element, 0) {
-                    nodes[i].hidden_children = c.total;
+        if should_stop() {
+            return Ok(Collected {
+                tree: Tree {
+                    nodes: Vec::new(),
+                    truncated: false,
+                    stopped: true,
+                },
+                reliable: false,
+            });
+        }
+        let bulk = self.backend.bulk_tree(root, max_depth, max_nodes, opts);
+        if let Some(mut tree) =
+            bulk.filter(|tree| !tree.nodes.is_empty() && tree.nodes.len() <= max_nodes.max(1))
+        {
+            tree.stopped |= should_stop();
+            tree.truncated |= Instant::now() >= deadline;
+            for node in &mut tree.nodes {
+                if node.info.secure {
+                    node.info.value = None;
                 }
-                continue;
             }
-            let remaining = max_nodes.saturating_sub(nodes.len());
-            if remaining == 0 {
-                truncated = true;
+            return Ok(Collected {
+                tree,
+                reliable: true,
+            });
+        }
+        self.walk_tree(root, max_depth, max_nodes, opts, deadline, should_stop)
+    }
+
+    /// `collect_tree` without the bulk path, which reads the whole window even
+    /// for a small `root`.
+    pub(super) fn walk_tree(
+        &self,
+        root: &B::Element,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+        deadline: Instant,
+        should_stop: &dyn Fn() -> bool,
+    ) -> BackendResult<Collected<B::Element>> {
+        if should_stop() {
+            return Ok(Collected {
+                tree: Tree {
+                    nodes: Vec::new(),
+                    truncated: false,
+                    stopped: true,
+                },
+                reliable: false,
+            });
+        }
+        let root_info = self.read_node(root, opts)?;
+        let mut tree = Tree {
+            nodes: vec![TreeNode {
+                element: root.clone(),
+                info: root_info,
+                depth: 0,
+                children: Vec::new(),
+                hidden_children: 0,
+            }],
+            truncated: false,
+            stopped: false,
+        };
+        let mut seen = HashSet::from([root.clone()]);
+        let mut reliable = true;
+        let mut next = 0;
+        let mut parents = Vec::new();
+        let mut reads = Vec::new();
+        let mut read_parents = Vec::new();
+
+        'walk: while next < tree.nodes.len() {
+            if walk_stopped(&mut tree, deadline, should_stop) {
                 break;
             }
-            let Ok(kids) = self.backend.children(&element, remaining) else {
-                continue;
+            let at_depth_limit = tree.nodes[next].depth >= max_depth;
+            let limit = if at_depth_limit {
+                0
+            } else {
+                let remaining = max_nodes.saturating_sub(tree.nodes.len());
+                if remaining == 0 {
+                    tree.truncated = true;
+                    break;
+                }
+                remaining
             };
-            if kids.total > kids.items.len() {
-                nodes[i].hidden_children = kids.total - kids.items.len();
-                truncated = true;
+            // A common limit is safe for the flight; each earlier parent may
+            // consume some of that budget before the next one is processed.
+            let start = next;
+            while next < tree.nodes.len()
+                && next - start < B::BATCH
+                && (tree.nodes[next].depth >= max_depth) == at_depth_limit
+            {
+                parents.push(tree.nodes[next].element.clone());
+                next += 1;
             }
-            for child in kids.items {
-                // Every read can be slow, so the limits are checked per element.
-                if should_stop() {
-                    stopped = true;
-                    break 'walk;
-                }
-                if Instant::now() >= deadline {
-                    truncated = true;
-                    break 'walk;
-                }
-                if !seen.insert(child.clone()) {
+            let lists = self.backend.children_many(&parents, limit);
+            reliable &= lists.len() == parents.len();
+            parents.clear();
+            for (parent, result) in (start..next).zip(lists) {
+                if at_depth_limit {
+                    if let Ok(kids) = result {
+                        tree.nodes[parent].hidden_children = kids.total;
+                    } else {
+                        reliable = false;
+                    }
                     continue;
                 }
-                let Ok(info) = self.read_node(&child, opts) else {
+                let mut remaining = max_nodes.saturating_sub(tree.nodes.len());
+                let guaranteed = remaining.saturating_sub(reads.len());
+                // Before crossing the node limit, find out how many earlier
+                // reads actually succeeded. Otherwise combine sparse siblings
+                // from several parents into the same flight.
+                if !reads.is_empty()
+                    && (guaranteed == 0
+                        || result.as_ref().is_ok_and(|kids| kids.total > guaranteed))
+                {
+                    if walk_stopped(&mut tree, deadline, should_stop) {
+                        break 'walk;
+                    }
+                    reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
+                    remaining = max_nodes.saturating_sub(tree.nodes.len());
+                }
+                if remaining == 0 {
+                    tree.truncated = true;
+                    break 'walk;
+                }
+                let Ok(kids) = result else {
+                    reliable = false;
                     continue;
                 };
-                let idx = nodes.len();
-                nodes.push(TreeNode {
-                    element: child,
-                    info,
-                    depth: depth + 1,
-                    children: Vec::new(),
-                    hidden_children: 0,
-                });
-                nodes[i].children.push(idx);
-                queue.push_back(idx);
+                let listed = kids.items.len().min(remaining);
+                if kids.total > listed {
+                    tree.nodes[parent].hidden_children = kids.total - listed;
+                    tree.truncated = true;
+                }
+                for child in kids.items.into_iter().take(listed) {
+                    if reads.is_empty() && walk_stopped(&mut tree, deadline, should_stop) {
+                        break 'walk;
+                    }
+                    if !seen.insert(child.clone()) {
+                        continue;
+                    }
+                    reads.push((child, opts));
+                    read_parents.push(parent);
+                    if reads.len() == B::BATCH {
+                        reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
+                    }
+                }
+            }
+            if !reads.is_empty() {
+                if walk_stopped(&mut tree, deadline, should_stop) {
+                    break;
+                }
+                reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
             }
         }
-        Ok(Tree {
-            nodes,
-            truncated,
-            stopped,
-        })
+        Ok(Collected { tree, reliable })
+    }
+
+    fn finish_reads(
+        &self,
+        tree: &mut Tree<B::Element>,
+        reads: &mut Vec<(B::Element, ReadOpts)>,
+        parents: &mut Vec<usize>,
+    ) -> bool {
+        let results = self.backend.read_many(reads);
+        let mut reliable = results.len() == reads.len();
+        for (((element, _), parent), result) in reads.drain(..).zip(parents.drain(..)).zip(results)
+        {
+            let Ok(info) = result else {
+                reliable = false;
+                continue;
+            };
+            let index = tree.nodes.len();
+            let depth = tree.nodes[parent].depth + 1;
+            tree.nodes.push(TreeNode {
+                element,
+                info: redacted(info),
+                depth,
+                children: Vec::new(),
+                hidden_children: 0,
+            });
+            tree.nodes[parent].children.push(index);
+        }
+        reliable
+    }
+}
+
+fn walk_stopped<E>(tree: &mut Tree<E>, deadline: Instant, should_stop: &dyn Fn() -> bool) -> bool {
+    if should_stop() {
+        tree.stopped = true;
+        true
+    } else if Instant::now() >= deadline {
+        tree.truncated = true;
+        true
+    } else {
+        false
     }
 }
 
@@ -236,7 +359,7 @@ mod tests {
                 ..States::default()
             },
             actions: vec!["press".into()],
-            secure: false,
+            ..NodeInfo::default()
         };
         assert_eq!(
             node_line(&info, 5),

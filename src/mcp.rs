@@ -58,16 +58,31 @@ impl<W: Write> Shared<W> {
     }
 
     fn send(&self, message: &Value) {
-        let mut line = message.to_string();
-        line.push('\n');
+        let mut line = message.to_string().into_bytes();
+        line.push(b'\n');
+        self.send_line(&line);
+    }
+
+    /// Writes one complete reply line (with its newline) in one piece, so that
+    /// replies from concurrent calls never interleave on stdout.
+    fn send_line(&self, line: &[u8]) {
         let mut out = self.out.lock().unwrap();
-        if out
-            .write_all(line.as_bytes())
-            .and_then(|_| out.flush())
-            .is_err()
-        {
+        if out.write_all(line).and_then(|_| out.flush()).is_err() {
             eprintln!("{SERVER_NAME}: client closed the output stream");
         }
+    }
+
+    /// Answers a tool call. The reply is serialized outside the lock straight
+    /// into one buffer, so a large image is encoded once and not copied through
+    /// intermediate strings and JSON values.
+    fn respond_output(&self, id: &Value, output: &ToolOutput) {
+        let mut line = Vec::with_capacity(output.size_hint() + 48);
+        line.extend_from_slice(br#"{"id":"#);
+        serde_json::to_writer(&mut line, id).expect("writing an id to a Vec cannot fail");
+        line.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
+        output.write_json(&mut line);
+        line.extend_from_slice(b"}\n");
+        self.send_line(&line);
     }
 
     fn respond(&self, id: Value, result: Value) {
@@ -212,15 +227,14 @@ fn spawn_tool_call<B, W>(
             // until its response is written, so that end of input waits for it.
             if !token.is_cancelled() {
                 match outcome {
-                    Ok(Some(output)) => worker_shared.respond(id, output.to_json()),
+                    Ok(Some(output)) => worker_shared.respond_output(&id, &output),
                     Ok(None) => worker_shared.fail(id, -32602, format!("Unknown tool: {name}")),
-                    Err(_) => worker_shared.respond(
-                        id,
-                        ToolOutput::error(&crate::engine::ToolError::new(
+                    Err(_) => worker_shared.respond_output(
+                        &id,
+                        &ToolOutput::error(&crate::engine::ToolError::new(
                             "internal_error",
                             format!("{name} panicked; see the server's stderr"),
-                        ))
-                        .to_json(),
+                        )),
                     ),
                 }
             }
@@ -452,6 +466,34 @@ mod tests {
         let shot = by_id(&m, 6).unwrap();
         assert_eq!(shot["result"]["content"][0]["type"], "image");
         assert_eq!(shot["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(shot["result"]["isError"], false);
+        // The fake backend's four PNG signature bytes, Base64 encoded.
+        assert_eq!(shot["result"]["content"][0]["data"], "iVBORw==");
+    }
+
+    #[test]
+    fn a_reply_is_one_line_and_keeps_the_request_id() {
+        let s = Session::start(fake_with_calculator(), "oneline");
+        s.send(json!({"jsonrpc": "2.0", "id": "req-\"1\"", "method": "tools/call", "params": {"name": "desktop_windows", "arguments": {}}}));
+        s.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "desktop_observe", "arguments": {}}}));
+        s.send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+        drop(s.tx);
+        s.server.join().unwrap().unwrap();
+        let raw = String::from_utf8(s.out.0.lock().unwrap().clone()).unwrap();
+        assert!(raw.ends_with('\n'));
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3, "{raw}");
+        let ids: Vec<Value> = lines
+            .iter()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        for expected in [json!("req-\"1\""), json!(2), json!(3)] {
+            assert!(ids.contains(&expected), "{ids:?}");
+        }
+        for line in lines {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(reply["jsonrpc"], "2.0");
+        }
     }
 
     #[test]

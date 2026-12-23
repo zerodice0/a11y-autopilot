@@ -1,11 +1,13 @@
 //! In-memory backend used by the engine and protocol tests.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    ActionKind, AppInfo, Backend, BackendError, BackendResult, Check, Children, InputGuard,
-    Interruption, NodeInfo, ReadOpts, Screenshot, States, ValueArg, ValueRead, WindowInfo,
+    ActionKind, AppInfo, Backend, BackendError, BackendResult, Change, Check, Children, InputGuard,
+    Interruption, NodeInfo, Position, ReadOpts, Reports, Screenshot, States, Tree, TreeNode,
+    ValueArg, ValueRead, WindowInfo,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +22,7 @@ pub struct FakeNode {
     pub selected: bool,
     pub disabled: bool,
     pub focused: bool,
+    pub reports: Reports,
     pub secure: bool,
     pub actions: Vec<String>,
     pub children: Vec<usize>,
@@ -28,6 +31,7 @@ pub struct FakeNode {
 }
 
 type Hook = Box<dyn FnMut(&mut FakeState, usize, &str) + Send>;
+type Notify = Box<dyn FnMut(usize) + Send>;
 
 #[derive(Default)]
 pub struct FakeState {
@@ -38,12 +42,26 @@ pub struct FakeState {
     /// `set:<node>:<value>`, `insert:<node>:<text>`, `focus:<node>`.
     pub log: Vec<String>,
     pub children_calls: usize,
+    pub count_only_calls: usize,
+    pub children_many_calls: usize,
+    pub read_many_calls: usize,
+    /// Elements read through any read path.
     pub reads: usize,
     /// Return the stored value of secure nodes (a misbehaving backend).
     pub leak_secure_values: bool,
     /// Time every `read` takes (a slow app).
     pub read_delay: std::time::Duration,
+    pub bulk: bool,
+    pub bulk_reads: usize,
+    /// Identity a bulk read reports instead of the current one.
+    pub bulk_overrides: HashMap<usize, (String, Option<String>)>,
+    pub follow: bool,
+    generation: u64,
+    changes: Vec<Change<FakeEl>>,
+    on_read_changes: Vec<(usize, Change<FakeEl>)>,
     hook: Option<Hook>,
+    read_hook: Option<Notify>,
+    bulk_hook: Option<Notify>,
 }
 
 impl FakeState {
@@ -64,6 +82,79 @@ impl FakeState {
         let idx = self.add_node(Some(parent), "button", Some(name));
         self.nodes[idx].actions = vec!["press".into()];
         idx
+    }
+
+    pub fn report(&mut self, change: Change<FakeEl>) {
+        self.changes.push(change);
+    }
+
+    pub fn report_when_read(&mut self, el: usize, change: Change<FakeEl>) {
+        self.on_read_changes.push((el, change));
+    }
+
+    fn position(&self) -> Position {
+        Position(self.generation + self.changes.len() as u64)
+    }
+
+    fn read_info(&mut self, el: usize, opts: ReadOpts) -> BackendResult<NodeInfo> {
+        self.reads += 1;
+        if let Some(hook) = self.read_hook.as_mut() {
+            hook(el);
+        }
+        let mut i = 0;
+        while i < self.on_read_changes.len() {
+            if self.on_read_changes[i].0 == el {
+                let (_, change) = self.on_read_changes.remove(i);
+                self.report(change);
+            } else {
+                i += 1;
+            }
+        }
+        let node = self
+            .nodes
+            .get(el)
+            .ok_or_else(|| BackendError::stale("no such node"))?;
+        if node.dead {
+            return Err(BackendError::stale("dead node"));
+        }
+        let value = if opts.value == ValueRead::Skip || (node.secure && !self.leak_secure_values) {
+            None
+        } else {
+            node.value.clone()
+        };
+        Ok(NodeInfo {
+            role: node.role.clone(),
+            name: node.name.clone(),
+            value,
+            states: States {
+                checked: node.checked,
+                selected: node.selected,
+                disabled: node.disabled,
+                focused: node.focused,
+            },
+            actions: if opts.actions {
+                node.actions.clone()
+            } else {
+                Vec::new()
+            },
+            secure: node.secure,
+            reports: node.reports,
+        })
+    }
+
+    fn bulk_node(&mut self, el: usize, opts: ReadOpts, depth: usize) -> Option<TreeNode<FakeEl>> {
+        let mut info = self.read_info(el, opts).ok()?;
+        if let Some((role, name)) = self.bulk_overrides.get(&el) {
+            info.role.clone_from(role);
+            info.name.clone_from(name);
+        }
+        Some(TreeNode {
+            element: FakeEl(el),
+            info,
+            depth,
+            children: Vec::new(),
+            hidden_children: 0,
+        })
     }
 }
 
@@ -126,6 +217,27 @@ impl FakeBackend {
     /// Runs `f` after every action with the node and the action name.
     pub fn on_perform(&self, f: impl FnMut(&mut FakeState, usize, &str) + Send + 'static) {
         self.with(|s| s.hook = Some(Box::new(f)));
+    }
+
+    /// Runs `f` with the node index at the start of every `read`.
+    pub fn on_read(&self, f: impl FnMut(usize) + Send + 'static) {
+        self.with(|s| s.read_hook = Some(Box::new(f)));
+    }
+
+    /// Runs `f` with the root node index inside every bulk tree read.
+    pub fn on_bulk(&self, f: impl FnMut(usize) + Send + 'static) {
+        self.with(|s| s.bulk_hook = Some(Box::new(f)));
+    }
+
+    pub fn report(&self, change: Change<FakeEl>) {
+        self.with(|s| s.report(change));
+    }
+
+    pub fn lose_position(&self) {
+        self.with(|s| {
+            s.generation = s.position().0 + 1;
+            s.changes.clear();
+        });
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -204,43 +316,13 @@ impl Backend for FakeBackend {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        let mut s = self.state.lock().unwrap();
-        s.reads += 1;
-        let leak = s.leak_secure_values;
-        let node = s
-            .nodes
-            .get(el.0)
-            .ok_or_else(|| BackendError::stale("no such node"))?;
-        if node.dead {
-            return Err(BackendError::stale("dead node"));
-        }
-        let value = if opts.value == ValueRead::Skip || (node.secure && !leak) {
-            None
-        } else {
-            node.value.clone()
-        };
-        Ok(NodeInfo {
-            role: node.role.clone(),
-            name: node.name.clone(),
-            value,
-            states: States {
-                checked: node.checked,
-                selected: node.selected,
-                disabled: node.disabled,
-                focused: node.focused,
-            },
-            actions: if opts.actions {
-                node.actions.clone()
-            } else {
-                Vec::new()
-            },
-            secure: node.secure,
-        })
+        self.with(|s| s.read_info(el.0, opts))
     }
 
     fn children(&self, el: &FakeEl, limit: usize) -> BackendResult<Children<FakeEl>> {
         let mut s = self.state.lock().unwrap();
         s.children_calls += 1;
+        s.count_only_calls += usize::from(limit == 0);
         let node = s
             .nodes
             .get(el.0)
@@ -256,6 +338,96 @@ impl Backend for FakeBackend {
                 .take(limit)
                 .map(|&c| FakeEl(c))
                 .collect(),
+        })
+    }
+
+    fn read_many(&self, reads: &[(FakeEl, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
+        self.with(|s| s.read_many_calls += 1);
+        reads
+            .iter()
+            .map(|(el, opts)| self.read(el, *opts))
+            .collect()
+    }
+
+    fn children_many(&self, els: &[FakeEl], limit: usize) -> Vec<BackendResult<Children<FakeEl>>> {
+        self.with(|s| s.children_many_calls += 1);
+        els.iter().map(|el| self.children(el, limit)).collect()
+    }
+
+    fn bulk_tree(
+        &self,
+        root: &FakeEl,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+    ) -> Option<Tree<FakeEl>> {
+        let mut s = self.state.lock().unwrap();
+        if !s.bulk {
+            return None;
+        }
+        s.bulk_reads += 1;
+        if let Some(hook) = s.bulk_hook.as_mut() {
+            hook(root.0);
+        }
+        let mut nodes = vec![s.bulk_node(root.0, opts, 0)?];
+        let mut seen = HashSet::from([root.0]);
+        let mut i = 0;
+        while i < nodes.len() {
+            let depth = nodes[i].depth;
+            let el = nodes[i].element.0;
+            let total = s.nodes[el].children.len();
+            if depth >= max_depth {
+                nodes[i].hidden_children = total;
+            } else {
+                // Exercise the engine's walk when a complete bulk read will
+                // not fit in the available node budget.
+                let remaining = max_nodes.saturating_sub(nodes.len());
+                if remaining == 0 || total > remaining {
+                    return None;
+                }
+                for j in 0..total {
+                    let child = s.nodes[el].children[j];
+                    if seen.insert(child) {
+                        if let Some(node) = s.bulk_node(child, opts, depth + 1) {
+                            let c = nodes.len();
+                            nodes[i].children.push(c);
+                            nodes.push(node);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        Some(Tree {
+            nodes,
+            truncated: false,
+            stopped: false,
+        })
+    }
+
+    fn follow(&self, _window: &FakeEl) -> Option<Position> {
+        self.with(|s| s.follow.then(|| s.position()))
+    }
+
+    fn changes(
+        &self,
+        _window: &FakeEl,
+        since: Position,
+    ) -> Option<(Vec<Change<FakeEl>>, Position)> {
+        self.with(|s| {
+            if !s.follow {
+                return None;
+            }
+            let start = usize::try_from(since.0.checked_sub(s.generation)?).ok()?;
+            let mut seen = HashSet::new();
+            let changes = s
+                .changes
+                .get(start..)?
+                .iter()
+                .filter(|c| seen.insert(*c))
+                .cloned()
+                .collect();
+            Some((changes, s.position()))
         })
     }
 

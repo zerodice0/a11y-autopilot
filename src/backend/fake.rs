@@ -45,6 +45,9 @@ pub struct FakeTakeover {
     pub unavailable: Option<String>,
     /// Showing the banner fails with this message.
     pub banner_error: Option<String>,
+    /// Bringing the target app to the front, with its window as the key window,
+    /// fails with this message once the banner is up.
+    pub activation_error: Option<String>,
     /// The system reports secure input.
     pub secure_input: bool,
     /// Secure input turns on once this many inputs have been sent.
@@ -60,7 +63,8 @@ pub struct FakeTakeover {
     pub lock_probe: Option<PathBuf>,
 
     /// Lifecycle: `banner:start`, `activate:<app>`, `banner:stop`,
-    /// `restore:front`, `restore:cursor`.
+    /// `restore:front`, `restore:cursor`. A takeover that fails to activate the
+    /// target records only `banner:start` and `banner:stop`.
     pub events: Vec<String>,
     /// Synthetic input that was sent: `click:<x>,<y>`, `key:<combo>`, `type:<text>`.
     pub inputs: Vec<String>,
@@ -75,6 +79,7 @@ impl Default for FakeTakeover {
         Self {
             unavailable: None,
             banner_error: None,
+            activation_error: None,
             secure_input: false,
             secure_input_after: None,
             focused_secure: false,
@@ -708,6 +713,11 @@ impl Backend for FakeBackend {
             return Err(TakeoverError::new(TakeoverErrorKind::Banner, message));
         }
         s.takeover.events.push("banner:start".into());
+        if let Some(message) = s.takeover.activation_error.clone() {
+            // The banner is closed again, as the real backends do when they fail here.
+            s.takeover.events.push("banner:stop".into());
+            return Err(TakeoverError::new(TakeoverErrorKind::Activation, message));
+        }
         s.takeover
             .events
             .push(format!("activate:{}", window.app.name));

@@ -7,7 +7,8 @@
 // the verification can compare what accessibility reported with what the app
 // really holds. It never activates itself and shows its window without taking
 // focus. When something else activates it (a takeover of the pointer and
-// keyboard), its window becomes the key window, as in any ordinary app.
+// keyboard), AppKit makes its window the key window, as in any ordinary app: the
+// app does nothing of its own to become the key window.
 //
 // Build:  swiftc -O CheckboxApp.swift -o CheckboxFixture
 
@@ -31,7 +32,10 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 470))
         for i in 0..<20 {
             let box = NSButton(checkboxWithTitle: "Item \(i + 1)", target: nil, action: nil)
-            box.frame = NSRect(x: 20 + (i % 2) * 190, y: 430 - (i / 2) * 28, width: 170, height: 22)
+            // A checkbox reacts to a click on its box and its label only, and a click
+            // goes to the middle of the element's frame, so the frame fits the label.
+            box.sizeToFit()
+            box.setFrameOrigin(NSPoint(x: 20 + (i % 2) * 190, y: 430 - (i / 2) * 28))
             content.addSubview(box)
             boxes.append(box)
         }
@@ -63,10 +67,6 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             self?.writeState()
         }
         writeState()
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        window.makeKey()
     }
 
     @objc private func resetPressed() {

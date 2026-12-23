@@ -321,6 +321,24 @@ impl AxElement {
         }))
     }
 
+    /// Like [`element_attribute`](Self::element_attribute), but an element that
+    /// does not have the attribute at all is an error (`AX_ERROR_ATTRIBUTE_UNSUPPORTED`
+    /// or `AX_ERROR_NOT_IMPLEMENTED`), so that `Ok(None)` means that it has the
+    /// attribute and no value for it (no focused window, say).
+    pub fn element_attribute_exact(&self, name: &str) -> Result<Option<AxElement>, AxError> {
+        let key = CFString::new(name);
+        let mut out: CFTypeRef = ptr::null();
+        // SAFETY: valid element, key and out pointer.
+        let err =
+            unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut out) };
+        match err {
+            // SAFETY: the Copy function returned an owned reference.
+            0 if !out.is_null() => Ok(Some(AxElement(out))),
+            0 | AX_ERROR_NO_VALUE => Ok(None),
+            e => Err(e),
+        }
+    }
+
     pub fn action_names(&self) -> Result<Vec<String>, AxError> {
         let mut out: CFArrayRef = ptr::null();
         // SAFETY: valid element and out pointer.

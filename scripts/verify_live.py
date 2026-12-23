@@ -760,6 +760,7 @@ def scenario_takeover_guard(client, report):
             ]:
                 front_before = frontmost_app()
                 cursor_before = cursor_position()
+                item5_before = 5 in fx.state()["checked"]
                 request = start_run(fx.window)
                 time.sleep(2.2)  # the banner is up, the test app is in front and the click is done
                 check(len(banner_windows()) >= display_count(), f"{label}: the banner is on every screen during the takeover")
@@ -771,7 +772,10 @@ def scenario_takeover_guard(client, report):
                 check(is_error, f"{label}: a stopped run is flagged as an error result")
                 check(time.monotonic() - started < 3, f"{label}: the run stopped promptly")
                 given_back(label, front_before, cursor_before)
-            check(5 in fx.state()["checked"], "the click of the takeover reached the test app")
+                # Every run clicks Item 5 once, which flips it: on in the first run, off again in the second.
+                state = fx.wait_state(lambda s: (5 in s["checked"]) != item5_before, timeout=2)
+                flipped = state is not None and (5 in state["checked"]) != item5_before
+                check(flipped, f"{label}: the click of the takeover reached the test app (Item 5 was {item5_before}, state {state})")
     finally:
         give_back_front(original_front)
 

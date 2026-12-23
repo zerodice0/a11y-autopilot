@@ -2,9 +2,12 @@
 //!
 //! A takeover starts with the banner (a child process, see `crate::banner`),
 //! then notes which app is in front and where the pointer is, and brings the
-//! target app to the front with its window raised. It ends by closing the banner
-//! and giving the user back the app that was in front and the pointer position,
-//! except where the user has moved on themselves meanwhile.
+//! target app to the front with its window raised and made the key window. When
+//! the app does not make the window its key window, the takeover does not start
+//! (`activation_failed`): the first click would only activate the window and the
+//! keys would go to another window. It ends by closing the banner and giving the
+//! user back the app that was in front and the pointer position, except where
+//! the user has moved on themselves meanwhile.
 //!
 //! Every input first checks the conditions that make synthetic input unsafe
 //! (see [`MacTakeover::ready`]) and sends nothing when one of them fails.
@@ -17,7 +20,7 @@ use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 
 use super::apps;
-use super::ax::{self, scalar, text, AxElement, Scalar};
+use super::ax::{self, scalar, text, AxElement, AxError, Scalar};
 use super::input::{frontmost_pid, register_process};
 use super::synth::{self, CgPoint, Synth};
 use crate::backend::takeover::{Takeover, TakeoverError, TakeoverErrorKind as Kind};
@@ -27,15 +30,21 @@ use crate::keys::KeyCombo;
 use crate::safety;
 
 /// How long the app's own accessibility request to come to the front may take.
-const AX_FRONT_WAIT: Duration = Duration::from_millis(400);
+/// An app needs 0.3 to 0.5 seconds for it, and longer while the machine is busy;
+/// asking LaunchServices as well (see [`open_bundle`]) is for an app that ignores
+/// the request, not for one that is slow.
+const AX_FRONT_WAIT: Duration = Duration::from_millis(1500);
 /// How long to wait after asking LaunchServices to bring an app to the front.
 const OPEN_FRONT_WAIT: Duration = Duration::from_millis(2000);
 /// Most notes kept for the end of a takeover.
 const MAX_NOTES: usize = 5;
 /// How long the target window gets to become the key window of an app that has
-/// just come to the front, and how long after a second attempt.
-const KEY_WINDOW_SHORT_WAIT: Duration = Duration::from_millis(300);
-const KEY_WINDOW_WAIT: Duration = Duration::from_millis(700);
+/// come to the front.
+const KEY_WINDOW_WAIT: Duration = Duration::from_millis(1000);
+/// How often the window is raised again while it is not the key window.
+const KEY_WINDOW_RAISE_EVERY: Duration = Duration::from_millis(250);
+/// How often the app is asked which window is its key window.
+const KEY_WINDOW_POLL: Duration = Duration::from_millis(25);
 /// How far the pointer may be from where the takeover left it and still be
 /// taken for untouched, in points.
 const CURSOR_TOLERANCE: f64 = 3.0;
@@ -114,6 +123,80 @@ fn bring_to_front(pid: u32) -> Result<(), String> {
     Err(format!("{} did not come to the front", app_name(pid)))
 }
 
+/// What the app says about which of its windows is the key window (the one that
+/// gets the keys and whose controls react to the first click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyWindow {
+    /// The target window.
+    Target,
+    /// Another window of the app, or none.
+    Other,
+    /// The app has no accessibility attribute for it.
+    Unreported,
+    /// The app did not answer (AXError code).
+    Unanswered(AxError),
+}
+
+/// Whether two window elements are the same window. Elements are equal when the
+/// app hands out the same one; the window server's number for the window settles
+/// an app that hands out a new element for every read.
+fn same_window(a: &AxElement, b: &AxElement) -> bool {
+    a == b || matches!((a.window_number(), b.window_number()), (Some(x), Some(y)) if x == y)
+}
+
+/// Which window the app reports as its key window.
+///
+/// This is `AXFocusedWindow` of the app. The `AXFocused` of the window itself is
+/// no use: AppKit leaves it false for every window, the key window included
+/// (observed on macOS 27 while `NSWindow.isKeyWindow` was true).
+fn key_window(app: &AxElement, target: &AxElement) -> KeyWindow {
+    match app.element_attribute_exact("AXFocusedWindow") {
+        Ok(Some(focused)) if same_window(&focused, target) => KeyWindow::Target,
+        Ok(Some(_)) => KeyWindow::Other,
+        // The app has the attribute and no focused window to name: none is key.
+        Ok(None) => KeyWindow::Other,
+        Err(ax::AX_ERROR_ATTRIBUTE_UNSUPPORTED | ax::AX_ERROR_NOT_IMPLEMENTED) => {
+            KeyWindow::Unreported
+        }
+        Err(code) => KeyWindow::Unanswered(code),
+    }
+}
+
+/// Makes the window the front window of its app, and the app's main window.
+fn raise_window(window: &AxElement) {
+    let yes = CFBoolean::true_value().as_CFType();
+    let _ = window.set_attribute("AXMain", &yes);
+    let _ = window.perform("AXRaise");
+}
+
+/// Waits until `read` reports the target window as the key window, raising it
+/// again every `raise_every` while the app names another window, or none. Returns
+/// the last reading: `Target` when the window became the key window, `Unreported`
+/// at once (an app without the attribute cannot be waited for), anything else when
+/// `limit` ran out.
+fn wait_for_key_window(
+    limit: Duration,
+    raise_every: Duration,
+    mut read: impl FnMut() -> KeyWindow,
+    mut raise: impl FnMut(),
+) -> KeyWindow {
+    let deadline = Instant::now() + limit;
+    let mut raised = Instant::now();
+    loop {
+        let reading = read();
+        if matches!(reading, KeyWindow::Target | KeyWindow::Unreported)
+            || Instant::now() >= deadline
+        {
+            return reading;
+        }
+        if reading == KeyWindow::Other && raised.elapsed() >= raise_every {
+            raise();
+            raised = Instant::now();
+        }
+        thread::sleep(KEY_WINDOW_POLL);
+    }
+}
+
 /// The app that was in front before the takeover.
 struct PreviousApp {
     pid: u32,
@@ -175,41 +258,10 @@ pub fn begin(window: &WindowInfo<AxElement>) -> Result<MacTakeover, TakeoverErro
 }
 
 impl MacTakeover {
-    /// Whether the target window is the key window (the one that gets the keys and
-    /// whose controls react to the first click). `None` when the app does not say.
-    fn window_is_key(&self) -> Option<bool> {
-        let values = self.window.attributes(&["AXFocused"]).ok()?;
-        match values[0].as_ref().and_then(scalar) {
-            Some(Scalar::Bool(b)) => Some(b),
-            Some(Scalar::Number(n)) => Some(n != 0.0),
-            _ => None,
-        }
-    }
-
-    fn wait_until_key_window(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        loop {
-            match self.window_is_key() {
-                // An app that does not report it cannot be waited for.
-                Some(false) => {}
-                _ => return true,
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Makes the target window the front window of its app.
-    fn raise_window(&self) {
-        let yes = CFBoolean::true_value().as_CFType();
-        let _ = self.window.set_attribute("AXMain", &yes);
-        let _ = self.window.perform("AXRaise");
-    }
-
     /// Brings the target app to the front with the target window raised and key.
-    /// Without a key window the first click only activates the window.
+    /// Without a key window the first click only activates the window and the keys
+    /// go to another window, so this fails, and nothing is sent, unless the app
+    /// makes the window its key window.
     fn bring_target_to_front(&mut self) -> Result<(), TakeoverError> {
         // A minimized window has to come back before it can be raised.
         if let Ok(Some(cf)) = self.window.attribute("AXMinimized") {
@@ -223,23 +275,41 @@ impl MacTakeover {
                 let _ = self.window.set_attribute("AXMinimized", &no);
             }
         }
-        // The window becomes the app's main window first, so that the app has it
-        // to make key when it comes to the front.
-        self.raise_window();
+        // The window becomes the app's main window first, so that the app makes it
+        // the key window when it comes to the front, and again afterwards, for an
+        // app whose last key window was another one.
+        raise_window(&self.window);
         bring_to_front(self.target_pid).map_err(|m| TakeoverError::new(Kind::Activation, m))?;
-        self.raise_window();
-        if !self.wait_until_key_window(KEY_WINDOW_SHORT_WAIT) {
-            // In front, but the window is not the key window yet. Opening the app
-            // through LaunchServices, as a click on its Dock icon does, makes its
-            // main window key.
-            if open_bundle(self.target_pid) {
-                self.raise_window();
+        raise_window(&self.window);
+        let reading = wait_for_key_window(
+            KEY_WINDOW_WAIT,
+            KEY_WINDOW_RAISE_EVERY,
+            || key_window(&self.app, &self.window),
+            || raise_window(&self.window),
+        );
+        match reading {
+            KeyWindow::Target => {}
+            KeyWindow::Unreported => self.notes.push(format!(
+                "{} does not report which of its windows is the key window, so it was not checked that the window takes the first click and the keys",
+                self.target_name
+            )),
+            KeyWindow::Other => {
+                return Err(TakeoverError::new(
+                    Kind::Activation,
+                    format!(
+                        "the window of {} did not become the key window (the app names another window as its key window, or none); nothing was sent",
+                        self.target_name
+                    ),
+                ))
             }
-            if !self.wait_until_key_window(KEY_WINDOW_WAIT) {
-                self.notes.push(format!(
-                    "the window of {} did not become the key window, so its first click may only have activated it",
-                    self.target_name
-                ));
+            KeyWindow::Unanswered(code) => {
+                return Err(TakeoverError::new(
+                    Kind::Activation,
+                    format!(
+                        "{} did not say which window is its key window (AXError {code}); nothing was sent",
+                        self.target_name
+                    ),
+                ))
             }
         }
         // Let the window server finish reordering before the first event.
@@ -418,5 +488,93 @@ impl Takeover for MacTakeover {
 impl Drop for MacTakeover {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A reader that gives these readings in turn and then repeats the last one.
+    fn scripted(readings: Vec<KeyWindow>) -> impl FnMut() -> KeyWindow {
+        let mut next = 0;
+        move || {
+            let reading = readings[next.min(readings.len() - 1)];
+            next += 1;
+            reading
+        }
+    }
+
+    const RAISE_EVERY: Duration = Duration::from_millis(5);
+    const LONG: Duration = Duration::from_secs(10);
+    const SHORT: Duration = Duration::from_millis(60);
+
+    #[test]
+    fn a_window_that_is_key_at_once_is_not_raised_again() {
+        let raised = Cell::new(0);
+        let reading =
+            wait_for_key_window(LONG, RAISE_EVERY, scripted(vec![KeyWindow::Target]), || {
+                raised.set(raised.get() + 1)
+            });
+        assert_eq!(reading, KeyWindow::Target);
+        assert_eq!(raised.get(), 0);
+    }
+
+    #[test]
+    fn another_key_window_is_waited_out_and_the_target_is_raised_meanwhile() {
+        let raised = Cell::new(0);
+        let reading = wait_for_key_window(
+            LONG,
+            RAISE_EVERY,
+            scripted(vec![
+                KeyWindow::Other,
+                KeyWindow::Other,
+                KeyWindow::Unanswered(ax::AX_ERROR_CANNOT_COMPLETE),
+                KeyWindow::Target,
+            ]),
+            || raised.set(raised.get() + 1),
+        );
+        assert_eq!(reading, KeyWindow::Target);
+        assert!(raised.get() >= 1, "the window was not raised");
+    }
+
+    #[test]
+    fn a_window_that_does_not_become_key_is_reported_as_it_was_last_seen() {
+        let raised = Cell::new(0);
+        let reading =
+            wait_for_key_window(SHORT, RAISE_EVERY, scripted(vec![KeyWindow::Other]), || {
+                raised.set(raised.get() + 1)
+            });
+        assert_eq!(reading, KeyWindow::Other);
+        assert!(raised.get() >= 1, "the window was not raised");
+    }
+
+    #[test]
+    fn an_app_that_does_not_answer_is_waited_for_but_not_pressed() {
+        let busy = KeyWindow::Unanswered(ax::AX_ERROR_CANNOT_COMPLETE);
+        let raised = Cell::new(0);
+        let reading = wait_for_key_window(SHORT, RAISE_EVERY, scripted(vec![busy]), || {
+            raised.set(raised.get() + 1)
+        });
+        assert_eq!(reading, busy);
+        assert_eq!(raised.get(), 0);
+    }
+
+    #[test]
+    fn an_app_without_the_attribute_is_not_waited_for() {
+        let reads = Cell::new(0);
+        let mut read = scripted(vec![KeyWindow::Unreported, KeyWindow::Target]);
+        let reading = wait_for_key_window(
+            LONG,
+            RAISE_EVERY,
+            || {
+                reads.set(reads.get() + 1);
+                read()
+            },
+            || {},
+        );
+        assert_eq!(reading, KeyWindow::Unreported);
+        assert_eq!(reads.get(), 1);
     }
 }

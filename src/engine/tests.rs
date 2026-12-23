@@ -2056,6 +2056,46 @@ fn without_a_banner_nothing_is_sent_and_the_failure_is_not_retried() {
 }
 
 #[test]
+fn without_a_key_window_nothing_is_sent_and_the_failure_is_not_retried() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| {
+        s.takeover.activation_error =
+            Some("the window of Calculator did not become the key window; nothing was sent".into())
+    });
+    let e = engine(fake, "takeover-activation");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [
+            {"id": "click", "steps": [click_plus()]},
+            {"id": "key", "steps": [{"op": "key", "key": "return", "takeover": true}]},
+            {"id": "type", "steps": [{"op": "type", "text": "x", "takeover": true}]},
+        ]}),
+    );
+    assert_eq!(r.done, 0);
+    assert_eq!(
+        failure_reasons(&r),
+        [
+            ("\"click\"".to_string(), "activation_failed".to_string()),
+            ("\"key\"".to_string(), "activation_failed".to_string()),
+            ("\"type\"".to_string(), "activation_failed".to_string())
+        ]
+    );
+    assert!(r.failures[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("did not become the key window"));
+    assert!(e.backend.inputs().is_empty());
+    assert_eq!(
+        e.backend.takeover_events(),
+        ["banner:start", "banner:stop"],
+        "the banner was shown once and closed again"
+    );
+}
+
+#[test]
 fn elements_that_are_not_on_a_screen_are_not_clicked() {
     let fake = FakeBackend::new();
     let c = calc_with_frames(&fake);

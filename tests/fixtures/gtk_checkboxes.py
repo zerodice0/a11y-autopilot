@@ -22,6 +22,8 @@ unchanged without them):
                     stdin, with a JSON reply after each command (verify_tracking.py).
   --no-listbox      leaves the ListBox out of the playground, so AT-SPI can
                     serve the whole tree in bulk.
+  --parity          adds menus, multiline text, a combo box, an input surface
+                    and a button for opening a separate dialog.
 
 Needs python-gobject with GTK 3 (run it with the system python3).
 """
@@ -37,7 +39,8 @@ from collections import Counter
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 _parser = argparse.ArgumentParser(description="GTK3 checkbox fixture")
 _parser.add_argument("state_path", nargs="?", default=None)
@@ -45,6 +48,7 @@ _parser.add_argument("--large", type=int, default=0, metavar="N")
 _parser.add_argument("--sigusr1-reset", action="store_true")
 _parser.add_argument("--commands", action="store_true")
 _parser.add_argument("--no-listbox", action="store_true")
+_parser.add_argument("--parity", action="store_true")
 ARGS = _parser.parse_args(sys.argv[1:])
 STATE_PATH = ARGS.state_path
 
@@ -394,6 +398,9 @@ class Fixture(Gtk.Window):
             scroller.add(self.playground)
             grid.attach(scroller, 0, 14, 2, 1)
 
+        if ARGS.parity:
+            self.add_parity(grid)
+
         if ARGS.sigusr1_reset:
             try:
                 from gi.repository import GLibUnix
@@ -405,6 +412,130 @@ class Fixture(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
         GLib.timeout_add(50, self.write_state)
         self.write_state()
+
+    def add_parity(self, grid):
+        self.input_events = []
+        self.menu_action = ""
+        grid.attach(self.parity_menubar(), 0, -1, 2, 1)
+
+        self.multiline = Gtk.TextView()
+        self.multiline.get_accessible().set_name("Multiline Notes")
+        self.multiline.get_buffer().set_text("First café 😀 line\nSecond 한국어 line")
+        text_scroll = Gtk.ScrolledWindow(min_content_height=70)
+        text_scroll.add(self.multiline)
+        grid.attach(text_scroll, 0, 15, 2, 1)
+
+        self.combo = Gtk.ComboBoxText()
+        self.combo.get_accessible().set_name("Parity Combo")
+        for item in ("Alpha", "Beta", "Gamma"):
+            self.combo.append_text(item)
+        self.combo.set_active(0)
+        grid.attach(self.combo, 0, 16, 1, 1)
+
+        dialog_button = Gtk.Button(label="Open Fixture Dialog")
+        dialog_button.connect("clicked", self.open_parity_dialog)
+        grid.attach(dialog_button, 1, 16, 1, 1)
+
+        scroller = Gtk.ScrolledWindow(min_content_height=65)
+        scroller.get_accessible().set_name("Parity Scroll")
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for i in range(1, 21):
+            rows.pack_start(Gtk.Label(label=f"Scroll row {i}"), False, False, 0)
+        scroller.add(rows)
+        grid.attach(scroller, 0, 17, 2, 1)
+
+        area = Gtk.DrawingArea(height_request=90)
+        area.get_accessible().set_name("Input Surface")
+        area.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.BUTTON_MOTION_MASK | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+        )
+        area.connect("draw", self.draw_input_surface)
+        area.connect("button-press-event", self.input_button)
+        area.connect("button-release-event", self.input_button)
+        area.connect("motion-notify-event", self.input_motion)
+        area.connect("scroll-event", self.input_scroll)
+        grid.attach(area, 0, 18, 2, 1)
+
+        self.input_log = Gtk.Label(label="No input yet", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.input_log.get_accessible().set_name("Input Log")
+        grid.attach(self.input_log, 0, 19, 2, 1)
+
+        self.context_menu = Gtk.Menu()
+        self.context_menu.append(self.parity_item("Context Action"))
+        self.context_menu.append(self.parity_item("Context Disabled", enabled=False))
+        self.context_menu.attach_to_widget(area, None)
+        self.context_menu.show_all()
+
+    def parity_item(self, label, enabled=True, check=False):
+        cls = Gtk.CheckMenuItem if check else Gtk.MenuItem
+        item = cls(label=label)
+        item.set_sensitive(enabled)
+        item.connect("activate", self.record_menu, label)
+        return item
+
+    def record_menu(self, _item, label):
+        self.menu_action = label
+
+    def parity_menubar(self):
+        bar = Gtk.MenuBar()
+        file_item = Gtk.MenuItem(label="File")
+        file_menu = Gtk.Menu()
+        file_menu.append(self.parity_item("Menu Action"))
+        more = Gtk.MenuItem(label="More")
+        submenu = Gtk.Menu()
+        submenu.append(self.parity_item("Nested Action"))
+        more.set_submenu(submenu)
+        file_menu.append(more)
+        file_menu.append(self.parity_item("Menu Checked", check=True))
+        file_menu.append(self.parity_item("Menu Disabled", enabled=False))
+        file_item.set_submenu(file_menu)
+        bar.append(file_item)
+        return bar
+
+    def open_parity_dialog(self, _button):
+        dialog = Gtk.Dialog(title="AX Fixture Dialog", transient_for=self, modal=True)
+        dialog.add_button("Close Dialog", Gtk.ResponseType.CLOSE)
+        dialog.get_content_area().add(Gtk.Label(label="Fixture dialog contents", margin=16))
+        dialog.connect("response", lambda widget, _response: widget.destroy())
+        dialog.show_all()
+
+    def draw_input_surface(self, _area, cr):
+        cr.set_source_rgb(0.16, 0.21, 0.28)
+        cr.paint()
+        return False
+
+    def record_input(self, kind, event, **data):
+        mask = (Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.CONTROL_MASK
+                | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK
+                | Gdk.ModifierType.META_MASK)
+        self.input_events.append(dict(kind=kind, x=round(event.x), y=round(event.y),
+                                      modifiers=int(event.state & mask), **data))
+        del self.input_events[:-128]
+        self.input_log.set_text(json.dumps(self.input_events, ensure_ascii=False))
+
+    def input_button(self, _area, event):
+        count = {
+            Gdk.EventType.BUTTON_PRESS: 1,
+            Gdk.EventType.DOUBLE_BUTTON_PRESS: 2,
+            Gdk.EventType.TRIPLE_BUTTON_PRESS: 3,
+        }.get(event.type, 0)
+        self.record_input("press" if count else "release", event,
+                          button=event.button, count=count)
+        if count == 1 and event.button == 3:
+            self.context_menu.popup_at_pointer(event)
+        return True
+
+    def input_motion(self, _area, event):
+        self.record_input("drag", event)
+        return True
+
+    def input_scroll(self, _area, event):
+        smooth, dx, dy = event.get_scroll_deltas()
+        self.record_input("scroll", event, direction=event.direction.value_nick,
+                          dx=dx if smooth else 0, dy=dy if smooth else 0)
+        return True
 
     def on_reset(self, _button):
         self.reset_presses += 1
@@ -429,6 +560,11 @@ class Fixture(Gtk.Window):
                 state["largeChecked"] = [i + 1 for i, b in enumerate(self.large) if b.get_active()]
             if ARGS.sigusr1_reset:
                 state["resetSeq"] = self.signal_resets
+            if ARGS.parity:
+                buffer = self.multiline.get_buffer()
+                state.update(multiline=buffer.get_text(*buffer.get_bounds(), True),
+                             combo=self.combo.get_active_text(), inputEvents=self.input_events,
+                             menuAction=self.menu_action)
             text = json.dumps(state, sort_keys=True)
             if text != self.last_written:
                 self.last_written = text

@@ -8,12 +8,16 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::backend::{
-    AppInfo, Backend, BackendError, BackendResult, ErrorKind, NodeInfo, ReadOpts, Screenshot,
-    ValueRead, WindowInfo,
+    Backend, BackendError, BackendResult, ErrorKind, NodeInfo, ReadOpts, Rect, WindowInfo,
+    WindowState,
 };
 use crate::lock::InputLock;
 use crate::safety;
 
+pub(crate) mod capture;
+pub(crate) mod find;
+pub(crate) mod frames;
+pub(crate) mod menu;
 pub mod plan;
 mod refs;
 mod run;
@@ -22,12 +26,30 @@ mod tree;
 
 pub use run::{Failure, RunReport, StopReason, Stopped};
 
-use refs::RefTable;
+pub use find::WindowFilter;
+use frames::FrameTable;
+use refs::{format_ref, format_window_id, parse_ref, RefEntry, RefTable};
 use tracked::Tracked;
 use tree::{redacted, render};
 
 /// Most per-app problems listed in a `desktop_windows` result.
 const MAX_WARNINGS: usize = 5;
+
+/// Screenshots are scaled down to this size unless the caller asks for more:
+/// larger images are scaled by some clients, and then a pixel the model names is
+/// not the pixel of this image.
+pub const DEFAULT_IMAGE_SIZE: (u32, u32) = (1280, 896);
+
+/// A screenshot ready to be sent, registered as frame `frame`.
+#[derive(Clone, Debug)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub frame: String,
+    pub width: u32,
+    pub height: u32,
+    pub target: String,
+    pub note: Option<String>,
+}
 
 /// An error returned to the caller as a failed tool result.
 #[derive(Debug, Clone)]
@@ -135,6 +157,44 @@ pub struct WindowRow {
     pub app_id: String,
     pub title: String,
     pub pid: u32,
+    pub state: WindowState,
+}
+
+pub(crate) fn rect_json(r: Rect) -> Value {
+    json!({ "x": r.x, "y": r.y, "width": r.width, "height": r.height })
+}
+
+impl WindowRow {
+    pub(crate) fn from_info<E>(id: u32, win: &WindowInfo<E>, state: WindowState) -> Self {
+        Self {
+            id: format!("w{id}"),
+            app: win.app.name.clone(),
+            app_id: win.app.app_id().to_string(),
+            title: win.title.clone(),
+            pid: win.app.pid,
+            state,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut row = json!({
+            "id": self.id, "app": self.app, "appId": self.app_id,
+            "title": self.title, "pid": self.pid,
+        });
+        if let Some(frame) = self.state.frame {
+            row["x"] = json!(frame.x);
+            row["y"] = json!(frame.y);
+            row["width"] = json!(frame.width);
+            row["height"] = json!(frame.height);
+        }
+        if self.state.focused {
+            row["focused"] = json!(true);
+        }
+        if self.state.minimized {
+            row["minimized"] = json!(true);
+        }
+        row
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,19 +207,7 @@ pub struct WindowsReport {
 
 impl WindowsReport {
     pub fn to_json(&self) -> Value {
-        let windows: Vec<Value> = self
-            .windows
-            .iter()
-            .map(|w| {
-                json!({
-                    "id": w.id,
-                    "app": w.app,
-                    "appId": w.app_id,
-                    "title": w.title,
-                    "pid": w.pid,
-                })
-            })
-            .collect();
+        let windows: Vec<_> = self.windows.iter().map(WindowRow::to_json).collect();
         let mut v = json!({ "windows": windows });
         if self.hidden_apps > 0 {
             v["hiddenApps"] = json!(self.hidden_apps);
@@ -169,6 +217,14 @@ impl WindowsReport {
         }
         v
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ObserveOptions<'a> {
+    pub subtree: Option<&'a str>,
+    pub max_depth: Option<usize>,
+    pub max_nodes: Option<usize>,
+    pub diff: bool,
 }
 
 /// Lines of the most recent observation of a window, for `diff`.
@@ -184,6 +240,7 @@ pub struct Engine<B: Backend> {
     windows: Mutex<WindowRegistry<B::Element>>,
     observed: Mutex<HashMap<u32, Observed>>,
     tracked: Mutex<HashMap<u32, Tracked<B::Element>>>,
+    pub(crate) frames: Mutex<FrameTable>,
     pub(crate) lock: InputLock,
 }
 
@@ -199,17 +256,6 @@ fn parse_window_id(s: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Apps selected by `filter`: exact matches if any, otherwise partial matches.
-fn filter_apps(apps: Vec<AppInfo>, filter: Option<&str>) -> Vec<AppInfo> {
-    let Some(f) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
-        return apps;
-    };
-    if apps.iter().any(|a| a.matches_exact(f)) {
-        return apps.into_iter().filter(|a| a.matches_exact(f)).collect();
-    }
-    apps.into_iter().filter(|a| a.matches_partial(f)).collect()
-}
-
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B, cfg: EngineConfig) -> Self {
         let lock = InputLock::new(cfg.lock_path.clone());
@@ -220,6 +266,7 @@ impl<B: Backend> Engine<B> {
             windows: Mutex::new(WindowRegistry::new()),
             observed: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
+            frames: Mutex::new(FrameTable::default()),
             lock,
         }
     }
@@ -236,50 +283,20 @@ impl<B: Backend> Engine<B> {
 
     /// Lists windows (optionally of one app) and registers their ids.
     pub fn windows(&self, app: Option<&str>) -> Result<WindowsReport, ToolError> {
-        let apps = filter_apps(self.backend.apps()?, app);
-        let (visible, hidden): (Vec<AppInfo>, Vec<AppInfo>) = apps
-            .into_iter()
-            .partition(|a| safety::forbidden_reason(a).is_none());
-        if let Some(f) = app {
-            if visible.is_empty() && !hidden.is_empty() {
-                return Err(ToolError::new(
-                    "forbidden_app",
-                    format!("'{f}': {}", safety::FORBIDDEN_REASON),
-                ));
-            }
-        }
-        let mut report = WindowsReport {
-            hidden_apps: hidden.len(),
-            ..WindowsReport::default()
-        };
-        for a in &visible {
-            match self.backend.windows(a) {
-                Ok(list) => {
-                    let mut reg = self.windows.lock().unwrap();
-                    for w in list {
-                        let title = w.title.clone();
-                        let id = reg.upsert(w);
-                        report.windows.push(WindowRow {
-                            id: format!("w{id}"),
-                            app: a.name.clone(),
-                            app_id: a.app_id().to_string(),
-                            title,
-                            pid: a.pid,
-                        });
-                    }
-                }
-                Err(e) if e.kind == ErrorKind::Permission => return Err(e.into()),
-                Err(e) => report.warnings.push(format!("{}: {}", a.name, e.message)),
-            }
-        }
-        if report.warnings.len() > MAX_WARNINGS {
-            let more = report.warnings.len() - MAX_WARNINGS;
-            report.warnings.truncate(MAX_WARNINGS);
-            report
-                .warnings
-                .push(format!("… and {more} more apps could not be read"));
-        }
-        Ok(report)
+        self.windows_filtered(&WindowFilter {
+            app: app.map(str::to_owned),
+            title: None,
+        })
+    }
+
+    pub(crate) fn window_rows(&self, windows: &[(u32, WindowInfo<B::Element>)]) -> Vec<WindowRow> {
+        let infos: Vec<_> = windows.iter().map(|(_, w)| w).collect();
+        let states = self.backend.window_states(&infos);
+        windows
+            .iter()
+            .zip(states)
+            .map(|((id, win), state)| WindowRow::from_info(*id, win, state))
+            .collect()
     }
 
     /// Looks a window id up, applies the safety policy and checks the window
@@ -331,11 +348,16 @@ impl<B: Backend> Engine<B> {
         &self,
         app: &str,
     ) -> Result<(u32, WindowInfo<B::Element>), ToolError> {
-        let report = self.windows(Some(app))?;
-        match report.windows.as_slice() {
-            [row] => self.resolve_window(&row.id),
+        let filter = WindowFilter {
+            app: Some(app.to_owned()),
+            title: None,
+        };
+        let mut report = WindowsReport::default();
+        match self.scan_windows(&filter, Some(&mut report))?.as_slice() {
+            [(id, _)] => self.resolve_window(&format_window_id(*id)),
             [] => {
                 let mut message = format!("no window found for app '{app}'");
+                report.warnings.truncate(MAX_WARNINGS);
                 if !report.warnings.is_empty() {
                     message.push_str(&format!(" ({})", report.warnings.join("; ")));
                 }
@@ -344,7 +366,9 @@ impl<B: Backend> Engine<B> {
             rows => {
                 let candidates: Vec<String> = rows
                     .iter()
-                    .map(|w| format!("{} \"{}\" ({})", w.id, w.title, w.app))
+                    .map(|(id, w)| {
+                        format!("{} \"{}\" ({})", format_window_id(*id), w.title, w.app.name)
+                    })
                     .collect();
                 Err(ToolError::new(
                     "ambiguous_window",
@@ -358,6 +382,44 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    pub(crate) fn ref_entry(
+        &self,
+        reference: &str,
+    ) -> Result<(u32, RefEntry<B::Element>), ToolError> {
+        let id = parse_ref(reference).ok_or_else(|| {
+            ToolError::new("invalid_ref", format!("{reference:?} is not an element ref; use an eN ref from desktop_observe or desktop_find"))
+        })?;
+        self.refs
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .map(|entry| (id, entry))
+            .ok_or_else(|| {
+                ToolError::new(
+                    "unknown_ref",
+                    format!(
+                        "{} is unknown; observe or find the element again",
+                        format_ref(id)
+                    ),
+                )
+            })
+    }
+
+    pub(crate) fn read_ref(
+        &self,
+        entry: &RefEntry<B::Element>,
+        opts: ReadOpts,
+    ) -> Result<NodeInfo, ToolError> {
+        match self.read_node(&entry.element, opts) {
+            Ok(info) if info.role == entry.role && info.name == entry.name => Ok(info),
+            Ok(_) | Err(BackendError { kind: ErrorKind::Stale, .. }) => Err(ToolError::new(
+                "stale_ref", "the element no longer has the role and name recorded in this ref; observe or find the element again",
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Renders the window's accessibility tree, one node per line.
     pub fn observe(
         &self,
@@ -366,23 +428,61 @@ impl<B: Backend> Engine<B> {
         diff: bool,
     ) -> Result<String, ToolError> {
         let (wid, win) = self.resolve_window(window)?;
-        drop(self.take_tracked(wid));
-        let position = if max_depth.is_none() {
-            self.backend.follow(&win.element)
+        self.observe_window(
+            wid,
+            &win,
+            &ObserveOptions {
+                max_depth,
+                diff,
+                ..ObserveOptions::default()
+            },
+            &|| false,
+        )
+    }
+
+    pub(crate) fn observe_window(
+        &self,
+        wid: u32,
+        win: &WindowInfo<B::Element>,
+        opts: &ObserveOptions<'_>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<String, ToolError> {
+        self.backend.prepare_app(&win.app);
+        let root = opts
+            .subtree
+            .map(|reference| {
+                let (_, entry) = self.ref_entry(reference)?;
+                if entry.window != wid {
+                    return Err(ToolError::new(
+                        "wrong_window",
+                        format!("{reference} belongs to window w{}", entry.window),
+                    ));
+                }
+                self.read_ref(&entry, ReadOpts::IDENTITY)?;
+                Ok(entry.element)
+            })
+            .transpose()?;
+        let max_nodes = opts.max_nodes.unwrap_or(self.cfg.max_nodes);
+        let position = if root.is_none() {
+            drop(self.take_tracked(wid));
+            if opts.max_depth.is_none() {
+                self.backend.follow(&win.element)
+            } else {
+                None
+            }
         } else {
             None
         };
         let collected = self.collect_tree(
-            &win.element,
-            max_depth.unwrap_or(usize::MAX),
-            self.cfg.max_nodes,
-            ReadOpts {
-                value: ValueRead::IfLikely,
-                actions: true,
-                checked: true,
-            },
-            &|| false,
+            root.as_ref().unwrap_or(&win.element),
+            opts.max_depth.unwrap_or(usize::MAX),
+            max_nodes,
+            tree::OBSERVE_READ,
+            should_stop,
         )?;
+        if collected.tree.stopped {
+            return Err(ToolError::new("cancelled", "the observation was cancelled"));
+        }
         let tree = &collected.tree;
         let ref_ids: Vec<u32> = {
             let mut refs = self.refs.lock().unwrap();
@@ -392,17 +492,28 @@ impl<B: Backend> Engine<B> {
                 .collect()
         };
         let rendered = render(tree, &ref_ids);
-        let lines: Vec<(u32, String)> = rendered
-            .iter()
-            .filter_map(|l| l.ref_id.map(|r| (r, l.text.clone())))
-            .collect();
-        let previous = self.observed.lock().unwrap().insert(
-            wid,
-            Observed {
-                lines: lines.clone(),
+        let diff = if root.is_none() {
+            let next = Observed {
+                lines: rendered
+                    .iter()
+                    .filter_map(|l| l.ref_id.map(|r| (r, l.text.clone())))
+                    .collect(),
                 truncated: tree.truncated,
-            },
-        );
+            };
+            let mut observed = self.observed.lock().unwrap();
+            let diff = opts
+                .diff
+                .then(|| {
+                    observed
+                        .get(&wid)
+                        .map(|prev| render_diff(wid, &win.title, prev, &next.lines, next.truncated))
+                })
+                .flatten();
+            observed.insert(wid, next);
+            diff
+        } else {
+            None
+        };
 
         let header = format!(
             "window w{wid} {:?} · app {} ({}) · pid {} · {} nodes",
@@ -413,6 +524,7 @@ impl<B: Backend> Engine<B> {
             tree.nodes.len()
         );
         let truncated = tree.truncated;
+        let no_accessible_content = root.is_none() && collected.no_accessible_content();
         if let Some(position) = position.filter(|_| tree.nodes.len() < self.cfg.snapshot_max_nodes)
         {
             if let Ok(tracked) = Tracked::new(&self.backend, collected, position) {
@@ -420,21 +532,20 @@ impl<B: Backend> Engine<B> {
             }
         }
         let mut out = String::new();
-        if diff {
-            match previous {
-                Some(prev) => {
-                    out.push_str(&render_diff(wid, &win.title, &prev, &lines, truncated));
-                    return Ok(out);
-                }
-                None => {
-                    out.push_str(&header);
-                    out.push_str(" · no previous observation, full tree\n");
-                }
+        if let Some(mut diff) = diff {
+            if no_accessible_content {
+                diff.push_str(tree::NO_ACCESSIBLE_CONTENT);
+                diff.push('\n');
             }
-        } else {
-            out.push_str(&header);
-            out.push('\n');
+            return Ok(diff);
         }
+        out.push_str(&header);
+        if let Some(reference) = opts.subtree {
+            out.push_str(&format!(" · subtree {reference}"));
+        } else if opts.diff {
+            out.push_str(" · no previous observation, full tree");
+        }
+        out.push('\n');
         for l in &rendered {
             for _ in 0..l.depth {
                 out.push_str("  ");
@@ -445,16 +556,14 @@ impl<B: Backend> Engine<B> {
         if truncated {
             out.push_str(&format!(
                 "… truncated at {} nodes or {} s; pass a smaller maxDepth to see a shallower level completely\n",
-                self.cfg.max_nodes,
+                max_nodes,
                 self.cfg.walk_budget.as_secs()
             ));
+        } else if no_accessible_content {
+            out.push_str(tree::NO_ACCESSIBLE_CONTENT);
+            out.push('\n');
         }
         Ok(out)
-    }
-
-    pub fn screenshot(&self, window: &str) -> Result<Screenshot, ToolError> {
-        let (_, win) = self.resolve_window(window)?;
-        self.backend.screenshot(&win).map_err(Into::into)
     }
 }
 

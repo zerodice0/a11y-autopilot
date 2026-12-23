@@ -6,7 +6,12 @@
 //! an accessory app: no Dock icon, never frontmost.
 
 use std::io::{Read, Write};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+
+use crate::keys::Modifiers;
+use core_foundation_sys::base::{CFRelease, CFTypeRef};
+use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetTypeID, CFDataRef};
+use core_foundation_sys::string::CFStringRef;
 
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
@@ -85,6 +90,15 @@ fn make_strip(mtm: MainThreadMarker, screen: &NSScreen) -> Retained<NSPanel> {
 
 /// Shows the banner until stdin is closed. Returns only on failure.
 pub fn run() -> ExitCode {
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new(KEYBOARD_LAYOUT)) {
+        return match write_keyboard_layout() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         println!("error: the banner must run on the main thread");
         return ExitCode::FAILURE;
@@ -124,4 +138,198 @@ pub fn run() -> ExitCode {
     });
     app.run();
     ExitCode::SUCCESS
+}
+
+// Text Input Sources must run on the main thread. The internal banner command
+// already provides a main-thread helper; this mode never creates windows.
+const KEYBOARD_LAYOUT: &str = "--keyboard-layout";
+const LAYERS: [u32; 5] = [0, 2, 8, 10, 1];
+const KEY_CODES: usize = 128;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, key: CFStringRef) -> CFTypeRef;
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const u8,
+        code: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead_state: *mut u32,
+        capacity: usize,
+        length: *mut usize,
+        characters: *mut u16,
+    ) -> i32;
+}
+
+fn write_keyboard_layout() -> std::io::Result<()> {
+    // SAFETY: this branch runs before AppKit on the main thread of the
+    // command. Every source owns a retain and its layout data is borrowed.
+    unsafe {
+        for source in [
+            TISCopyCurrentKeyboardLayoutInputSource as unsafe extern "C" fn() -> CFTypeRef,
+            TISCopyCurrentASCIICapableKeyboardLayoutInputSource,
+        ] {
+            let source = source();
+            if source.is_null() {
+                continue;
+            }
+            let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+            if !data.is_null() && core_foundation_sys::base::CFGetTypeID(data) == CFDataGetTypeID()
+            {
+                let layout = CFDataGetBytePtr(data as CFDataRef);
+                let keyboard = u32::from(LMGetKbdType());
+                let mut table = [0u8; LAYERS.len() * KEY_CODES * 4];
+                for (layer, modifiers) in LAYERS.into_iter().enumerate() {
+                    for code in 0..KEY_CODES {
+                        let mut dead = 0;
+                        let mut len = 0;
+                        let mut units = [0; 4];
+                        let status = UCKeyTranslate(
+                            layout,
+                            code as u16,
+                            0,
+                            modifiers,
+                            keyboard,
+                            0,
+                            &mut dead,
+                            units.len(),
+                            &mut len,
+                            units.as_mut_ptr(),
+                        );
+                        if status == 0 && dead == 0 && len > 0 && len <= units.len() {
+                            let mut decoded = char::decode_utf16(units[..len].iter().copied());
+                            if let (Some(Ok(c)), None) = (decoded.next(), decoded.next()) {
+                                let start = (layer * KEY_CODES + code) * 4;
+                                table[start..start + 4]
+                                    .copy_from_slice(&u32::from(c).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                CFRelease(source);
+                return std::io::stdout().lock().write_all(&table);
+            }
+            CFRelease(source);
+        }
+    }
+    // Neither the active source nor its ASCII-capable layout has key data.
+    Ok(())
+}
+
+pub(super) struct KeyboardLayout {
+    table: [[u32; KEY_CODES]; LAYERS.len()],
+}
+
+impl KeyboardLayout {
+    pub(super) fn read() -> Result<Option<Self>, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot locate the keyboard layout helper: {e}"))?;
+        let out = Command::new(exe)
+            .args([crate::banner::SUBCOMMAND, KEYBOARD_LAYOUT])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot read the active keyboard layout: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "the keyboard layout helper exited with {}",
+                out.status
+            ));
+        }
+        if out.stdout.is_empty() {
+            return Ok(None);
+        }
+        if out.stdout.len() != LAYERS.len() * KEY_CODES * 4 {
+            return Err("the keyboard layout helper returned an incomplete table".into());
+        }
+        let mut table = [[0; KEY_CODES]; LAYERS.len()];
+        for (slot, bytes) in table.iter_mut().flatten().zip(out.stdout.chunks_exact(4)) {
+            *slot = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        Ok(Some(Self { table }))
+    }
+
+    pub(super) fn find(&self, character: char, modifiers: Modifiers) -> Option<(u16, u64)> {
+        let lookup = |layer: usize| {
+            self.table[layer]
+                .iter()
+                .enumerate()
+                .find_map(|(code, &value)| {
+                    // Use the main keyboard, not keypad copies of digits/operators.
+                    let keypad = matches!(code, 65 | 67 | 69 | 71 | 75 | 76 | 78 | 81..=92);
+                    (!keypad && value == u32::from(character)).then_some(code as u16)
+                })
+        };
+        if modifiers.meta {
+            return lookup(4).or_else(|| lookup(0)).map(|code| (code, 0));
+        }
+        if let Some(code) = lookup(0) {
+            return Some((code, 0));
+        }
+        if (modifiers.ctrl || modifiers.alt) && !modifiers.shift {
+            return None;
+        }
+        [
+            (1, 0x0002_0000, !modifiers.ctrl || modifiers.shift),
+            (2, 0x0008_0000, !modifiers.ctrl),
+            (
+                3,
+                0x000a_0000,
+                !modifiers.ctrl || (modifiers.alt && modifiers.shift),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(layer, flags, allowed)| {
+            allowed
+                .then(|| lookup(layer))
+                .flatten()
+                .map(|code| (code, flags))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_layer_and_keypad_do_not_choose_the_wrong_shortcut() {
+        let mut table = [[0; KEY_CODES]; LAYERS.len()];
+        table[0][0] = u32::from('q');
+        table[0][12] = u32::from('a');
+        table[4][0] = u32::from('a');
+        table[0][83] = u32::from('1');
+        table[1][18] = u32::from('1');
+        let layout = KeyboardLayout { table };
+        assert_eq!(
+            layout.find(
+                'a',
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                }
+            ),
+            Some((0, 0))
+        );
+        assert_eq!(layout.find('a', Modifiers::default()), Some((12, 0)));
+        assert_eq!(
+            layout.find('1', Modifiers::default()),
+            Some((18, 0x0002_0000))
+        );
+        assert_eq!(
+            layout.find(
+                '1',
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ),
+            None
+        );
+    }
 }

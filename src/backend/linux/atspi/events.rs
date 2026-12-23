@@ -67,6 +67,7 @@ impl Events {
 
 impl Bus {
     pub fn follow(&self, window: &AtspiRef) -> Option<Position> {
+        self.check_target(window).ok()?;
         if let Some(position) = self.events.existing_position(&window.bus) {
             return position;
         }
@@ -85,6 +86,7 @@ impl Bus {
             stream,
             Arc::clone(&window.bus),
             Arc::clone(&self.events.counter),
+            window.epoch,
         );
         let position = app.position();
         apps.followed.push_back(app);
@@ -96,6 +98,7 @@ impl Bus {
         window: &AtspiRef,
         since: Position,
     ) -> Option<(Vec<Change<AtspiRef>>, Position)> {
+        self.check_target(window).ok()?;
         self.events
             .apps
             .lock()
@@ -214,9 +217,11 @@ impl Followed {
         stream: MessageStream,
         bus: Arc<str>,
         counter: Arc<AtomicU64>,
+        epoch: u64,
     ) -> Self {
         let drain = Arc::new(Mutex::new(Drain {
             stream: Some(stream),
+            epoch,
             waiter: None,
             log: Log::new(next_position(&counter)),
         }));
@@ -274,6 +279,7 @@ impl Followed {
 
 struct Drain {
     stream: Option<MessageStream>,
+    epoch: u64,
     // The caller must not replace the executor task's registered waker with
     // its own. Before the task first polls it has already been scheduled.
     waiter: Option<Waker>,
@@ -290,7 +296,12 @@ impl Drain {
             match Pin::new(&mut *stream).poll_next(&mut cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(message))) => {
-                    if let Some(event) = parse_event(bus, &message) {
+                    if let Some(mut event) = parse_event(bus, &message) {
+                        if let Event::Change(Change::Identity(el) | Change::Children(el)) =
+                            &mut event
+                        {
+                            el.epoch = self.epoch;
+                        }
                         self.log.record(next_position(counter), event);
                     }
                 }
@@ -324,6 +335,7 @@ fn parse_event(bus: &Arc<str>, message: &Message) -> Option<Event> {
         Some(AtspiRef {
             bus: Arc::clone(bus),
             path: header.path()?.as_str().into(),
+            epoch: 0,
         })
     };
     match header.member()?.as_str() {
@@ -507,6 +519,7 @@ mod tests {
             let (_server, client) = serving(|b| b.serve_at("/burst", SignalBurst)).await;
             let bus = Bus {
                 conn: client.clone().into(),
+                epoch: 0,
                 events: Events::default(),
                 action_cache: Default::default(),
             };
@@ -520,6 +533,7 @@ mod tests {
                 MessageStream::from(&client),
                 Arc::clone(&window.bus),
                 Arc::clone(&bus.events.counter),
+                window.epoch,
             );
             let mut since = app.position().unwrap();
             bus.events.apps.lock().unwrap().followed.push_back(app);

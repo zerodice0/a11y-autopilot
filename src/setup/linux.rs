@@ -32,9 +32,9 @@ const PORTAL_STUCK: &str =
     " (the portal may be waiting for an answer to a confirmation prompt, or be stuck; \
      `systemctl --user restart xdg-desktop-portal` starts it afresh)";
 
-pub fn run(command: Command) -> ExitCode {
+pub fn run(command: Command, allow_input: bool) -> ExitCode {
     let outcome = match command {
-        Command::Install => install(),
+        Command::Install => install(allow_input),
         Command::Uninstall => uninstall(),
         Command::Status => status(),
     };
@@ -173,7 +173,8 @@ fn desktop_entry(exe: &str) -> Result<String, String> {
          Comment=MCP server that operates desktop applications through accessibility APIs\n\
          Exec={exec}\n\
          Terminal=false\n\
-         NoDisplay=true\n"
+         NoDisplay=true\n\
+         X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"
     ))
 }
 
@@ -239,7 +240,7 @@ const REFUSED_DESPITE_ENTRY: &str =
     "The portal needs the program named in the Exec line of the entry to exist, and it reads \
      desktop entries only from the data directories of its own environment.";
 
-fn install() -> Result<bool, String> {
+fn install(allow_input: bool) -> Result<bool, String> {
     let exe = current_exe()?;
     let contents = desktop_entry(&exe)?;
     let path = desktop_entry_path()?;
@@ -265,6 +266,23 @@ fn install() -> Result<bool, String> {
         "permission",
         format_args!("screenshots allowed for {APP_ID}"),
     );
+
+    if allow_input {
+        timed(
+            "storing the KDE remote desktop permission",
+            "",
+            permission_store::allow_input(&conn, APP_ID),
+        )?;
+        report(
+            "input",
+            "KDE keyboard and pointer control allowed without asking",
+        );
+    } else {
+        report(
+            "input",
+            "no new grant; approve the desktop prompt on first use",
+        );
+    }
 
     // The portal has the last word on whether it accepts the id.
     let registration = register(&conn);
@@ -321,6 +339,16 @@ fn uninstall() -> Result<bool, String> {
             ),
         );
     }
+    timed(
+        "removing the KDE remote desktop permission",
+        "",
+        permission_store::forget_input(&conn, APP_ID),
+    )?;
+    portal::forget_input_token()?;
+    report(
+        "input",
+        "KDE input permission and local restore token removed",
+    );
     Ok(true)
 }
 
@@ -379,6 +407,18 @@ fn status() -> Result<bool, String> {
     match &access {
         Ok(access) => report("permission", describe_access(access)),
         Err(e) => report("permission", e),
+    }
+    match timed(
+        "reading the KDE remote desktop permission",
+        "",
+        permission_store::input_access(&conn, APP_ID),
+    ) {
+        Ok(Access::Allowed) => report(
+            "input",
+            "KDE keyboard and pointer control allowed without asking",
+        ),
+        Ok(_) => report("input", "not pre-authorized; the desktop may ask the user"),
+        Err(e) => report("input", e),
     }
     let registration = register(&conn);
     report("portal", describe_registration(&registration));

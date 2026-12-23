@@ -11,7 +11,12 @@
 
 use std::ffi::c_void;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use super::banner::KeyboardLayout;
+use crate::backend::takeover::{
+    Button, ClickOpts, DragOpts, StopCheck, TakeoverError, TakeoverErrorKind,
+};
 
 use core_foundation_sys::base::CFRelease;
 
@@ -21,21 +26,21 @@ pub type CgEventRef = *mut c_void;
 type CgEventSourceRef = *mut c_void;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CgPoint {
     pub x: f64,
     pub y: f64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CgSize {
     pub width: f64,
     pub height: f64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CgRect {
     pub origin: CgPoint,
     pub size: CgSize,
@@ -56,19 +61,43 @@ extern "C" {
         position: CgPoint,
         button: u32,
     ) -> CgEventRef;
+    fn CGEventCreateScrollWheelEvent2(
+        source: CgEventSourceRef,
+        units: u32,
+        wheel_count: u32,
+        vertical: i32,
+        horizontal: i32,
+        third: i32,
+    ) -> CgEventRef;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: CgEventSourceRef, seconds: f64);
+    fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        source: CgEventSourceRef,
+        filter: u32,
+        state: u32,
+    );
     fn CGEventKeyboardSetUnicodeString(event: CgEventRef, length: usize, string: *const u16);
     fn CGEventSetFlags(event: CgEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CgEventRef, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: CgEventRef, field: u32, value: f64);
+    fn CGEventSetType(event: CgEventRef, kind: u32);
+    fn CGEventSetTimestamp(event: CgEventRef, timestamp: u64);
+    fn CGEventSetLocation(event: CgEventRef, location: CgPoint);
     fn CGEventGetLocation(event: CgEventRef) -> CgPoint;
     fn CGEventPost(tap: u32, event: CgEventRef);
+    fn CGEventPostToPid(pid: i32, event: CgEventRef);
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGWarpMouseCursorPosition(at: CgPoint) -> i32;
     fn CGGetActiveDisplayList(max: u32, active: *mut u32, count: *mut u32) -> i32;
-    fn CGDisplayBounds(display: u32) -> CgRect;
+    pub(super) fn CGDisplayBounds(display: u32) -> CgRect;
 }
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
+}
+
+extern "C" {
+    fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
 }
 
 /// `kCGEventSourceStatePrivate`.
@@ -77,9 +106,16 @@ const SOURCE_STATE_PRIVATE: i32 = -1;
 const HID_EVENT_TAP: u32 = 0;
 
 const MOUSE_MOVED: u32 = 5;
-const LEFT_MOUSE_DOWN: u32 = 1;
-const LEFT_MOUSE_UP: u32 = 2;
-const LEFT_BUTTON: u32 = 0;
+const FIELD_EVENT_NUMBER: u32 = 0;
+const FIELD_PRESSURE: u32 = 2;
+const FIELD_BUTTON: u32 = 3;
+const FIELD_DELTA_X: u32 = 4;
+const FIELD_DELTA_Y: u32 = 5;
+const FIELD_SUBTYPE: u32 = 7;
+const FIELD_TARGET_PID: u32 = 40;
+const FIELD_WINDOW: u32 = 51;
+const FIELD_WINDOW_UNDER_POINTER: u32 = 91;
+const FIELD_WINDOW_THAT_HANDLES_POINTER: u32 = 92;
 
 /// `kCGMouseEventClickState`.
 const FIELD_CLICK_STATE: u32 = 1;
@@ -107,10 +143,30 @@ const FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 /// Pause between the parts of one click, so that apps see a click and not a jump.
-const CLICK_SETTLE: Duration = Duration::from_millis(20);
+const POINTER_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_HOLD: Duration = Duration::from_millis(30);
-/// Pause between two keys of a typed text.
-const TYPE_PACE: Duration = Duration::from_millis(3);
+const CLICK_GAP: Duration = Duration::from_millis(65);
+const KEY_HOLD: Duration = Duration::from_millis(10);
+const TYPE_PACE: Duration = Duration::from_millis(5);
+const DRAG_TICK: Duration = Duration::from_millis(16);
+const STOP_TICK: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Hid,
+    Window(WindowRoute),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WindowRoute {
+    pub pid: i32,
+    pub number: u32,
+    pub origin: CgPoint,
+    pub set_local: unsafe extern "C" fn(CgEventRef, CgPoint),
+    pub set_field: unsafe extern "C" fn(CgEventRef, u32, i64),
+}
+
+pub(super) type Before<'a> = dyn FnMut(Option<CgPoint>) -> Result<(), TakeoverError> + 'a;
 
 /// Whether this process may post events (it has the Accessibility permission).
 pub fn post_access_granted() -> bool {
@@ -137,6 +193,17 @@ pub fn cursor_position() -> Option<CgPoint> {
         let at = CGEventGetLocation(event);
         CFRelease(event.cast());
         Some(at)
+    }
+}
+
+/// Restores the user's pointer without dispatching an input event.
+pub(super) fn restore_cursor(at: CgPoint) -> Result<(), i32> {
+    // SAFETY: the position was read from Quartz before takeover began.
+    let status = unsafe { CGWarpMouseCursorPosition(at) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(status)
     }
 }
 
@@ -287,126 +354,620 @@ fn modifier_flags(m: Modifiers) -> u64 {
     flags
 }
 
-/// Posts synthetic events. Owns the private event source they come from.
-pub struct Synth {
-    source: CgEventSourceRef,
+/// One owned event. A matching release can be allocated before pressing.
+struct Event(CgEventRef);
+
+impl Event {
+    fn new(raw: CgEventRef, kind: &str) -> Result<Self, TakeoverError> {
+        if raw.is_null() {
+            Err(TakeoverError::failed(format!(
+                "cannot create a {kind} event"
+            )))
+        } else {
+            Ok(Self(raw))
+        }
+    }
+
+    fn flags(&self, flags: u64) {
+        // SAFETY: the event is valid for the call.
+        unsafe { CGEventSetFlags(self.0, flags) }
+    }
+
+    fn field(&self, field: u32, value: i64) {
+        // SAFETY: the event is valid for the call.
+        unsafe { CGEventSetIntegerValueField(self.0, field, value) }
+    }
+
+    fn at(&self, at: CgPoint) {
+        // SAFETY: the event is valid and `at` has Quartz's point ABI.
+        unsafe { CGEventSetLocation(self.0, at) }
+    }
+
+    fn post(&self, route: Route, at: Option<CgPoint>) {
+        self.field(FIELD_SOURCE_USER_DATA, SYNTHETIC_MARK);
+        if let Some(at) = at {
+            self.at(at);
+        }
+        // SAFETY: the event is live and Quartz timestamps use system uptime.
+        unsafe { CGEventSetTimestamp(self.0, clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW)) };
+        // SAFETY: the event remains alive throughout the synchronous post and
+        // the SkyLight functions were resolved with the stated signatures.
+        unsafe {
+            match route {
+                Route::Hid => CGEventPost(HID_EVENT_TAP, self.0),
+                Route::Window(w) => {
+                    (w.set_field)(self.0, FIELD_TARGET_PID, i64::from(w.pid));
+                    if let Some(at) = at {
+                        let local = CgPoint {
+                            x: at.x - w.origin.x,
+                            y: at.y - w.origin.y,
+                        };
+                        (w.set_local)(self.0, local);
+                        for field in [
+                            FIELD_WINDOW,
+                            FIELD_WINDOW_UNDER_POINTER,
+                            FIELD_WINDOW_THAT_HANDLES_POINTER,
+                        ] {
+                            (w.set_field)(self.0, field, i64::from(w.number));
+                        }
+                    }
+                    CGEventPostToPid(w.pid, self.0);
+                }
+            }
+        }
+    }
 }
 
-// SAFETY: an event source is a plain CF object used by one thread at a time;
-// a `Synth` is only ever used through `&mut` by the run that owns it.
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: balances the create call.
+        unsafe { CFRelease(self.0.cast()) }
+    }
+}
+
+/// Releases pressed input even if a later event cannot be created or sent.
+/// The release uses the same route and, for drags, the last dispatched point.
+struct Held {
+    release: Event,
+    route: Route,
+    at: Option<CgPoint>,
+}
+
+impl Held {
+    fn press(down: Event, release: Event, route: Route, at: Option<CgPoint>) -> Self {
+        down.post(route, at);
+        Self { release, route, at }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release.post(self.route, self.at);
+    }
+}
+
+/// Held extras are released in reverse order (including during unwinding).
+struct HeldKeys(Vec<Held>);
+
+impl Drop for HeldKeys {
+    fn drop(&mut self) {
+        while self.0.pop().is_some() {}
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mouse {
+    button: Button,
+    flags: u64,
+    state: u8,
+    number: i64,
+}
+
+impl Mouse {
+    fn kinds(self) -> (u32, u32, u32, u32) {
+        match self.button {
+            Button::Left => (0, 1, 2, 6),
+            Button::Right => (1, 3, 4, 7),
+            Button::Middle => (2, 25, 26, 27),
+        }
+    }
+}
+
+pub(super) fn check_stop(stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+    if stop() {
+        Err(TakeoverError::new(
+            TakeoverErrorKind::Stopped,
+            "input stopped",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn pace(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+    let until = Instant::now() + duration;
+    loop {
+        check_stop(stop)?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(left.min(STOP_TICK));
+    }
+}
+
+fn click_states(count: u8) -> Result<std::ops::RangeInclusive<u8>, TakeoverError> {
+    if !(1..=3).contains(&count) {
+        return Err(TakeoverError::failed("click count must be between 1 and 3"));
+    }
+    Ok(1..=count)
+}
+
+/// At most 40 wheel events. The signed Quartz axes point left and up.
+fn wheel_steps(dx: f64, dy: f64) -> Result<impl Iterator<Item = (i32, i32)>, TakeoverError> {
+    let axis = |delta: f64| {
+        if !delta.is_finite() || delta.abs() > f64::from(i32::MAX) {
+            return Err(TakeoverError::failed(
+                "scroll delta is outside the Quartz pixel range",
+            ));
+        }
+        let magnitude = if delta == 0.0 {
+            0.0
+        } else {
+            delta.abs().round().max(1.0)
+        };
+        Ok(-(magnitude.copysign(delta) as i32))
+    };
+    let (x, y) = (axis(dx)?, axis(dy)?);
+    let count = x.unsigned_abs().max(y.unsigned_abs()).div_ceil(30).min(40);
+    let share =
+        move |total: i32, n: u32| (i64::from(total) * i64::from(n) / i64::from(count)) as i32;
+    Ok((0..count).map(move |i| (share(x, i + 1) - share(x, i), share(y, i + 1) - share(y, i))))
+}
+
+fn interpolate(from: CgPoint, to: CgPoint, step: u32, steps: u32) -> CgPoint {
+    if step == steps {
+        return to;
+    }
+    let t = f64::from(step) / f64::from(steps);
+    CgPoint {
+        x: from.x + (to.x - from.x) * t,
+        y: from.y + (to.y - from.y) * t,
+    }
+}
+
+fn mapped_key(
+    key: Key,
+    modifiers: Modifiers,
+    layout: Option<&KeyboardLayout>,
+) -> Option<(u16, u64)> {
+    let flags = modifier_flags(modifiers);
+    if let (Key::Char(c), Some(layout)) = (key, layout) {
+        if let Some((code, extra)) = layout.find(c, modifiers) {
+            return Some((code, flags | extra));
+        }
+    }
+    keycode(key).map(|(code, extra)| (code, flags | extra))
+}
+
+struct Source(CgEventSourceRef);
+
+impl Source {
+    fn new(state: i32) -> Result<Self, String> {
+        // SAFETY: all source states here are documented Quartz constants.
+        let source = unsafe { CGEventSourceCreate(state) };
+        if source.is_null() {
+            return Err("cannot create an event source for synthetic input".into());
+        }
+        // SAFETY: the source is valid. Let local mouse and keyboard events
+        // pass while our events are posted, so the user can stop the run.
+        unsafe {
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            for state in [0, 1] {
+                CGEventSourceSetLocalEventsFilterDuringSuppressionState(source, 7, state);
+            }
+        }
+        Ok(Self(source))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // SAFETY: balances the create call.
+        unsafe { CFRelease(self.0.cast()) };
+    }
+}
+
+/// Posts synthetic events from a private source.
+pub struct Synth {
+    source: Source,
+}
+
+// SAFETY: the CF source stays alive in Synth and is only used on the input
+// session's owning thread.
 unsafe impl Send for Synth {}
 
 impl Synth {
-    pub fn new() -> Result<Synth, String> {
-        // SAFETY: plain call; a null result is handled.
-        let source = unsafe { CGEventSourceCreate(SOURCE_STATE_PRIVATE) };
-        if source.is_null() {
-            return Err("cannot create an event source for synthetic input".to_string());
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            source: Source::new(SOURCE_STATE_PRIVATE)?,
+        })
+    }
+
+    fn mouse(
+        &self,
+        kind: u32,
+        at: CgPoint,
+        mouse: Mouse,
+        source: CgEventSourceRef,
+    ) -> Result<Event, TakeoverError> {
+        let button = mouse.kinds().0;
+        // SAFETY: the event source is kept alive by this Synth.
+        let event = Event::new(
+            unsafe { CGEventCreateMouseEvent(source, kind, at, button) },
+            "pointer",
+        )?;
+        event.flags(mouse.flags);
+        event.field(FIELD_EVENT_NUMBER, mouse.number);
+        event.field(FIELD_CLICK_STATE, i64::from(mouse.state));
+        event.field(FIELD_BUTTON, i64::from(button));
+        if kind == mouse.kinds().1 || kind == mouse.kinds().3 {
+            // SAFETY: the live mouse event accepts pressure in [0,1].
+            unsafe { CGEventSetDoubleValueField(event.0, FIELD_PRESSURE, 1.0) };
         }
-        Ok(Synth { source })
-    }
-
-    /// Marks an event as this server's, posts it and releases it.
-    ///
-    /// # Safety
-    /// `event` must be a valid event that the caller owns.
-    unsafe fn post(&self, event: CgEventRef) {
-        CGEventSetIntegerValueField(event, FIELD_SOURCE_USER_DATA, SYNTHETIC_MARK);
-        CGEventPost(HID_EVENT_TAP, event);
-        CFRelease(event.cast());
-    }
-
-    fn mouse(&self, kind: u32, at: CgPoint) -> Result<CgEventRef, String> {
-        // SAFETY: valid source; a null result is handled.
-        let event = unsafe { CGEventCreateMouseEvent(self.source, kind, at, LEFT_BUTTON) };
-        if event.is_null() {
-            Err("cannot create a pointer event".to_string())
-        } else {
-            Ok(event)
-        }
-    }
-
-    /// Moves the pointer.
-    pub fn move_to(&self, at: CgPoint) -> Result<(), String> {
-        let event = self.mouse(MOUSE_MOVED, at)?;
-        // SAFETY: the event is valid and owned here.
-        unsafe { self.post(event) };
-        Ok(())
-    }
-
-    /// Moves the pointer to `at` and clicks the left button once.
-    pub fn click(&self, at: CgPoint) -> Result<(), String> {
-        self.move_to(at)?;
-        thread::sleep(CLICK_SETTLE);
-        for (kind, pause) in [(LEFT_MOUSE_DOWN, CLICK_HOLD), (LEFT_MOUSE_UP, CLICK_SETTLE)] {
-            let event = self.mouse(kind, at)?;
-            // SAFETY: the event is valid and owned here.
-            unsafe {
-                CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, 1);
-                self.post(event);
-            }
-            thread::sleep(pause);
-        }
-        Ok(())
-    }
-
-    fn key_event(&self, code: u16, down: bool, flags: u64) -> Result<CgEventRef, String> {
-        // SAFETY: valid source; a null result is handled.
-        let event = unsafe { CGEventCreateKeyboardEvent(self.source, code, down) };
-        if event.is_null() {
-            return Err("cannot create a keyboard event".to_string());
-        }
-        // SAFETY: the event is valid.
-        unsafe { CGEventSetFlags(event, flags) };
         Ok(event)
     }
 
-    /// Presses a key combination: the modifiers ride on the flags of the key's
-    /// down and up events.
-    pub fn press(&self, combo: &KeyCombo) -> Result<(), String> {
-        let (code, extra) = keycode(combo.key)
-            .ok_or_else(|| format!("the key {} has no key code on this platform", combo.key))?;
-        let flags = modifier_flags(combo.modifiers) | extra;
-        for down in [true, false] {
-            let event = self.key_event(code, down, flags)?;
-            // SAFETY: the event is valid and owned here.
-            unsafe { self.post(event) };
-            thread::sleep(Duration::from_millis(10));
+    pub(super) fn move_to(&self, route: Route, at: CgPoint) -> Result<(), TakeoverError> {
+        let mouse = Mouse {
+            button: Button::Left,
+            flags: 0,
+            state: 0,
+            number: 0,
+        };
+        let event = self.mouse(MOUSE_MOVED, at, mouse, self.source.0)?;
+        if matches!(route, Route::Window(_)) {
+            event.field(FIELD_SUBTYPE, 3);
         }
+        event.post(route, Some(at));
         Ok(())
     }
 
-    /// Types one character: as Return or Tab for those, otherwise as a key event
-    /// that carries the character itself, which works for any layout and script.
-    fn type_char(&self, c: char) -> Result<(), String> {
-        match c {
-            '\n' => return self.press(&KeyCombo::parse("return").expect("return is a key")),
-            '\t' => return self.press(&KeyCombo::parse("tab").expect("tab is a key")),
-            _ => {}
-        }
-        let mut buffer = [0u16; 2];
-        let units = c.encode_utf16(&mut buffer);
-        for down in [true, false] {
-            let event = self.key_event(0, down, 0)?;
-            // SAFETY: the event is valid and owned here; `units` outlives the call.
-            unsafe {
-                CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
-                self.post(event);
+    fn button_press(
+        &self,
+        route: Route,
+        at: CgPoint,
+        mouse: Mouse,
+        source: CgEventSourceRef,
+    ) -> Result<Held, TakeoverError> {
+        let (_, down, up, _) = mouse.kinds();
+        let down = self.mouse(down, at, mouse, source)?;
+        let up = self.mouse(up, at, mouse, source)?;
+        if matches!(route, Route::Window(_)) {
+            for event in [&down, &up] {
+                event.field(FIELD_SUBTYPE, 3);
             }
         }
-        thread::sleep(TYPE_PACE);
+        Ok(Held::press(down, up, route, Some(at)))
+    }
+
+    /// AppKit's process-local activation, followed if needed by a press outside
+    /// the target window. These events do not activate it in WindowServer.
+    pub(super) fn set_application_active(
+        &self,
+        w: WindowRoute,
+        context: u32,
+        active: bool,
+    ) -> Result<(), TakeoverError> {
+        // SAFETY: the private source stays alive.
+        let event = Event::new(unsafe { CGEventCreate(self.source.0) }, "window activation")?;
+        // SAFETY: type 13 is AppKitDefined and each field is for that event.
+        unsafe {
+            CGEventSetType(event.0, 13);
+            (w.set_field)(event.0, FIELD_WINDOW, i64::from(w.number));
+            (w.set_field)(event.0, 52, i64::from(context));
+            (w.set_field)(event.0, 83, if active { 1 } else { 2 });
+        }
+        event.flags(0xc0000);
+        event.post(Route::Window(w), None);
         Ok(())
     }
 
-    pub fn type_text(&self, text: &str) -> Result<(), String> {
-        text.chars().try_for_each(|c| self.type_char(c))
+    pub(super) fn make_key(&self, w: WindowRoute, context: u32) -> Result<(), TakeoverError> {
+        let route = Route::Window(w);
+        let at = CgPoint {
+            x: w.origin.x - 1.0,
+            y: w.origin.y - 1.0,
+        };
+        let mouse = Mouse {
+            button: Button::Left,
+            flags: 0,
+            state: 1,
+            number: 1,
+        };
+        let down = self.mouse(1, at, mouse, self.source.0)?;
+        let up = self.mouse(2, at, Mouse { number: 2, ..mouse }, self.source.0)?;
+        for event in [&down, &up] {
+            event.field(FIELD_SUBTYPE, 3);
+            // SAFETY: both events are live and use the sender's window context.
+            unsafe { (w.set_field)(event.0, 52, i64::from(context)) };
+        }
+        drop(Held::press(down, up, route, Some(at)));
+        Ok(())
+    }
+
+    pub(super) fn click(
+        &self,
+        route: Route,
+        at: CgPoint,
+        opts: &ClickOpts,
+        stop: &mut StopCheck<'_>,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        let counts = click_states(opts.count)?;
+        if opts.count > 1 && !opts.hold.is_zero() {
+            return Err(TakeoverError::failed(
+                "a hold cannot be combined with multiple clicks",
+            ));
+        }
+        check_stop(stop)?;
+        let _keys = self.hold_keys(route, &opts.keys, opts.modifiers, stop, before)?;
+        before(Some(at))?;
+        self.move_to(route, at)?;
+        pace(POINTER_SETTLE, stop)?;
+        for state in counts {
+            before(Some(at))?;
+            let mouse = Mouse {
+                button: opts.button,
+                flags: modifier_flags(opts.modifiers),
+                state,
+                number: i64::from(state),
+            };
+            let held = self.button_press(route, at, mouse, self.source.0)?;
+            pace(opts.hold.max(CLICK_HOLD), stop)?;
+            drop(held);
+            pace(
+                if state == opts.count {
+                    POINTER_SETTLE
+                } else {
+                    CLICK_GAP
+                },
+                stop,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drag(
+        &self,
+        route: Route,
+        path: &[(f64, f64)],
+        opts: &DragOpts,
+        stop: &mut StopCheck<'_>,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        let [first, rest @ ..] = path else {
+            return Err(TakeoverError::failed("a drag requires at least two points"));
+        };
+        if rest.is_empty() {
+            return Err(TakeoverError::failed("a drag requires at least two points"));
+        }
+        let point = |&(x, y): &(f64, f64)| CgPoint { x, y };
+        let distance = |a: CgPoint, b: CgPoint| (b.x - a.x).hypot(b.y - a.y);
+        let length: f64 = path
+            .windows(2)
+            .map(|p| distance(point(&p[0]), point(&p[1])))
+            .sum();
+        let duration = if opts.duration.is_zero() {
+            Duration::from_secs_f64((length / 900.0).clamp(0.10, 1.0))
+        } else {
+            opts.duration
+        };
+        let first = point(first);
+        // A HID drag needs combined-session state to keep the button down.
+        let drag_source = matches!(route, Route::Hid)
+            .then(|| Source::new(0))
+            .transpose()
+            .map_err(TakeoverError::failed)?;
+        let route_source = drag_source.as_ref().unwrap_or(&self.source).0;
+        let mouse = Mouse {
+            button: opts.button,
+            flags: modifier_flags(opts.modifiers),
+            state: 1,
+            number: 1,
+        };
+        check_stop(stop)?;
+        let _keys = self.hold_keys(route, &opts.keys, opts.modifiers, stop, before)?;
+        before(Some(first))?;
+        self.move_to(route, first)?;
+        pace(POINTER_SETTLE, stop)?;
+        before(Some(first))?;
+        let mut held = self.button_press(route, first, mouse, route_source)?;
+        pace(CLICK_HOLD, stop)?;
+        let mut from = first;
+        let mut last = first;
+        let mut primed = false;
+        for to in rest.iter().map(point) {
+            let span = distance(from, to);
+            if span == 0.0 {
+                continue;
+            }
+            let segment = duration.mul_f64(span / length);
+            let steps = (segment.as_secs_f64() / DRAG_TICK.as_secs_f64())
+                .ceil()
+                .max(1.0) as u32;
+            let interval = segment / steps;
+            let mut move_button = |at: CgPoint| -> Result<(), TakeoverError> {
+                before(Some(at))?;
+                let event = self.mouse(mouse.kinds().3, at, mouse, route_source)?;
+                event.field(FIELD_DELTA_X, (at.x - last.x).round() as i64);
+                event.field(FIELD_DELTA_Y, (at.y - last.y).round() as i64);
+                if matches!(route, Route::Window(_)) {
+                    event.field(FIELD_SUBTYPE, 3);
+                }
+                event.post(route, Some(at));
+                held.at = Some(at);
+                last = at;
+                Ok(())
+            };
+            if !primed && span / f64::from(steps) > 2.0 {
+                let scale = 2.0 / span;
+                move_button(CgPoint {
+                    x: from.x + scale * (to.x - from.x),
+                    y: from.y + scale * (to.y - from.y),
+                })?;
+            }
+            primed = true;
+            for step in 1..=steps {
+                pace(interval, stop)?;
+                move_button(interpolate(from, to, step, steps))?;
+            }
+            from = to;
+        }
+        drop(held);
+        pace(POINTER_SETTLE, stop)
+    }
+
+    pub(super) fn scroll(
+        &self,
+        route: Route,
+        at: CgPoint,
+        dx: f64,
+        dy: f64,
+        modifiers: Modifiers,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        let steps = wheel_steps(dx, dy)?;
+        before(Some(at))?;
+        self.move_to(route, at)?;
+        thread::sleep(POINTER_SETTLE);
+        for (x, y) in steps {
+            before(Some(at))?;
+            if matches!(route, Route::Hid)
+                && !cursor_position().is_some_and(|cursor| {
+                    (cursor.x - at.x).abs() <= 2.0 && (cursor.y - at.y).abs() <= 2.0
+                })
+            {
+                return Err(TakeoverError::new(
+                    TakeoverErrorKind::FocusLost,
+                    "the pointer left the scroll point; no further wheel events were sent",
+                ));
+            }
+            // SAFETY: the source is valid, unit 0 is pixels, and both axes
+            // are supplied in Quartz order (vertical first).
+            let raw = unsafe { CGEventCreateScrollWheelEvent2(self.source.0, 0, 2, y, x, 0) };
+            let event = Event::new(raw, "scroll wheel")?;
+            event.flags(modifier_flags(modifiers));
+            event.post(route, Some(at));
+            thread::sleep(DRAG_TICK);
+        }
+        Ok(())
+    }
+
+    fn key_event(&self, code: u16, down: bool, flags: u64) -> Result<Event, TakeoverError> {
+        // SAFETY: the private event source is kept alive by `Synth`.
+        let event = Event::new(
+            unsafe { CGEventCreateKeyboardEvent(self.source.0, code, down) },
+            "keyboard",
+        )?;
+        event.flags(flags);
+        Ok(event)
+    }
+
+    fn key_pair(&self, code: u16, flags: u64) -> Result<(Event, Event), TakeoverError> {
+        Ok((
+            self.key_event(code, true, flags)?,
+            self.key_event(code, false, flags)?,
+        ))
+    }
+
+    fn hold_keys(
+        &self,
+        route: Route,
+        keys: &[Key],
+        modifiers: Modifiers,
+        stop: &mut StopCheck<'_>,
+        before: &mut Before<'_>,
+    ) -> Result<HeldKeys, TakeoverError> {
+        let mut held = HeldKeys(Vec::new());
+        if keys.is_empty() {
+            return Ok(held);
+        }
+        let layout = read_layout(keys.iter().copied())?;
+        let mut pairs = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let (code, flags) = mapped_key(key, modifiers, layout.as_ref())
+                .ok_or_else(|| TakeoverError::failed(format!("no key code for {key}")))?;
+            pairs.push(self.key_pair(code, flags)?);
+        }
+        held.0.reserve_exact(pairs.len());
+        for (down, up) in pairs {
+            check_stop(stop)?;
+            before(None)?;
+            held.0.push(Held::press(down, up, route, None));
+        }
+        Ok(held)
+    }
+
+    pub(super) fn press(
+        &self,
+        route: Route,
+        combo: &KeyCombo,
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        let layout = read_layout(std::iter::once(combo.key))?;
+        let (code, flags) = mapped_key(combo.key, combo.modifiers, layout.as_ref())
+            .ok_or_else(|| TakeoverError::failed(format!("no key code for {}", combo.key)))?;
+        let (down, up) = self.key_pair(code, flags)?;
+        check_stop(stop)?;
+        before(None)?;
+        let held = Held::press(down, up, route, None);
+        pace(hold.max(KEY_HOLD), stop)?;
+        drop(held);
+        pace(TYPE_PACE, stop)
+    }
+
+    pub(super) fn type_text(
+        &self,
+        route: Route,
+        text: &str,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        for character in text.chars() {
+            let (code, unicode) = match character {
+                '\r' | '\n' => (36, false),
+                '\t' => (48, false),
+                ' ' => (49, true),
+                _ => (0, true),
+            };
+            let (down, up) = self.key_pair(code, 0)?;
+            if unicode {
+                let mut buffer = [0u16; 2];
+                let units = character.encode_utf16(&mut buffer);
+                for event in [&down, &up] {
+                    // SAFETY: both events and initialized UTF-16 units are live.
+                    unsafe {
+                        CGEventKeyboardSetUnicodeString(event.0, units.len(), units.as_ptr())
+                    };
+                }
+            }
+            before(None)?;
+            let held = Held::press(down, up, route, None);
+            thread::sleep(TYPE_PACE);
+            drop(held);
+            thread::sleep(TYPE_PACE);
+        }
+        Ok(())
     }
 }
 
-impl Drop for Synth {
-    fn drop(&mut self) {
-        // SAFETY: balances the create call; the source is not used afterwards.
-        unsafe { CFRelease(self.source.cast()) };
+fn read_layout(keys: impl Iterator<Item = Key>) -> Result<Option<KeyboardLayout>, TakeoverError> {
+    if keys.into_iter().any(|key| matches!(key, Key::Char(_))) {
+        KeyboardLayout::read().map_err(TakeoverError::failed)
+    } else {
+        Ok(None)
     }
 }
 
@@ -506,23 +1067,51 @@ mod tests {
     }
 
     #[test]
+    fn double_and_triple_click_keep_the_same_state_on_each_press_and_release() {
+        assert_eq!(click_states(1).unwrap().collect::<Vec<_>>(), [1]);
+        assert_eq!(click_states(3).unwrap().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(click_states(0).is_err());
+        assert!(click_states(4).is_err());
+    }
+
+    #[test]
+    fn wheel_steps_keep_both_axes_and_never_lose_small_deltas() {
+        let steps: Vec<_> = wheel_steps(0.3, -121.0).unwrap().collect();
+        assert_eq!(steps, [(0, 24), (0, 24), (0, 24), (0, 24), (-1, 25)]);
+        let large: Vec<_> = wheel_steps(0.0, 10_001.0).unwrap().collect();
+        assert_eq!(large.len(), 40);
+        assert_eq!(large.iter().map(|&(_, y)| y).sum::<i32>(), -10_001);
+        assert!(wheel_steps(f64::INFINITY, 0.0).is_err());
+    }
+
+    #[test]
+    fn interpolation_does_not_skip_waypoints_or_round_off_the_release() {
+        let start = CgPoint { x: -5.0, y: 4.0 };
+        let corner = CgPoint { x: 5.0, y: 4.0 };
+        let end = CgPoint { x: 5.0, y: 13.0 };
+        assert_eq!(interpolate(start, corner, 1, 2), CgPoint { x: 0.0, y: 4.0 });
+        assert_eq!(interpolate(start, corner, 2, 2), corner);
+        assert_eq!(interpolate(corner, end, 1, 2), CgPoint { x: 5.0, y: 8.5 });
+        assert_eq!(interpolate(corner, end, 2, 2), end);
+    }
+
+    #[test]
     fn events_can_be_built_and_carry_the_mark_without_being_posted() {
         let synth = Synth::new().expect("an event source");
         let event = synth.key_event(0, true, FLAG_COMMAND).expect("a key event");
         // SAFETY: the event is valid and owned here; it is released, never posted.
         unsafe {
-            CGEventSetIntegerValueField(event, FIELD_SOURCE_USER_DATA, SYNTHETIC_MARK);
+            CGEventSetIntegerValueField(event.0, FIELD_SOURCE_USER_DATA, SYNTHETIC_MARK);
             #[link(name = "ApplicationServices", kind = "framework")]
             extern "C" {
                 fn CGEventGetIntegerValueField(event: CgEventRef, field: u32) -> i64;
                 fn CGEventGetFlags(event: CgEventRef) -> u64;
             }
             assert_eq!(
-                CGEventGetIntegerValueField(event, FIELD_SOURCE_USER_DATA),
+                CGEventGetIntegerValueField(event.0, FIELD_SOURCE_USER_DATA),
                 SYNTHETIC_MARK
             );
-            assert_eq!(CGEventGetFlags(event) & FLAG_COMMAND, FLAG_COMMAND);
-            CFRelease(event.cast());
+            assert_eq!(CGEventGetFlags(event.0) & FLAG_COMMAND, FLAG_COMMAND);
         }
     }
 }

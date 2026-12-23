@@ -9,6 +9,7 @@ use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
+use core_foundation::url::CFURL;
 use core_foundation_sys::array::CFArrayRef;
 use core_foundation_sys::base::{
     CFEqual, CFGetTypeID, CFHash, CFIndex, CFRelease, CFRetain, CFTypeID, CFTypeRef,
@@ -63,6 +64,8 @@ extern "C" {
         attribute: CFStringRef,
         count: *mut CFIndex,
     ) -> AxError;
+    fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementCopyAttributeNames(element: CFTypeRef, names: *mut CFArrayRef) -> AxError;
     fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFArrayRef) -> AxError;
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> AxError;
     fn AXUIElementSetAttributeValue(
@@ -200,17 +203,13 @@ impl AxElement {
         }
         // SAFETY: owned array returned by the Copy function.
         let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
-        Ok(values
+        let mut result: Vec<_> = values
             .iter()
-            .map(|item| {
-                let v: CFType = (*item).clone();
-                if is_ax_error_value(&v) {
-                    None
-                } else {
-                    Some(v)
-                }
-            })
-            .collect())
+            .take(names.len())
+            .map(|item| (!is_ax_error_value(&item)).then(|| (*item).clone()))
+            .collect();
+        result.resize_with(names.len(), || None);
+        Ok(result)
     }
 
     /// Up to `limit` elements of a list attribute such as `AXChildren`, plus the
@@ -265,8 +264,7 @@ impl AxElement {
         let items: Vec<AxElement> = values
             .iter()
             .take(limit)
-            // SAFETY: array items are valid CF objects borrowed from the array.
-            .map(|item| unsafe { AxElement::from_borrowed(item.as_CFTypeRef()) })
+            .filter_map(|item| Self::from_cf(&item))
             .collect();
         if fetched <= limit {
             return Ok((items, fetched));
@@ -286,18 +284,9 @@ impl AxElement {
     /// The frame of the element in global screen points (x, y, width, height), or
     /// `None` when it has no position or size.
     pub fn frame(&self) -> Result<Option<(f64, f64, f64, f64)>, AxError> {
-        let v = self.attributes(&["AXPosition", "AXSize"])?;
-        let pair =
-            |value: &Option<CFType>, kind| value.as_ref().and_then(|cf| ax_value_pair(cf, kind));
-        Ok(
-            match (
-                pair(&v[0], AX_VALUE_TYPE_CG_POINT),
-                pair(&v[1], AX_VALUE_TYPE_CG_SIZE),
-            ) {
-                (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
-                _ => None,
-            },
-        )
+        Ok(frame_from_attributes(
+            &self.attributes(&["AXPosition", "AXSize"])?,
+        ))
     }
 
     /// The deepest element at a screen position. Ask the system-wide element
@@ -313,12 +302,16 @@ impl AxElement {
         }
     }
 
+    /// Retains a CF value if it holds an AX element.
+    pub fn from_cf(cf: &CFType) -> Option<Self> {
+        let raw = cf.as_CFTypeRef();
+        // SAFETY: valid CF object. The new reference is retained before `cf` drops.
+        unsafe { (CFGetTypeID(raw) == AXUIElementGetTypeID()).then(|| Self::from_borrowed(raw)) }
+    }
+
     /// Reads a single element valued attribute (e.g. `AXFocusedApplication`).
     pub fn element_attribute(&self, name: &str) -> Result<Option<AxElement>, AxError> {
-        Ok(self.attribute(name)?.map(|cf| {
-            // SAFETY: the attribute holds a CF object that outlives `cf`; retain it.
-            unsafe { AxElement::from_borrowed(cf.as_CFTypeRef()) }
-        }))
+        Ok(self.attribute(name)?.as_ref().and_then(Self::from_cf))
     }
 
     /// Like [`element_attribute`](Self::element_attribute), but an element that
@@ -332,17 +325,31 @@ impl AxElement {
         let err =
             unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut out) };
         match err {
-            // SAFETY: the Copy function returned an owned reference.
-            0 if !out.is_null() => Ok(Some(AxElement(out))),
+            0 if !out.is_null() => {
+                // SAFETY: the Copy function returned an owned CF reference.
+                let value = unsafe { CFType::wrap_under_create_rule(out) };
+                Ok(Self::from_cf(&value))
+            }
             0 | AX_ERROR_NO_VALUE => Ok(None),
             e => Err(e),
         }
     }
 
+    pub fn attribute_names(&self) -> Result<Vec<String>, AxError> {
+        self.copy_names(AXUIElementCopyAttributeNames)
+    }
+
     pub fn action_names(&self) -> Result<Vec<String>, AxError> {
+        self.copy_names(AXUIElementCopyActionNames)
+    }
+
+    fn copy_names(
+        &self,
+        copy: unsafe extern "C" fn(CFTypeRef, *mut CFArrayRef) -> AxError,
+    ) -> Result<Vec<String>, AxError> {
         let mut out: CFArrayRef = ptr::null();
-        // SAFETY: valid element and out pointer.
-        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut out) };
+        // SAFETY: both copy functions take a valid element and an out pointer.
+        let err = unsafe { copy(self.0, &mut out) };
         if err != 0 {
             return Err(err);
         }
@@ -418,6 +425,12 @@ impl std::fmt::Debug for AxElement {
     }
 }
 
+pub fn frame_from_attributes(values: &[Option<CFType>]) -> Option<(f64, f64, f64, f64)> {
+    let (x, y) = ax_value_pair(values.first()?.as_ref()?, AX_VALUE_TYPE_CG_POINT)?;
+    let (width, height) = ax_value_pair(values.get(1)?.as_ref()?, AX_VALUE_TYPE_CG_SIZE)?;
+    Some((x, y, width, height))
+}
+
 /// The two numbers of an `AXValue` that holds a point or a size.
 fn ax_value_pair(v: &CFType, kind: u32) -> Option<(f64, f64)> {
     // SAFETY: type queries on a valid CF object; the out buffer has room for two doubles,
@@ -468,13 +481,47 @@ pub fn text(v: &Option<CFType>) -> Option<String> {
     }
 }
 
+#[repr(C)]
+struct CfRange {
+    location: isize,
+    length: isize,
+}
+
+/// Display text for attributes that are not accessibility elements.
+pub fn attribute_text(v: &CFType) -> Option<String> {
+    if let Some(scalar) = scalar(v) {
+        return Some(match scalar {
+            Scalar::Text(s) => s,
+            Scalar::Number(n) => n.to_string(),
+            Scalar::Bool(b) => b.to_string(),
+        });
+    }
+    if let Some(url) = v.downcast::<CFURL>() {
+        return Some(url.get_string().to_string());
+    }
+    let raw = v.as_CFTypeRef();
+    // SAFETY: a valid CF object and an output buffer matching CFRange's layout.
+    unsafe {
+        if CFGetTypeID(raw) == AXValueGetTypeID() && AXValueGetType(raw) == AX_VALUE_TYPE_CF_RANGE {
+            let mut range = CfRange {
+                location: 0,
+                length: 0,
+            };
+            if AXValueGetValue(
+                raw,
+                AX_VALUE_TYPE_CF_RANGE,
+                (&mut range as *mut CfRange).cast(),
+            ) != 0
+            {
+                return Some(format!("{}+{}", range.location, range.length));
+            }
+        }
+    }
+    None
+}
+
 /// An `AXValue` holding a `CFRange` (UTF-16 units), as `AXSelectedTextRange` takes.
 pub fn range_value(location: isize, length: isize) -> Option<CFType> {
-    #[repr(C)]
-    struct CfRange {
-        location: isize,
-        length: isize,
-    }
     let range = CfRange { location, length };
     // SAFETY: `range` matches the layout of CFRange; the result is an owned AXValue.
     let raw = unsafe { AXValueCreate(AX_VALUE_TYPE_CF_RANGE, (&range as *const CfRange).cast()) };

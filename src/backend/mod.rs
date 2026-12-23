@@ -8,6 +8,9 @@
 
 use std::fmt::{self, Debug};
 use std::hash::Hash;
+use std::ops::Range;
+
+use crate::image::Pixels;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -19,7 +22,10 @@ pub mod x11_logic;
 #[cfg(test)]
 pub mod fake;
 
-pub use takeover::{Rect, Takeover, TakeoverError, TakeoverErrorKind};
+pub use takeover::{
+    Button, ClickOpts, DragOpts, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
+    TakeoverErrorKind,
+};
 
 #[cfg(target_os = "linux")]
 pub type PlatformBackend = linux::LinuxBackend;
@@ -262,11 +268,120 @@ pub enum ValueArg {
     Bool(bool),
 }
 
-/// An encoded PNG plus an optional remark (e.g. the window crop was not possible).
+/// A monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayInfo {
+    /// Stable for as long as the monitor stays connected, e.g. `1` or `DP-1`.
+    pub id: String,
+    pub name: String,
+    /// In screen points (see [`Rect`]).
+    pub bounds: Rect,
+    /// Pixels per screen point.
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// Where a window is and what it is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowState {
+    /// In screen points; `None` when the desktop does not tell.
+    pub frame: Option<Rect>,
+    /// The window has the keyboard focus of the desktop.
+    pub focused: bool,
+    pub minimized: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CaptureTarget<'a, E> {
+    Window(&'a WindowInfo<E>),
+    Display(&'a DisplayInfo),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureRequest<'a, E> {
+    pub target: CaptureTarget<'a, E>,
+    /// Only this part of the target, in screen points.
+    pub region: Option<Rect>,
+    /// The caller scales the image down to fit this size. A backend may capture
+    /// at a lower resolution as long as the result is not smaller than that.
+    pub max_size: (u32, u32),
+}
+
 #[derive(Clone, Debug)]
-pub struct Screenshot {
-    pub png: Vec<u8>,
+pub struct Capture {
+    pub pixels: Pixels,
+    /// The part of the screen the image shows, in screen points. `None` when the
+    /// desktop does not tell: the image can be looked at but not clicked on.
+    pub area: Option<Rect>,
+    /// An optional remark, e.g. that the image shows the whole screen because the
+    /// window could not be captured alone.
     pub note: Option<String>,
+}
+
+/// Where `insertText` puts the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InsertAt {
+    #[default]
+    End,
+    /// Replaces the selection, or goes in at the caret.
+    Selection,
+}
+
+/// An application that can be started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledApp {
+    /// Bundle id (macOS) or desktop entry id without `.desktop` (Linux).
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// Further names it answers to.
+    pub aliases: Vec<String>,
+    pub pid: Option<u32>,
+}
+
+/// What opening an app or item led to.
+#[derive(Clone, Debug, Default)]
+pub struct Opened {
+    /// The app that opened, when the desktop tells.
+    pub app: Option<AppInfo>,
+    /// Something the caller should know about the start, e.g. that an app which
+    /// runs already could not be told to publish its accessible content.
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenRequest {
+    App {
+        app: InstalledApp,
+        /// Bring it to the front. Otherwise it opens behind the user's app where
+        /// the platform allows that.
+        activate: bool,
+    },
+    /// A file, a folder (absolute path) or a URL.
+    Item {
+        item: String,
+        /// `None`: the default application.
+        with: Option<InstalledApp>,
+        /// Show the file selected in the file manager instead of opening it.
+        reveal: bool,
+        activate: bool,
+    },
+}
+
+/// What this desktop session allows. `Err` says why not and what to do about it.
+#[derive(Clone, Debug)]
+pub struct Capabilities {
+    /// `macos`, `linux-wayland`, `linux-x11` or `linux-headless`.
+    pub platform: &'static str,
+    pub capture: Result<(), String>,
+    pub takeover: Result<(), String>,
+    pub background: Result<(), String>,
+    pub clipboard: Result<(), String>,
+    /// Keys and clicks of the user stop a run.
+    pub user_input_watch: Result<(), String>,
+    pub screen_locked: Option<bool>,
+    /// macOS secure event input is on (takeovers do not start).
+    pub secure_input: Option<bool>,
 }
 
 /// Why a run must stop right now.
@@ -309,6 +424,26 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Top-level windows of one application.
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<Self::Element>>>;
+
+    /// [`Self::windows`] of several apps; results keep the order.
+    fn windows_many(&self, apps: &[AppInfo]) -> Vec<BackendResult<Vec<WindowInfo<Self::Element>>>> {
+        apps.iter().map(|app| self.windows(app)).collect()
+    }
+
+    /// The apps of [`Self::apps`] that can be listed at a fraction of its cost,
+    /// where that differs. Their [`Self::windows`] are the ones known without
+    /// the expensive part, so an app without any has to be looked up again in
+    /// the complete list.
+    fn quick_apps(&self) -> Option<BackendResult<Vec<AppInfo>>> {
+        None
+    }
+
+    /// Called before the windows of an app the caller asked for are read, and
+    /// before a window's tree is read, so that an app which publishes its tree
+    /// only on request can be asked for it. Never called while the windows of
+    /// all apps are merely listed. Cheap when the app was prepared before; may
+    /// wait a moment the first time.
+    fn prepare_app(&self, _app: &AppInfo) {}
 
     /// Reads one element. Secure fields must come back with `secure = true` and
     /// no value, and their value must not even be requested from the toolkit.
@@ -392,38 +527,164 @@ pub trait Backend: Send + Sync + 'static {
 
     fn set_value(&self, el: &Self::Element, value: &ValueArg) -> BackendResult<()>;
 
-    /// Appends text to the end of an editable text element.
-    fn insert_text(&self, el: &Self::Element, text: &str) -> BackendResult<()>;
+    /// Inserts text into an editable text element without the keyboard.
+    fn insert_text(&self, el: &Self::Element, text: &str, at: InsertAt) -> BackendResult<()>;
 
     fn focus(&self, el: &Self::Element) -> BackendResult<()>;
 
-    fn screenshot(&self, window: &WindowInfo<Self::Element>) -> BackendResult<Screenshot>;
+    /// The whole text of a text element, without the length limit of [`Backend::read`].
+    fn full_text(&self, el: &Self::Element) -> BackendResult<String> {
+        let _ = el;
+        Err(BackendError::unsupported(
+            "reading the whole text is not supported",
+        ))
+    }
 
-    /// Starts watching for human input while a plan runs against `app`.
-    fn input_guard(&self, app: &AppInfo) -> Box<dyn InputGuard>;
+    /// Selects `range` (byte offsets into `text`, which is what `full_text`
+    /// returned just now); an empty range places the caret.
+    fn select_range(
+        &self,
+        el: &Self::Element,
+        text: &str,
+        range: Range<usize>,
+    ) -> BackendResult<()> {
+        let _ = (el, text, range);
+        Err(BackendError::unsupported("selecting text is not supported"))
+    }
+
+    fn parent(&self, el: &Self::Element) -> BackendResult<Option<Self::Element>> {
+        let _ = el;
+        Ok(None)
+    }
+
+    /// Everything the toolkit tells about an element beyond [`NodeInfo`], as
+    /// display text (description, help, placeholder, URL, row index, ranges...).
+    /// Never the value of a secure field.
+    fn attributes(&self, el: &Self::Element) -> BackendResult<Vec<(String, String)>> {
+        let _ = el;
+        Ok(Vec::new())
+    }
+
+    /// The deepest element of `window` at a point of the screen.
+    fn element_at(
+        &self,
+        window: &WindowInfo<Self::Element>,
+        x: f64,
+        y: f64,
+    ) -> BackendResult<Option<Self::Element>> {
+        let _ = (window, x, y);
+        Err(BackendError::unsupported(
+            "finding an element by position is not supported",
+        ))
+    }
+
+    /// The element of `window` that has the keyboard focus.
+    fn focused_element(
+        &self,
+        window: &WindowInfo<Self::Element>,
+    ) -> BackendResult<Option<Self::Element>> {
+        let _ = window;
+        Err(BackendError::unsupported(
+            "finding the focused element is not supported",
+        ))
+    }
+
+    /// The menu bar the window's commands are in. Its descendants are read with
+    /// `children` and `read`; no menu is opened for that.
+    fn menu_bar(&self, window: &WindowInfo<Self::Element>) -> BackendResult<Option<Self::Element>> {
+        let _ = window;
+        Ok(None)
+    }
+
+    /// Menus the window's app shows right now (context menus, pop-ups).
+    fn open_menus(&self, window: &WindowInfo<Self::Element>) -> BackendResult<Vec<Self::Element>> {
+        let _ = window;
+        Ok(Vec::new())
+    }
+
+    fn displays(&self) -> BackendResult<Vec<DisplayInfo>> {
+        Err(BackendError::unsupported(
+            "listing displays is not supported",
+        ))
+    }
+
+    /// Position, focus and minimized state of windows; results keep the order.
+    fn window_states(&self, windows: &[&WindowInfo<Self::Element>]) -> Vec<WindowState> {
+        vec![WindowState::default(); windows.len()]
+    }
+
+    fn capture(&self, request: &CaptureRequest<'_, Self::Element>) -> BackendResult<Capture>;
+
+    fn installed_apps(&self) -> BackendResult<Vec<InstalledApp>> {
+        Err(BackendError::unsupported(
+            "listing installed apps is not supported",
+        ))
+    }
+
+    /// Starts an app or opens an item; does not wait for a window. Returns the
+    /// app that opened it where the platform tells.
+    fn open(&self, request: &OpenRequest) -> BackendResult<Opened> {
+        let _ = request;
+        Err(BackendError::unsupported("opening apps is not supported"))
+    }
+
+    /// The clipboard's text; `None` when it holds no text.
+    fn clipboard_read(&self) -> BackendResult<Option<String>> {
+        Err(BackendError::unsupported("the clipboard is not supported"))
+    }
+
+    fn clipboard_write(&self, text: &str) -> BackendResult<()> {
+        let _ = text;
+        Err(BackendError::unsupported("the clipboard is not supported"))
+    }
+
+    fn capabilities(&self) -> Capabilities;
+
+    /// Starts watching for human input while a plan runs against `app`, or
+    /// against the whole screen (`None`: input anywhere is an intervention).
+    fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard>;
 
     /// Whether synthetic keyboard and pointer input can be sent in this desktop
-    /// session. Checked before a plan with `click`, `key` or `type` steps runs,
-    /// so that nothing is done when it cannot work.
+    /// session. Checked before a plan with takeover steps runs, so that nothing
+    /// is done when it cannot work.
     fn takeover_support(&self) -> Result<(), TakeoverError> {
         Err(TakeoverError::unavailable(
             "this backend cannot send synthetic input",
         ))
     }
 
-    /// The element's frame on the screen, or `None` when it has none.
-    fn frame(&self, _el: &Self::Element) -> BackendResult<Option<Rect>> {
+    /// The element's frame on the screen, or `None` when it has none. `window` is
+    /// the window the element was found in.
+    fn frame(
+        &self,
+        window: &WindowInfo<Self::Element>,
+        el: &Self::Element,
+    ) -> BackendResult<Option<Rect>> {
+        let _ = (window, el);
         Ok(None)
     }
 
-    /// Takes over the pointer and keyboard to work in `window` (see
-    /// [`takeover`]). Nothing is sent and nothing stays changed when it fails.
+    /// Takes over the pointer and keyboard (see [`takeover`]). Nothing is sent
+    /// and nothing stays changed when it fails.
     fn begin_takeover(
         &self,
-        _window: &WindowInfo<Self::Element>,
-    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        target: SessionTarget<'_, Self::Element>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
+        let _ = target;
         Err(TakeoverError::unavailable(
             "this backend cannot send synthetic input",
+        ))
+    }
+
+    /// Starts sending input to `window` in the background (see [`takeover`]).
+    fn begin_background(
+        &self,
+        window: &WindowInfo<Self::Element>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
+        let _ = window;
+        Err(TakeoverError::new(
+            TakeoverErrorKind::BackgroundUnavailable,
+            "this desktop has no way to send input to a window in the background; nothing was sent",
         ))
     }
 }

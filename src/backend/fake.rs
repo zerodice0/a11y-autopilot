@@ -1,17 +1,21 @@
 //! In-memory backend used by the engine and protocol tests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    ActionKind, AppInfo, Backend, BackendError, BackendResult, Change, Check, Children, InputGuard,
-    Interruption, NodeInfo, Position, ReadOpts, Rect, Reports, Screenshot, States, Takeover,
-    TakeoverError, TakeoverErrorKind, Tree, TreeNode, ValueArg, ValueRead, WindowInfo,
+    ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
+    CaptureRequest, CaptureTarget, Change, Check, Children, ClickOpts, DisplayInfo, DragOpts,
+    InputGuard, InputSession, InsertAt, Interruption, NodeInfo, Position, ReadOpts, Rect, Reports,
+    SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind, Tree, TreeNode, ValueArg,
+    ValueRead, WindowInfo, WindowState,
 };
-use crate::keys::KeyCombo;
+use crate::image::Pixels;
+use crate::keys::{KeyCombo, Modifiers};
 use crate::lock::InputLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +38,10 @@ pub struct FakeNode {
     pub dead: bool,
     /// Where the element is on the screen; `None` for an element that is not shown.
     pub frame: Option<Rect>,
+    pub full_text: Option<String>,
+    pub selection: Option<Range<usize>>,
+    /// `focus` is accepted but the widget does not take focus.
+    pub ignores_focus: bool,
 }
 
 /// Called with each synthetic input as it is sent.
@@ -52,6 +60,8 @@ pub struct FakeTakeover {
     pub secure_input: bool,
     /// Secure input turns on once this many inputs have been sent.
     pub secure_input_after: Option<usize>,
+    /// The keyboard route has no way to type this character.
+    pub untypable: Option<char>,
     /// The focused element is a password field.
     pub focused_secure: bool,
     /// Another app is in front of the target app.
@@ -66,7 +76,7 @@ pub struct FakeTakeover {
     /// `restore:front`, `restore:cursor`. A takeover that fails to activate the
     /// target records only `banner:start` and `banner:stop`.
     pub events: Vec<String>,
-    /// Synthetic input that was sent: `click:<x>,<y>`, `key:<combo>`, `type:<text>`.
+    /// Synthetic input that was sent, including any held-input releases.
     pub inputs: Vec<String>,
     /// Whether the input lock was held when the takeover ended (needs `lock_probe`).
     pub lock_held_at_end: Option<bool>,
@@ -82,6 +92,7 @@ impl Default for FakeTakeover {
             activation_error: None,
             secure_input: false,
             secure_input_after: None,
+            untypable: None,
             focused_secure: false,
             frontmost_other: false,
             screens: vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
@@ -92,6 +103,16 @@ impl Default for FakeTakeover {
             on_input: None,
         }
     }
+}
+
+/// Scripted background startup and per-call availability. Entries are consumed
+/// by input calls; `None` allows the call and an error happens before delivery.
+#[derive(Default)]
+pub struct FakeBackground {
+    pub available: bool,
+    pub start_error: Option<TakeoverErrorKind>,
+    pub input_errors: VecDeque<Option<TakeoverErrorKind>>,
+    pub lock_held_at_end: Option<bool>,
 }
 
 impl FakeTakeover {
@@ -130,6 +151,18 @@ pub struct FakeState {
     changes: Vec<Change<FakeEl>>,
     on_read_changes: Vec<(usize, Change<FakeEl>)>,
     pub takeover: FakeTakeover,
+    pub background: FakeBackground,
+    pub displays: Vec<DisplayInfo>,
+    pub window_states: HashMap<usize, WindowState>,
+    pub menu_bars: HashMap<usize, usize>,
+    pub open_menus: HashMap<usize, Vec<usize>>,
+    /// Opens these menus in the target window when the matching input is sent.
+    pub menus_on_input: HashMap<String, Vec<usize>>,
+    pub prepared_apps: Vec<String>,
+    pub guarded_apps: Vec<Option<String>>,
+    /// Offer `quick_apps`, where the apps with these pids show no window.
+    pub quick_without_windows: Option<Vec<u32>>,
+    pub complete_app_lists: usize,
     hook: Option<Hook>,
     read_hook: Option<Notify>,
     bulk_hook: Option<Notify>,
@@ -350,15 +383,26 @@ impl FakeBackend {
     }
 }
 
-struct FakeTakeoverSession {
+struct FakeSession {
     state: Arc<Mutex<FakeState>>,
+    window: Option<usize>,
+    background: bool,
     ended: bool,
+    keep_front: bool,
 }
 
-impl FakeTakeoverSession {
+impl FakeSession {
     /// The checks every input makes first, as the real backends do.
     fn check(&self, keyboard: bool) -> Result<(), TakeoverError> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if self.background {
+            if let Some(Some(kind)) = s.background.input_errors.pop_front() {
+                return Err(TakeoverError::new(
+                    kind,
+                    "scripted background input failure",
+                ));
+            }
+        }
         let t = &s.takeover;
         if t.secure_input {
             return Err(TakeoverError::new(
@@ -366,7 +410,7 @@ impl FakeTakeoverSession {
                 "secure input is on",
             ));
         }
-        if t.frontmost_other {
+        if !self.background && t.frontmost_other {
             return Err(TakeoverError::new(
                 TakeoverErrorKind::FocusLost,
                 "another app is in front",
@@ -386,38 +430,152 @@ impl FakeTakeoverSession {
         if let Some(hook) = s.takeover.on_input.as_mut() {
             hook(&input);
         }
+        if let Some(window) = self.window {
+            if let Some(menus) = s.menus_on_input.remove(&input) {
+                s.open_menus.insert(window, menus);
+            }
+        }
         s.takeover.inputs.push(input);
         if s.takeover.secure_input_after == Some(s.takeover.inputs.len()) {
             s.takeover.secure_input = true;
         }
     }
-}
-
-impl Takeover for FakeTakeoverSession {
-    fn click(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
-        self.check(false)?;
-        let on_screen = self
+    fn check_point(&self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        if self
             .state
             .lock()
             .unwrap()
             .takeover
             .screens
             .iter()
-            .any(|screen| screen.contains(x, y));
-        if !on_screen {
-            return Err(TakeoverError::new(
+            .any(|screen| screen.contains(x, y))
+        {
+            Ok(())
+        } else {
+            Err(TakeoverError::new(
                 TakeoverErrorKind::Offscreen,
                 "the point is not on any screen",
+            ))
+        }
+    }
+
+    /// The hook can cancel after the down event; still release held input.
+    fn hold(&self, kind: &str, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+        let stopped = stop();
+        self.record(format!("release:{kind}"));
+        if stopped {
+            Err(TakeoverError::new(
+                TakeoverErrorKind::Stopped,
+                "held input stopped",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl InputSession for FakeSession {
+    fn click(
+        &mut self,
+        x: f64,
+        y: f64,
+        opts: &ClickOpts,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        let input = if *opts
+            == (ClickOpts {
+                opens_menu: opts.opens_menu,
+                ..ClickOpts::default()
+            }) {
+            format!("click:{x},{y}")
+        } else {
+            format!("click:{x},{y}:{opts:?}")
+        };
+        if self.background
+            && !opts.opens_menu
+            && self
+                .state
+                .lock()
+                .unwrap()
+                .menus_on_input
+                .contains_key(&input)
+        {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::BackgroundUnavailable,
+                "this background click would open an unexpected popup",
             ));
         }
-        self.record(format!("click:{x},{y}"));
+        self.check(false)?;
+        self.check_point(x, y)?;
+        self.record(input);
+        if !opts.hold.is_zero() || !opts.keys.is_empty() {
+            self.hold("click", stop)?;
+        }
         Ok(())
     }
 
-    fn key(&mut self, combo: &KeyCombo) -> Result<(), TakeoverError> {
-        self.check(true)?;
-        self.record(format!("key:{combo}"));
+    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        self.check(false)?;
+        self.check_point(x, y)?;
+        self.record(format!("move:{x},{y}"));
         Ok(())
+    }
+
+    fn drag(
+        &mut self,
+        path: &[(f64, f64)],
+        opts: &DragOpts,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.check(false)?;
+        for &(x, y) in path {
+            self.check_point(x, y)?;
+        }
+        self.record(format!("drag:{path:?}:{opts:?}"));
+        self.hold("drag", stop)
+    }
+
+    fn scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        modifiers: Modifiers,
+    ) -> Result<(), TakeoverError> {
+        self.check(false)?;
+        self.check_point(x, y)?;
+        self.record(format!("scroll:{x},{y}:{dx},{dy}:{modifiers:?}"));
+        Ok(())
+    }
+
+    fn key(
+        &mut self,
+        combo: &KeyCombo,
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.check(true)?;
+        let input = if hold.is_zero() {
+            format!("key:{combo}")
+        } else {
+            format!("key:{combo}:{}ms", hold.as_millis())
+        };
+        self.record(input);
+        if !hold.is_zero() {
+            self.hold("key", stop)?;
+        }
+        Ok(())
+    }
+
+    fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
+        match self.state.lock().unwrap().takeover.untypable {
+            Some(c) if text.contains(c) => Err(TakeoverError::new(
+                TakeoverErrorKind::Failed,
+                format!("{c:?} cannot be typed"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError> {
@@ -426,26 +584,41 @@ impl Takeover for FakeTakeoverSession {
         Ok(())
     }
 
+    fn keep_in_front(&mut self) {
+        self.keep_front = true;
+        self.record("keep_in_front".into());
+    }
+
     fn end(&mut self) -> Vec<String> {
         if self.ended {
             return Vec::new();
         }
         self.ended = true;
         let mut s = self.state.lock().unwrap();
-        s.takeover.events.push("banner:stop".into());
-        s.takeover.events.push("restore:front".into());
-        s.takeover.events.push("restore:cursor".into());
+        if self.background {
+            s.takeover.events.push("background:stop".into());
+        } else {
+            s.takeover.events.push("banner:stop".into());
+            if !self.keep_front {
+                s.takeover.events.push("restore:front".into());
+            }
+            s.takeover.events.push("restore:cursor".into());
+        }
         if let Some(path) = s.takeover.lock_probe.clone() {
             let held = InputLock::new(path)
                 .acquire(Duration::ZERO, || false)
                 .is_err();
-            s.takeover.lock_held_at_end = Some(held);
+            if self.background {
+                s.background.lock_held_at_end = Some(held);
+            } else {
+                s.takeover.lock_held_at_end = Some(held);
+            }
         }
         Vec::new()
     }
 }
 
-impl Drop for FakeTakeoverSession {
+impl Drop for FakeSession {
     fn drop(&mut self) {
         self.end();
     }
@@ -473,21 +646,45 @@ impl InputGuard for FakeGuard {
 impl Backend for FakeBackend {
     type Element = FakeEl;
 
+    fn prepare_app(&self, app: &AppInfo) {
+        self.with(|s| s.prepared_apps.push(app.name.clone()));
+    }
+
     fn apps(&self) -> BackendResult<Vec<AppInfo>> {
-        Ok(self.with(|s| s.apps.iter().map(|(a, _)| a.clone()).collect()))
+        Ok(self.with(|s| {
+            s.complete_app_lists += 1;
+            s.apps.iter().map(|(a, _)| a.clone()).collect()
+        }))
+    }
+
+    fn quick_apps(&self) -> Option<BackendResult<Vec<AppInfo>>> {
+        self.with(|s| {
+            s.quick_without_windows.as_ref()?;
+            let mut apps: Vec<_> = s.apps.iter().map(|(a, _)| a.clone()).collect();
+            for app in &mut apps {
+                app.handle = "quick".into();
+            }
+            Some(Ok(apps))
+        })
     }
 
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<FakeEl>>> {
         Ok(self.with(|s| {
+            let bare = s.quick_without_windows.as_deref().unwrap_or_default();
+            if app.handle == "quick" && bare.contains(&app.pid) {
+                return Vec::new();
+            }
             s.apps
                 .iter()
                 .filter(|(a, _)| a.pid == app.pid)
                 .flat_map(|(a, wins)| {
-                    wins.iter().map(|&w| WindowInfo {
-                        element: FakeEl(w),
-                        app: a.clone(),
-                        title: s.nodes[w].name.clone().unwrap_or_default(),
-                    })
+                    wins.iter()
+                        .filter(|&&w| !s.nodes[w].dead)
+                        .map(|&w| WindowInfo {
+                            element: FakeEl(w),
+                            app: a.clone(),
+                            title: s.nodes[w].name.clone().unwrap_or_default(),
+                        })
                 })
                 .collect::<Vec<_>>()
         }))
@@ -649,29 +846,140 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn insert_text(&self, el: &FakeEl, text: &str) -> BackendResult<()> {
+    fn insert_text(&self, el: &FakeEl, text: &str, at: InsertAt) -> BackendResult<()> {
         self.act(el, format!("insert:{}:{text}", el.0), "inserttext")?;
         self.with(|s| {
-            let v = s.nodes[el.0].value.get_or_insert_with(String::new);
-            v.push_str(text);
+            let node = &mut s.nodes[el.0];
+            let value = if let Some(full) = &mut node.full_text {
+                full
+            } else {
+                node.value.get_or_insert_with(String::new)
+            };
+            let range = match at {
+                InsertAt::End => value.len()..value.len(),
+                InsertAt::Selection => node.selection.take().unwrap_or(value.len()..value.len()),
+            };
+            let caret = range.start + text.len();
+            value.replace_range(range, text);
+            if node.full_text.is_some() {
+                node.value.clone_from(&node.full_text);
+            }
+            node.selection = Some(caret..caret);
         });
         Ok(())
     }
 
     fn focus(&self, el: &FakeEl) -> BackendResult<()> {
         self.act(el, format!("focus:{}", el.0), "focus")?;
-        self.with(|s| s.nodes[el.0].focused = true);
+        self.with(|s| {
+            if !s.nodes[el.0].ignores_focus {
+                s.nodes[el.0].focused = true;
+            }
+        });
         Ok(())
     }
 
-    fn screenshot(&self, _window: &WindowInfo<FakeEl>) -> BackendResult<Screenshot> {
-        Ok(Screenshot {
-            png: vec![0x89, b'P', b'N', b'G'],
+    fn full_text(&self, el: &FakeEl) -> BackendResult<String> {
+        self.with(|s| {
+            let node = s
+                .nodes
+                .get(el.0)
+                .filter(|n| !n.dead)
+                .ok_or_else(|| BackendError::stale("text element no longer exists"))?;
+            let text = node
+                .full_text
+                .as_ref()
+                .or(node.value.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            s.log.push(format!("full_text:{}", el.0));
+            Ok(text)
+        })
+    }
+
+    fn select_range(&self, el: &FakeEl, text: &str, range: Range<usize>) -> BackendResult<()> {
+        if text.get(range.clone()).is_none() {
+            return Err(BackendError::failed(
+                "range does not address the supplied text",
+            ));
+        }
+        self.act(
+            el,
+            format!("select:{}:{}..{}", el.0, range.start, range.end),
+            "select",
+        )?;
+        self.with(|s| s.nodes[el.0].selection = Some(range));
+        Ok(())
+    }
+
+    fn displays(&self) -> BackendResult<Vec<DisplayInfo>> {
+        Ok(self.with(|s| s.displays.clone()))
+    }
+
+    fn window_states(&self, windows: &[&WindowInfo<FakeEl>]) -> Vec<WindowState> {
+        self.with(|s| {
+            windows
+                .iter()
+                .map(|w| {
+                    s.window_states
+                        .get(&w.element.0)
+                        .copied()
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+    }
+
+    fn menu_bar(&self, win: &WindowInfo<FakeEl>) -> BackendResult<Option<FakeEl>> {
+        Ok(self.with(|s| s.menu_bars.get(&win.element.0).copied().map(FakeEl)))
+    }
+
+    fn open_menus(&self, win: &WindowInfo<FakeEl>) -> BackendResult<Vec<FakeEl>> {
+        Ok(self.with(|s| {
+            s.open_menus
+                .get(&win.element.0)
+                .into_iter()
+                .flatten()
+                .copied()
+                .map(FakeEl)
+                .collect()
+        }))
+    }
+
+    fn capture(&self, request: &CaptureRequest<'_, FakeEl>) -> BackendResult<Capture> {
+        let area = match request.target {
+            CaptureTarget::Window(win) => self.window_states(&[win])[0].frame,
+            CaptureTarget::Display(display) => Some(display.bounds),
+        };
+        Ok(Capture {
+            pixels: Pixels::new(2, 2, vec![0; 16]).expect("the buffer fits"),
+            area: request
+                .region
+                .or(area)
+                .or(Some(Rect::new(0.0, 0.0, 2.0, 2.0))),
             note: None,
         })
     }
 
-    fn input_guard(&self, _app: &AppInfo) -> Box<dyn InputGuard> {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            platform: "fake",
+            capture: Ok(()),
+            takeover: self.takeover_support().map_err(|e| e.message),
+            background: if self.with(|s| s.background.available) {
+                Ok(())
+            } else {
+                Err("not scripted".into())
+            },
+            clipboard: Ok(()),
+            user_input_watch: Ok(()),
+            screen_locked: None,
+            secure_input: None,
+        }
+    }
+
+    fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+        self.with(|s| s.guarded_apps.push(app.map(|a| a.name.clone())));
         Box::new(FakeGuard {
             polls: AtomicUsize::new(0),
             script: *self.guard.lock().unwrap(),
@@ -685,7 +993,7 @@ impl Backend for FakeBackend {
         }
     }
 
-    fn frame(&self, el: &FakeEl) -> BackendResult<Option<Rect>> {
+    fn frame(&self, _window: &WindowInfo<FakeEl>, el: &FakeEl) -> BackendResult<Option<Rect>> {
         let s = self.state.lock().unwrap();
         let node = s
             .nodes
@@ -699,9 +1007,12 @@ impl Backend for FakeBackend {
 
     fn begin_takeover(
         &self,
-        window: &WindowInfo<FakeEl>,
-    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        target: SessionTarget<'_, FakeEl>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
         let mut s = self.state.lock().unwrap();
+        if let Some(message) = &s.takeover.unavailable {
+            return Err(TakeoverError::unavailable(message));
+        }
         // The same order as the real backends: refuse before anything is shown.
         if s.takeover.secure_input {
             return Err(TakeoverError::new(
@@ -718,12 +1029,52 @@ impl Backend for FakeBackend {
             s.takeover.events.push("banner:stop".into());
             return Err(TakeoverError::new(TakeoverErrorKind::Activation, message));
         }
+        if let SessionTarget::Window(window) = target {
+            s.takeover
+                .events
+                .push(format!("activate:{}", window.app.name));
+        }
+        Ok(Box::new(FakeSession {
+            state: Arc::clone(&self.state),
+            window: match target {
+                SessionTarget::Window(win) => Some(win.element.0),
+                SessionTarget::Screen => None,
+            },
+            background: false,
+            ended: false,
+            keep_front: false,
+        }))
+    }
+
+    fn begin_background(
+        &self,
+        window: &WindowInfo<FakeEl>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
+        let mut s = self.state.lock().unwrap();
         s.takeover
             .events
-            .push(format!("activate:{}", window.app.name));
-        Ok(Box::new(FakeTakeoverSession {
+            .push(format!("background:try:{}", window.app.name));
+        if let Some(kind) = s.background.start_error {
+            return Err(TakeoverError::new(
+                kind,
+                "scripted background startup failure",
+            ));
+        }
+        if !s.background.available {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::BackgroundUnavailable,
+                "background input is not available",
+            ));
+        }
+        s.takeover
+            .events
+            .push(format!("background:start:{}", window.app.name));
+        Ok(Box::new(FakeSession {
             state: Arc::clone(&self.state),
+            window: Some(window.element.0),
+            background: true,
             ended: false,
+            keep_front: false,
         }))
     }
 }

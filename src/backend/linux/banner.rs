@@ -37,9 +37,9 @@ pub const WINDOW_NAME: &str = "a11y-autopilot takeover banner";
 const FALLBACK_TEXT: &str =
     "a11y-autopilot is using the mouse and keyboard - press Esc twice to stop";
 
-const STRIP_HEIGHT: u16 = 28;
+pub(super) const STRIP_HEIGHT: u16 = 28;
 const FONT_PX: f32 = 15.0;
-const BACKGROUND: (u8, u8, u8) = (0xd6, 0x38, 0x14);
+pub(super) const BACKGROUND: (u8, u8, u8) = (0xd6, 0x38, 0x14);
 const FOREGROUND: (u8, u8, u8) = (0xff, 0xff, 0xff);
 
 const FONT_DIRECTORIES: &[&str] = &[
@@ -51,13 +51,13 @@ const FONT_DIRECTORIES: &[&str] = &[
 const MAX_FONT_FILES: usize = 3000;
 
 /// A font file and the face to use in it.
-struct FontFile {
+pub(super) struct FontFile {
     data: Vec<u8>,
     index: u32,
 }
 
 impl FontFile {
-    fn font(&self) -> Option<FontRef<'_>> {
+    pub(super) fn font(&self) -> Option<FontRef<'_>> {
         FontRef::try_from_slice_and_index(&self.data, self.index).ok()
     }
 
@@ -147,14 +147,23 @@ fn find_font(text: &str) -> Option<FontFile> {
 }
 
 /// The text and a font that can draw it.
-fn banner_font() -> Option<(&'static str, FontFile)> {
-    find_font(BANNER_TEXT)
-        .map(|f| (BANNER_TEXT, f))
-        .or_else(|| find_font(FALLBACK_TEXT).map(|f| (FALLBACK_TEXT, f)))
+pub(super) fn banner_font() -> Option<(&'static str, FontFile)> {
+    // RemoteDesktop does not expose a passive key stream to detect Esc Esc.
+    let (text, fallback) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        (
+            "a11y-autopilot이 마우스와 키보드를 사용 중입니다",
+            "a11y-autopilot is using the mouse and keyboard",
+        )
+    } else {
+        (BANNER_TEXT, FALLBACK_TEXT)
+    };
+    find_font(text)
+        .map(|f| (text, f))
+        .or_else(|| find_font(fallback).map(|f| (fallback, f)))
 }
 
 /// Anti-aliased text on the strip's color: `width * height` RGB triples.
-fn render_text(font: &FontRef<'_>, text: &str, height: u32) -> (u32, Vec<(u8, u8, u8)>) {
+pub(super) fn render_text(font: &FontRef<'_>, text: &str, height: u32) -> (u32, Vec<(u8, u8, u8)>) {
     let scale = PxScale::from(FONT_PX);
     let scaled = font.as_scaled(scale);
     let padding = 12.0;
@@ -427,22 +436,7 @@ fn show() -> Result<(), String> {
         .reply()
         .map_err(|e| failed("X request", e))?;
 
-    println!("{READY_LINE}");
-    let _ = std::io::stdout().flush();
-
-    // The banner lives as long as its parent keeps our stdin open; end of file
-    // (also when the parent dies) ends the process, windows and all.
-    std::thread::spawn(|| {
-        let mut buffer = [0u8; 64];
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            match stdin.read(&mut buffer) {
-                Ok(0) | Err(_) => std::process::exit(0),
-                Ok(_) => {}
-            }
-        }
-    });
-
+    ready();
     loop {
         match conn.wait_for_event() {
             Ok(Event::Expose(expose)) if expose.count == 0 => {
@@ -457,9 +451,30 @@ fn show() -> Result<(), String> {
     }
 }
 
+/// Announces the mapped banner and ends the child when the parent closes stdin.
+pub(super) fn ready() {
+    println!("{READY_LINE}");
+    let _ = std::io::stdout().flush();
+    std::thread::spawn(|| {
+        let mut buffer = [0u8; 64];
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) | Err(_) => std::process::exit(0),
+                Ok(_) => {}
+            }
+        }
+    });
+}
+
 /// Shows the banner until stdin is closed. Returns only on failure.
 pub fn run() -> ExitCode {
-    match show() {
+    let outcome = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        super::wayland::show_banner()
+    } else {
+        show()
+    };
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             println!("error: {message}");

@@ -1,22 +1,24 @@
-//! Plan model for `desktop_run` and its JSON parser.
-//!
-//! The parser is hand written so that every mistake in a plan produces an
-//! error message that names the offending path (`items[2].steps[0].op`), which
-//! lets the calling model correct the plan on its own.
+//! Path-aware JSON parsing for `desktop_run`.
+
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use super::find::WindowFilter;
+use super::frames::parse_frame;
 use super::refs::parse_ref;
-use crate::backend::ValueArg;
-use crate::keys::KeyCombo;
+use crate::backend::{Button, ClickOpts, DragOpts, InsertAt, ValueArg};
+use crate::keys::{Key, KeyCombo, Modifiers};
 
-/// Upper bound for a single `wait`, to keep the input lock from being held forever.
 pub const MAX_WAIT_MS: u64 = 60_000;
-
-/// Upper bound for the text of a single `type` step, to keep the user's keyboard
-/// from being taken over for minutes.
 pub const MAX_TYPE_CHARS: usize = 10_000;
+const MAX_HOLD_MS: u64 = 100_000;
+const OPS: &str = "activate, click, drag, focus, insertText, key, menu, move, perform, press, read, scroll, selectText, setValue, type, wait, window";
+const STATES: &str =
+    "checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused, exists, gone";
+
+type Obj = Map<String, Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -24,19 +26,42 @@ pub enum Target {
     Query {
         role: Option<String>,
         name: Option<String>,
+        contains: Option<String>,
+        value: Option<String>,
+        nth: Option<usize>,
     },
 }
 
 impl Target {
     pub fn describe(&self) -> String {
         match self {
-            Target::Ref(n) => format!("e{n}"),
-            Target::Query { role, name } => match (role, name) {
-                (Some(r), Some(n)) => format!("{r} {n:?}"),
-                (Some(r), None) => r.clone(),
-                (None, Some(n)) => format!("{n:?}"),
-                (None, None) => "<empty target>".to_string(),
-            },
+            Self::Ref(n) => format!("e{n}"),
+            Self::Query {
+                role,
+                name,
+                contains,
+                value,
+                nth,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(r) = role {
+                    parts.push(r.clone());
+                }
+                if let Some(n) = name {
+                    parts.push(format!("{n:?}"));
+                }
+                if let Some(c) = contains {
+                    parts.push(format!("name containing {c:?}"));
+                }
+                // Do not echo the value: a selector can contain a secret.
+                if value.is_some() {
+                    parts.push("with the requested value".into());
+                }
+                if let Some(n) = nth {
+                    parts.push(format!("(nth {n})"));
+                }
+                parts.join(" ")
+            }
         }
     }
 }
@@ -54,8 +79,8 @@ pub enum StateCheck {
 }
 
 impl StateCheck {
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_lowercase().as_str() {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
             "checked" => Self::Checked,
             "unchecked" => Self::Unchecked,
             "selected" => Self::Selected,
@@ -68,7 +93,7 @@ impl StateCheck {
         })
     }
 
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Checked => "checked",
             Self::Unchecked => "unchecked",
@@ -84,28 +109,90 @@ impl StateCheck {
 
 #[derive(Debug, Clone)]
 pub enum Condition {
-    /// The element's value must equal this text exactly.
     Equals(String),
-    /// The element's value must match this regular expression (unanchored).
     Pattern(Regex),
     State(StateCheck),
+    Present(bool),
 }
 
 #[derive(Debug, Clone)]
-pub struct Expect {
-    pub target: Target,
-    pub cond: Condition,
+pub enum Expect {
+    Element {
+        target: Target,
+        condition: Condition,
+    },
+    Window {
+        filter: WindowFilter,
+        exists: bool,
+    },
 }
 
 impl Expect {
-    /// Text for the `expected` field of a failure.
     pub fn describe_expected(&self) -> String {
-        match &self.cond {
-            Condition::Equals(s) => s.clone(),
-            Condition::Pattern(re) => format!("/{}/", re.as_str()),
-            Condition::State(s) => s.name().to_string(),
+        match self {
+            Self::Element { condition, .. } => match condition {
+                Condition::Equals(s) => s.clone(),
+                Condition::Pattern(re) => format!("/{}/", re.as_str()),
+                Condition::State(s) => s.name().to_string(),
+                Condition::Present(exists) => presence(*exists).into(),
+            },
+            Self::Window { exists, .. } => presence(*exists).into(),
         }
     }
+}
+
+fn presence(exists: bool) -> &'static str {
+    if exists {
+        "exists"
+    } else {
+        "gone"
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+    pub background: bool,
+    pub takeover: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pixel {
+    pub x: f64,
+    pub y: f64,
+    pub frame: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Point {
+    Pixel(Pixel),
+    Element(Target),
+}
+
+impl Point {
+    fn needs_window(&self) -> bool {
+        matches!(self, Self::Element(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TextMatch {
+    Text {
+        text: String,
+        prefix: Option<String>,
+        suffix: Option<String>,
+    },
+    Chars {
+        start: usize,
+        end: usize,
+    },
+    All,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Place {
+    Select,
+    Before,
+    After,
 }
 
 #[derive(Debug, Clone)]
@@ -113,33 +200,55 @@ pub enum Op {
     Press,
     Perform(String),
     SetValue(ValueArg),
-    InsertText(String),
+    InsertText {
+        text: String,
+        at: InsertAt,
+    },
     Focus,
     Sleep(u64),
     Until {
         expect: Expect,
         timeout_ms: Option<u64>,
     },
-    /// Takeover: left click in the middle of the target's frame.
-    Click,
-    /// Takeover: press a key combination.
-    Key(KeyCombo),
-    /// Takeover: type text with keyboard events.
+    Click {
+        point: Point,
+        opts: ClickOpts,
+    },
+    Move(Point),
+    Drag {
+        path: Vec<Point>,
+        opts: DragOpts,
+    },
+    Scroll {
+        point: Point,
+        dx: f64,
+        dy: f64,
+        modifiers: Modifiers,
+    },
+    Key {
+        combo: KeyCombo,
+        hold: Duration,
+    },
     Type(String),
-}
-
-impl Op {
-    /// Whether the step sends real pointer or keyboard events (takeover).
-    pub fn needs_takeover(&self) -> bool {
-        matches!(self, Op::Click | Op::Key(_) | Op::Type(_))
-    }
+    Activate,
+    SelectText {
+        selection: TextMatch,
+        place: Place,
+    },
+    Menu(Vec<String>),
+    Window {
+        filter: WindowFilter,
+        timeout_ms: Option<u64>,
+    },
+    Read(Option<String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct Step {
     pub op: Op,
-    /// `None` for `wait` steps.
     pub target: Option<Target>,
+    pub delivery: Delivery,
+    pub menu: Option<Vec<String>>,
 }
 
 impl Step {
@@ -148,13 +257,35 @@ impl Step {
             Op::Press => "press",
             Op::Perform(_) => "perform",
             Op::SetValue(_) => "setValue",
-            Op::InsertText(_) => "insertText",
+            Op::InsertText { .. } => "insertText",
             Op::Focus => "focus",
             Op::Sleep(_) | Op::Until { .. } => "wait",
-            Op::Click => "click",
-            Op::Key(_) => "key",
+            Op::Click { .. } => "click",
+            Op::Move(_) => "move",
+            Op::Drag { .. } => "drag",
+            Op::Scroll { .. } => "scroll",
+            Op::Key { .. } => "key",
             Op::Type(_) => "type",
+            Op::Activate => "activate",
+            Op::SelectText { .. } => "selectText",
+            Op::Menu(_) => "menu",
+            Op::Window { .. } => "window",
+            Op::Read(_) => "read",
         }
+    }
+
+    fn needs_window(&self) -> bool {
+        self.target.is_some()
+            || self.menu.is_some()
+            || match &self.op {
+                Op::Click { point, .. } | Op::Move(point) | Op::Scroll { point, .. } => {
+                    point.needs_window()
+                }
+                Op::Drag { path, .. } => path.iter().any(Point::needs_window),
+                Op::Until { expect, .. } => matches!(expect, Expect::Element { .. }),
+                Op::Key { .. } | Op::Type(_) | Op::Sleep(_) | Op::Window { .. } => false,
+                _ => true,
+            }
     }
 }
 
@@ -166,13 +297,11 @@ pub struct Item {
     pub expect: Option<Expect>,
 }
 
-/// How `desktop_run` names its window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowRef {
-    /// A window id returned by `desktop_windows`.
     Id(String),
-    /// An app name, bundle id or process name; must match exactly one window.
     App(String),
+    Display(String),
 }
 
 #[derive(Debug, Clone)]
@@ -184,360 +313,693 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// Whether any step sends real pointer or keyboard events.
+    /// Whether the plan requires takeover, rather than permitting it as a fallback.
     pub fn uses_takeover(&self) -> bool {
         self.items
             .iter()
-            .any(|item| item.steps.iter().any(|s| s.op.needs_takeover()))
+            .flat_map(|i| &i.steps)
+            .any(|s| s.delivery.takeover && !s.delivery.background)
     }
 }
 
-fn as_ms(v: &Value, path: &str) -> Result<u64, String> {
-    let n = v
-        .as_u64()
+fn object<'a>(v: &'a Value, path: &str) -> Result<&'a Obj, String> {
+    v.as_object()
+        .ok_or_else(|| format!("{path}: expected an object"))
+}
+
+fn text<'a>(v: &'a Value, path: &str) -> Result<&'a str, String> {
+    v.as_str()
+        .ok_or_else(|| format!("{path}: expected a string"))
+}
+
+fn nonempty<'a>(v: &'a Value, path: &str) -> Result<&'a str, String> {
+    let s = text(v, path)?;
+    if s.trim().is_empty() {
+        return Err(format!("{path}: must not be empty"));
+    }
+    Ok(s)
+}
+
+fn field<'a>(obj: &'a Obj, key: &str, path: &str) -> Result<&'a Value, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("{path}.{key}: required"))
+}
+
+fn optional<T>(
+    obj: &Obj,
+    key: &str,
+    f: impl FnOnce(&Value) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    obj.get(key).filter(|v| !v.is_null()).map(f).transpose()
+}
+
+fn optional_string(obj: &Obj, key: &str, path: &str) -> Result<Option<String>, String> {
+    optional(obj, key, |v| {
+        text(v, &format!("{path}.{key}")).map(str::to_owned)
+    })
+}
+
+fn integer(v: &Value, path: &str) -> Result<u64, String> {
+    v.as_u64()
         .or_else(|| {
             v.as_f64()
-                .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+                .filter(|f| *f >= 0.0 && *f < u64::MAX as f64 && f.fract() == 0.0)
                 .map(|f| f as u64)
         })
-        .ok_or_else(|| format!("{path}: expected a non-negative integer number of milliseconds"))?;
-    if n > MAX_WAIT_MS {
-        return Err(format!("{path}: at most {MAX_WAIT_MS} ms"));
+        .ok_or_else(|| format!("{path}: expected a non-negative integer"))
+}
+
+fn index(v: &Value, path: &str) -> Result<usize, String> {
+    usize::try_from(integer(v, path)?).map_err(|_| format!("{path}: integer is too large"))
+}
+
+fn ms(v: &Value, path: &str, max: u64) -> Result<u64, String> {
+    let n = integer(v, path)?;
+    if n > max {
+        return Err(format!("{path}: at most {max} ms"));
     }
     Ok(n)
 }
 
-fn parse_target_fields(o: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
-    let reference = o.get("ref");
-    let role = o.get("role");
-    let name = o.get("name");
-    if reference.is_some() && (role.is_some() || name.is_some()) {
-        return Err(format!("{path}: use either ref or role/name, not both"));
-    }
-    if let Some(r) = reference {
-        let s = r
-            .as_str()
-            .ok_or_else(|| format!("{path}.ref: expected a string like \"e12\""))?;
-        let n =
-            parse_ref(s).ok_or_else(|| format!("{path}.ref: '{s}' is not a reference like e12"))?;
-        return Ok(Some(Target::Ref(n)));
-    }
-    let text = |v: Option<&Value>, key: &str| -> Result<Option<String>, String> {
-        match v {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(format!("{path}.{key}: expected a string")),
-        }
+fn bool_field(obj: &Obj, key: &str, path: &str) -> Result<bool, String> {
+    optional(obj, key, |v| {
+        v.as_bool()
+            .ok_or_else(|| format!("{path}.{key}: expected a boolean"))
+    })
+    .map(|v| v.unwrap_or(false))
+}
+
+fn reference(v: &Value, path: &str) -> Result<Target, String> {
+    let s = text(v, path)?;
+    parse_ref(s)
+        .map(Target::Ref)
+        .ok_or_else(|| format!("{path}: {s:?} is not a reference like e12"))
+}
+
+fn parse_target_fields(o: &Obj, path: &str, flat: bool) -> Result<Option<Target>, String> {
+    let role = optional_string(o, "role", path)?;
+    let name = optional_string(o, "name", path)?;
+    let contains = optional_string(o, "contains", path)?;
+    let value = if flat {
+        None
+    } else {
+        optional_string(o, "value", path)?
     };
-    let role = text(role, "role")?;
-    let name = text(name, "name")?;
-    if role.is_none() && name.is_none() {
-        return Ok(None);
+    let nth = optional(o, "nth", |v| index(v, &format!("{path}.nth")))?;
+    let query =
+        role.is_some() || name.is_some() || contains.is_some() || value.is_some() || nth.is_some();
+    if let Some(r) = o.get("ref").filter(|v| !v.is_null()) {
+        if query {
+            return Err(format!(
+                "{path}.ref: use either ref or role/name/contains/value/nth, not both"
+            ));
+        }
+        return reference(r, &format!("{path}.ref")).map(Some);
     }
-    Ok(Some(Target::Query { role, name }))
+    Ok(query.then_some(Target::Query {
+        role,
+        name,
+        contains,
+        value,
+        nth,
+    }))
 }
 
-/// Reads the target of a step or expectation: `target` (a ref string or an
-/// object with `ref` or `role`/`name`), or the same fields directly on `obj`.
-fn parse_target(obj: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
-    match obj.get("target") {
-        None | Some(Value::Null) => parse_target_fields(obj, path),
-        Some(Value::String(s)) => parse_ref(s).map(|n| Some(Target::Ref(n))).ok_or_else(|| {
-            format!(
-                "{path}.target: '{s}' is not a reference like e12; use {{role, name}} for a query"
-            )
-        }),
-        Some(Value::Object(o)) => parse_target_fields(o, &format!("{path}.target")),
-        Some(_) => Err(format!("{path}.target: expected a ref string or an object")),
+/// The explicit target also supports value; a flat value is reserved for the action/condition.
+fn parse_target(obj: &Obj, path: &str) -> Result<Option<Target>, String> {
+    let Some(v) = obj.get("target").filter(|v| !v.is_null()) else {
+        return parse_target_fields(obj, path, true);
+    };
+    let p = format!("{path}.target");
+    if parse_target_fields(obj, path, true)?.is_some() {
+        return Err(format!(
+            "{p}: do not combine target with flat element fields"
+        ));
     }
-}
-
-fn require_target(obj: &Map<String, Value>, path: &str) -> Result<Target, String> {
-    parse_target(obj, path)?
-        .ok_or_else(|| format!("{path}: a target is required (target: {{ref}} or {{role, name}})"))
-}
-
-fn scalar_text(v: &Value, path: &str) -> Result<String, String> {
     match v {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Bool(b) => Ok(b.to_string()),
-        _ => Err(format!("{path}: expected a string, number or boolean")),
+        Value::String(_) => reference(v, &p).map(Some),
+        Value::Object(o) => parse_target_fields(o, &p, false)?
+            .map(Some)
+            .ok_or_else(|| format!("{p}: expected ref, role, name, contains, value or nth")),
+        _ => Err(format!("{p}: expected a ref string or an object")),
     }
+}
+
+fn required_target(target: Option<Target>, path: &str) -> Result<Target, String> {
+    target.ok_or_else(|| {
+        format!("{path}.target: a target is required (ref, role, name, contains, value or nth)")
+    })
+}
+
+fn window_filter(obj: &Obj, path: &str) -> Result<WindowFilter, String> {
+    let get = |key| {
+        optional(obj, key, |v| {
+            nonempty(v, &format!("{path}.{key}")).map(str::to_owned)
+        })
+    };
+    let filter = WindowFilter {
+        title: get("title")?,
+        app: get("app")?,
+    };
+    if filter.title.is_none() && filter.app.is_none() {
+        return Err(format!("{path}: give at least one of title and app"));
+    }
+    Ok(filter)
 }
 
 pub fn parse_expect(v: &Value, path: &str) -> Result<Expect, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| format!("{path}: expected an object"))?;
-    let target = require_target(obj, path)?;
+    let obj = object(v, path)?;
+    let target = parse_target(obj, path)?;
+    let state = obj.get("state");
     let equals = obj.get("equals").or_else(|| obj.get("value"));
     let pattern = obj.get("pattern");
-    let state = obj.get("state");
-    let given = [equals.is_some(), pattern.is_some(), state.is_some()]
-        .iter()
-        .filter(|b| **b)
-        .count();
-    if given != 1 {
+    let state_name = |v| text(v, &format!("{path}.state")).map(|s| s.trim().to_ascii_lowercase());
+    if let Some(w) = obj.get("window") {
+        if target.is_some() || equals.is_some() || pattern.is_some() {
+            return Err(format!("{path}.window: a window condition takes only state, not a target, equals, value, or pattern"));
+        }
+        let p = format!("{path}.window");
+        let filter = window_filter(object(w, &p)?, &p)?;
+        let exists = match state_name(field(obj, "state", path)?)?.as_str() {
+            "exists" => true,
+            "gone" => false,
+            _ => {
+                return Err(format!(
+                    "{path}.state: window conditions use exists or gone"
+                ))
+            }
+        };
+        return Ok(Expect::Window { filter, exists });
+    }
+    let target = required_target(target, path)?;
+    if [equals, pattern, state].iter().flatten().count() != 1
+        || (obj.contains_key("equals") && obj.contains_key("value"))
+    {
         return Err(format!(
             "{path}: give exactly one of equals (or value), pattern, state"
         ));
     }
-    let cond = if let Some(e) = equals {
-        Condition::Equals(scalar_text(e, &format!("{path}.equals"))?)
+    let condition = if let Some(e) = equals {
+        let s = match e {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => {
+                return Err(format!(
+                    "{path}.{}: expected a string, number or boolean",
+                    if obj.contains_key("equals") {
+                        "equals"
+                    } else {
+                        "value"
+                    }
+                ))
+            }
+        };
+        Condition::Equals(s)
     } else if let Some(p) = pattern {
-        let s = p
-            .as_str()
-            .ok_or_else(|| format!("{path}.pattern: expected a string"))?;
+        let key = format!("{path}.pattern");
         Condition::Pattern(
-            Regex::new(s)
-                .map_err(|e| format!("{path}.pattern: invalid regular expression: {e}"))?,
+            Regex::new(text(p, &key)?)
+                .map_err(|e| format!("{key}: invalid regular expression: {e}"))?,
         )
     } else {
-        let s = state
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{path}.state: expected a string"))?;
-        Condition::State(StateCheck::parse(s).ok_or_else(|| {
-            format!("{path}.state: '{s}' is not one of checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused")
-        })?)
+        let s = state_name(state.expect("one condition"))?;
+        match s.as_str() {
+            "exists" => Condition::Present(true),
+            "gone" => Condition::Present(false),
+            _ => Condition::State(
+                StateCheck::parse(&s)
+                    .ok_or_else(|| format!("{path}.state: {s:?} is not one of {STATES}"))?,
+            ),
+        }
     };
-    Ok(Expect { target, cond })
+    Ok(Expect::Element { target, condition })
 }
 
-/// The step may send real pointer and keyboard events only when it says so.
-fn require_takeover(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
-    match obj.get("takeover") {
-        Some(Value::Bool(true)) => Ok(()),
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Err(format!(
-            "{path}.takeover: {op} sends real mouse/keyboard events and takes over the user's pointer and keyboard; set \"takeover\": true to allow it (use press, setValue, insertText or focus when accessibility can do the job)"
-        )),
-        Some(_) => Err(format!("{path}.takeover: expected a boolean")),
+fn finite(v: &Value, path: &str) -> Result<f64, String> {
+    v.as_f64()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("{path}: expected a finite number"))
+}
+
+fn pixel(o: &Obj, p: &str) -> Result<Pixel, String> {
+    let read = |k| finite(field(o, k, p)?, &format!("{p}.{k}"));
+    let frame = optional(o, "frame", |v| {
+        let path = format!("{p}.frame");
+        parse_frame(text(v, &path)?).ok_or_else(|| format!("{path}: expected a frame id like f3"))
+    })?;
+    Ok(Pixel {
+        x: read("x")?,
+        y: read("y")?,
+        frame,
+    })
+}
+
+fn drag_point(v: &Value, p: &str) -> Result<Point, String> {
+    let o = object(v, p)?;
+    let target = parse_target_fields(o, p, false)?;
+    if ["x", "y", "frame"].iter().any(|k| o.contains_key(*k)) {
+        if target.is_some() {
+            return Err(format!(
+                "{p}: use a pixel point or an element target, not both"
+            ));
+        }
+        return pixel(o, p).map(Point::Pixel);
     }
+    required_target(target, p).map(Point::Element)
 }
 
-/// Steps that work through accessibility have no use for `takeover: true`.
-fn reject_takeover(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
-    match obj.get("takeover") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
-        Some(Value::Bool(true)) => Err(format!(
-            "{path}.takeover: only click, key and type take over the pointer and keyboard; {op} works through accessibility"
-        )),
-        Some(_) => Err(format!("{path}.takeover: expected a boolean")),
+fn point(o: &Obj, target: Option<Target>, p: &str) -> Result<Point, String> {
+    if let Some(v) = o.get("at") {
+        let key = format!("{p}.at");
+        if target.is_some() {
+            return Err(format!("{key}: give target or at, not both"));
+        }
+        return pixel(object(v, &key)?, &key).map(Point::Pixel);
     }
+    target
+        .map(Point::Element)
+        .ok_or_else(|| format!("{p}: a target is required when at is not given"))
 }
 
-/// `key` and `type` go to whatever has the keyboard focus; a target would only
-/// suggest that they act on it.
-fn reject_target(obj: &Map<String, Value>, path: &str, op: &str) -> Result<(), String> {
-    let has_target = parse_target(obj, path)?.is_some();
-    if has_target {
+fn key_list<T>(
+    o: &Obj,
+    key: &str,
+    p: &str,
+    mut f: impl FnMut(&str, &str) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    string_list(o, key, p, |s, path| f(s, path)).map(Option::unwrap_or_default)
+}
+
+fn string_list<T>(
+    o: &Obj,
+    key: &str,
+    p: &str,
+    mut f: impl FnMut(&str, &str) -> Result<T, String>,
+) -> Result<Option<Vec<T>>, String> {
+    optional(o, key, |v| {
+        let path = format!("{p}.{key}");
+        v.as_array()
+            .ok_or_else(|| format!("{path}: expected an array"))?
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let index = format!("{path}[{i}]");
+                f(nonempty(v, &index)?, &index)
+            })
+            .collect()
+    })
+}
+
+fn menu_path(o: &Obj, key: &str, p: &str) -> Result<Option<Vec<String>>, String> {
+    let path = string_list(o, key, p, |s, _| Ok(s.to_owned()))?;
+    if path.as_ref().is_some_and(Vec::is_empty) {
+        return Err(format!("{p}.{key}: give at least one menu label"));
+    }
+    Ok(path)
+}
+
+fn modifiers(o: &Obj, p: &str) -> Result<Modifiers, String> {
+    let mut mods = Modifiers::default();
+    let _: Option<Vec<()>> = string_list(o, "modifiers", p, |s, path| {
+        // A known dummy key lets the same modifier vocabulary serve both inputs.
+        if s.contains('+') {
+            return Err(format!("{path}: expected a single modifier"));
+        }
+        let m = KeyCombo::parse(&format!("{s}+a"))
+            .map_err(|e| format!("{path}: {e}"))?
+            .modifiers;
+        mods.shift |= m.shift;
+        mods.ctrl |= m.ctrl;
+        mods.alt |= m.alt;
+        mods.meta |= m.meta;
+        Ok(())
+    })?;
+    Ok(mods)
+}
+
+fn held_keys(o: &Obj, p: &str) -> Result<Vec<Key>, String> {
+    key_list(o, "keys", p, |s, path| {
+        let combo = KeyCombo::parse(s).map_err(|e| format!("{path}: {e}"))?;
+        if !combo.modifiers.is_empty() {
+            return Err(format!(
+                "{path}: use a plain key here and put modifiers in modifiers"
+            ));
+        }
+        Ok(combo.key)
+    })
+}
+
+fn button(o: &Obj, p: &str) -> Result<Button, String> {
+    Ok(
+        optional(o, "button", |v| match text(v, &format!("{p}.button"))? {
+            "left" => Ok(Button::Left),
+            "right" => Ok(Button::Right),
+            "middle" => Ok(Button::Middle),
+            _ => Err(format!("{p}.button: expected left, right or middle")),
+        })?
+        .unwrap_or_default(),
+    )
+}
+
+fn duration(o: &Obj, key: &str, p: &str, max: u64) -> Result<Duration, String> {
+    Ok(Duration::from_millis(
+        optional(o, key, |v| ms(v, &format!("{p}.{key}"), max))?.unwrap_or(0),
+    ))
+}
+
+fn drag_path(o: &Obj, p: &str) -> Result<Vec<Point>, String> {
+    if let Some(v) = o.get("path") {
+        if o.contains_key("from") || o.contains_key("to") {
+            return Err(format!("{p}.path: give path or from and to, not both"));
+        }
+        let points = v.as_array().filter(|a| a.len() >= 2).ok_or_else(|| {
+            format!("{p}.path: expected an array of at least two points or targets")
+        })?;
+        return points
+            .iter()
+            .enumerate()
+            .map(|(i, v)| drag_point(v, &format!("{p}.path[{i}]")))
+            .collect();
+    }
+    Ok(vec![
+        drag_point(field(o, "from", p)?, &format!("{p}.from"))?,
+        drag_point(field(o, "to", p)?, &format!("{p}.to"))?,
+    ])
+}
+
+fn text_match(o: &Obj, p: &str) -> Result<TextMatch, String> {
+    let query = o.get("text");
+    let all = o.get("all");
+    let range = o.contains_key("start") || o.contains_key("end");
+    if usize::from(query.is_some()) + usize::from(all.is_some()) + usize::from(range) != 1 {
         return Err(format!(
-            "{path}: {op} goes to whatever has the keyboard focus and takes no target; use a focus or click step on the element first"
+            "{p}: give exactly one of text, start and end, or all: true"
         ));
     }
-    Ok(())
+    if let Some(v) = query {
+        let text = text(v, &format!("{p}.text"))?;
+        if text.is_empty() {
+            return Err(format!("{p}.text: must not be empty"));
+        }
+        return Ok(TextMatch::Text {
+            text: text.into(),
+            prefix: optional_string(o, "prefix", p)?,
+            suffix: optional_string(o, "suffix", p)?,
+        });
+    }
+    for key in ["prefix", "suffix"] {
+        if o.contains_key(key) {
+            return Err(format!("{p}.{key}: only allowed with text"));
+        }
+    }
+    if range {
+        let start = index(field(o, "start", p)?, &format!("{p}.start"))?;
+        let end = index(field(o, "end", p)?, &format!("{p}.end"))?;
+        if end < start {
+            return Err(format!("{p}.end: must not precede start"));
+        }
+        return Ok(TextMatch::Chars { start, end });
+    }
+    if all != Some(&Value::Bool(true)) {
+        return Err(format!("{p}.all: expected true"));
+    }
+    Ok(TextMatch::All)
 }
 
-fn parse_step(v: &Value, path: &str) -> Result<Step, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| format!("{path}: expected an object"))?;
-    let op = obj.get("op").and_then(Value::as_str).ok_or_else(|| {
-        format!(
-            "{path}.op: required (press, perform, setValue, insertText, focus, wait, click, key, type)"
-        )
-    })?;
-    let op_lower = op.to_lowercase();
-    if !matches!(op_lower.as_str(), "click" | "key" | "type") {
-        reject_takeover(obj, path, op)?;
+fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
+    let o = object(v, p)?;
+    let name = o
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{p}.op: required ({OPS})"))?;
+    let lower = name.to_ascii_lowercase();
+    let delivery = Delivery {
+        background: bool_field(o, "background", p)?,
+        takeover: bool_field(o, "takeover", p)?,
+    };
+    let menu = menu_path(o, "menu", p)?;
+    if menu.is_some() && !matches!(lower.as_str(), "click" | "press" | "perform") {
+        return Err(format!("{p}.menu: only allowed on click, press or perform"));
     }
-    match op_lower.as_str() {
-        "click" => {
-            require_takeover(obj, path, "click")?;
-            Ok(Step {
-                op: Op::Click,
-                target: Some(require_target(obj, path)?),
-            })
+    let needs_delivery = matches!(
+        lower.as_str(),
+        "click" | "move" | "drag" | "scroll" | "key" | "type"
+    );
+    if needs_delivery && delivery == Delivery::default() {
+        return Err(format!(
+            "{p}.takeover: {name} needs \"background\": true, \"takeover\": true, or both"
+        ));
+    }
+    if !needs_delivery && !(menu.is_some() && matches!(lower.as_str(), "press" | "perform")) {
+        if delivery.background {
+            return Err(format!("{p}.background: not allowed on {name}"));
         }
-        "key" => {
-            require_takeover(obj, path, "key")?;
-            reject_target(obj, path, "key")?;
-            let text = obj
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{path}.key: required string such as \"return\" or \"cmd+shift+g\""))?;
-            let combo =
-                KeyCombo::parse(text).map_err(|e| format!("{path}.key: {e}"))?;
-            Ok(Step {
-                op: Op::Key(combo),
-                target: None,
-            })
-        }
-        "type" => {
-            require_takeover(obj, path, "type")?;
-            reject_target(obj, path, "type")?;
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{path}.text: required string"))?;
-            if text.is_empty() {
-                return Err(format!("{path}.text: must not be empty"));
+        if lower == "activate" {
+            if !delivery.takeover {
+                return Err(format!("{p}.takeover: activate needs \"takeover\": true"));
             }
-            if text.chars().count() > MAX_TYPE_CHARS {
+        } else if delivery.takeover {
+            return Err(format!("{p}.takeover: not allowed on {name}"));
+        }
+    }
+    let mut target = parse_target(o, p)?;
+    let get_text = |key| text(field(o, key, p)?, &format!("{p}.{key}"));
+    let timeout = || {
+        optional(o, "timeoutMs", |v| {
+            ms(v, &format!("{p}.timeoutMs"), MAX_WAIT_MS)
+        })
+    };
+    let hold = || duration(o, "holdMs", p, MAX_HOLD_MS);
+    if o.contains_key("at") && !matches!(lower.as_str(), "click" | "move" | "scroll" | "inserttext")
+    {
+        return Err(format!(
+            "{p}.at: not allowed on {name}; drag uses from and to or path"
+        ));
+    }
+    let op = match lower.as_str() {
+        "click" => {
+            let count = optional(o, "count", |v| integer(v, &format!("{p}.count")))?.unwrap_or(1);
+            if !(1..=3).contains(&count) {
+                return Err(format!("{p}.count: expected 1 to 3"));
+            }
+            let hold = hold()?;
+            if count > 1 && !hold.is_zero() {
+                return Err(format!("{p}.holdMs: cannot hold a multi-click"));
+            }
+            Op::Click {
+                point: point(o, target.take(), p)?,
+                opts: ClickOpts {
+                    button: button(o, p)?,
+                    count: count as u8,
+                    modifiers: modifiers(o, p)?,
+                    keys: held_keys(o, p)?,
+                    hold,
+                    opens_menu: menu.is_some(),
+                },
+            }
+        }
+        "move" => Op::Move(point(o, target.take(), p)?),
+        "drag" => Op::Drag {
+            path: drag_path(o, p)?,
+            opts: DragOpts {
+                button: button(o, p)?,
+                modifiers: modifiers(o, p)?,
+                keys: held_keys(o, p)?,
+                duration: duration(o, "durationMs", p, MAX_WAIT_MS)?,
+            },
+        },
+        "scroll" => {
+            let delta =
+                |k| optional(o, k, |v| finite(v, &format!("{p}.{k}"))).map(|n| n.unwrap_or(0.0));
+            let (dx, dy) = (delta("dx")?, delta("dy")?);
+            if dx == 0.0 && dy == 0.0 {
                 return Err(format!(
-                    "{path}.text: at most {MAX_TYPE_CHARS} characters per type step"
+                    "{p}.dx/dy: at least one scroll delta must be nonzero"
                 ));
             }
-            if let Some(c) = text
+            Op::Scroll {
+                point: point(o, target.take(), p)?,
+                dx,
+                dy,
+                modifiers: modifiers(o, p)?,
+            }
+        }
+        "key" => Op::Key {
+            combo: KeyCombo::parse(get_text("key")?).map_err(|e| format!("{p}.key: {e}"))?,
+            hold: hold()?,
+        },
+        "type" => {
+            let s = get_text("text")?;
+            if s.is_empty() {
+                return Err(format!("{p}.text: must not be empty"));
+            }
+            if s.chars().count() > MAX_TYPE_CHARS {
+                return Err(format!(
+                    "{p}.text: at most {MAX_TYPE_CHARS} characters per type step"
+                ));
+            }
+            if let Some(c) = s
                 .chars()
                 .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
             {
-                return Err(format!(
-                    "{path}.text: control character U+{:04X} cannot be typed (only newline and tab can)",
-                    c as u32
-                ));
+                return Err(format!("{p}.text: control character U+{:04X} cannot be typed (only newline and tab can)", c as u32));
             }
-            Ok(Step {
-                op: Op::Type(text.to_string()),
-                target: None,
-            })
+            Op::Type(s.into())
         }
-        "press" => Ok(Step {
-            op: Op::Press,
-            target: Some(require_target(obj, path)?),
+        "activate" => Op::Activate,
+        "press" => Op::Press,
+        "perform" => Op::Perform(nonempty(field(o, "action", p)?, &format!("{p}.action"))?.into()),
+        "focus" => Op::Focus,
+        "setvalue" => Op::SetValue(match field(o, "value", p)? {
+            Value::String(s) => ValueArg::Text(s.clone()),
+            Value::Number(n) => ValueArg::Number(
+                n.as_f64()
+                    .ok_or_else(|| format!("{p}.value: expected a finite number"))?,
+            ),
+            Value::Bool(b) => ValueArg::Bool(*b),
+            _ => return Err(format!("{p}.value: expected a string, number or boolean")),
         }),
-        "focus" => Ok(Step {
-            op: Op::Focus,
-            target: Some(require_target(obj, path)?),
-        }),
-        "perform" => {
-            let action = obj
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{path}.action: required string (e.g. \"showmenu\")"))?;
-            Ok(Step {
-                op: Op::Perform(action.to_string()),
-                target: Some(require_target(obj, path)?),
-            })
-        }
-        "setvalue" => {
-            let value = match obj.get("value") {
-                Some(Value::String(s)) => ValueArg::Text(s.clone()),
-                Some(Value::Number(n)) => ValueArg::Number(n.as_f64().unwrap_or(0.0)),
-                Some(Value::Bool(b)) => ValueArg::Bool(*b),
-                _ => return Err(format!("{path}.value: required string, number or boolean")),
-            };
-            Ok(Step {
-                op: Op::SetValue(value),
-                target: Some(require_target(obj, path)?),
-            })
-        }
-        "inserttext" => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{path}.text: required string"))?;
-            Ok(Step {
-                op: Op::InsertText(text.to_string()),
-                target: Some(require_target(obj, path)?),
-            })
-        }
+        "inserttext" => Op::InsertText {
+            text: get_text("text")?.into(),
+            at: optional(o, "at", |v| match text(v, &format!("{p}.at"))? {
+                "end" => Ok(InsertAt::End),
+                "selection" => Ok(InsertAt::Selection),
+                _ => Err(format!("{p}.at: expected end or selection")),
+            })?
+            .unwrap_or(InsertAt::End),
+        },
+        "selecttext" => Op::SelectText {
+            selection: text_match(o, p)?,
+            place: optional(o, "place", |v| match text(v, &format!("{p}.place"))? {
+                "select" => Ok(Place::Select),
+                "before" => Ok(Place::Before),
+                "after" => Ok(Place::After),
+                _ => Err(format!("{p}.place: expected select, before or after")),
+            })?
+            .unwrap_or(Place::Select),
+        },
+        "menu" => Op::Menu(
+            menu_path(o, "path", p)?.ok_or_else(|| format!("{p}.path: a menu path is required"))?,
+        ),
+        "read" => Op::Read(optional(o, "as", |v| {
+            nonempty(v, &format!("{p}.as")).map(str::to_owned)
+        })?),
+        "window" => Op::Window {
+            filter: window_filter(o, p)?,
+            timeout_ms: timeout()?,
+        },
         "wait" => {
-            if let Some(until) = obj.get("until") {
-                let expect = parse_expect(until, &format!("{path}.until"))?;
-                let timeout = obj
-                    .get("timeoutMs")
-                    .or_else(|| obj.get("ms"))
-                    .map(|t| as_ms(t, &format!("{path}.timeoutMs")))
-                    .transpose()?;
-                return Ok(Step {
-                    op: Op::Until {
-                        expect,
-                        timeout_ms: timeout,
-                    },
-                    target: None,
-                });
+            if let Some(until) = o.get("until") {
+                let timeout_ms = if o.contains_key("timeoutMs") {
+                    timeout()?
+                } else {
+                    optional(o, "ms", |v| ms(v, &format!("{p}.ms"), MAX_WAIT_MS))?
+                };
+                Op::Until {
+                    expect: parse_expect(until, &format!("{p}.until"))?,
+                    timeout_ms,
+                }
+            } else {
+                Op::Sleep(ms(field(o, "ms", p)?, &format!("{p}.ms"), MAX_WAIT_MS)?)
             }
-            let ms = obj
-                .get("ms")
-                .ok_or_else(|| format!("{path}: wait needs ms (a pause) or until (a condition)"))?;
-            Ok(Step {
-                op: Op::Sleep(as_ms(ms, &format!("{path}.ms"))?),
-                target: None,
-            })
         }
-        other => Err(format!(
-            "{path}.op: unknown op '{other}' (expected press, perform, setValue, insertText, focus, wait, click, key, type)"
-        )),
+        _ => return Err(format!("{p}.op: unknown op {name:?} (expected {OPS})")),
+    };
+    match op {
+        Op::Press
+        | Op::Perform(_)
+        | Op::Focus
+        | Op::SetValue(_)
+        | Op::InsertText { .. }
+        | Op::SelectText { .. }
+        | Op::Read(_) => {
+            target = Some(required_target(target, p)?);
+        }
+        Op::Key { .. } | Op::Type(_) => {}
+        _ if target.is_some() => {
+            return Err(format!("{p}.target: {name} does not take a target here"))
+        }
+        _ => {}
     }
+    Ok(Step {
+        op,
+        target,
+        delivery,
+        menu,
+    })
 }
 
-fn parse_item(v: &Value, index: usize) -> Result<Item, String> {
-    let path = format!("items[{index}]");
-    let obj = v
-        .as_object()
-        .ok_or_else(|| format!("{path}: expected an object"))?;
-    let id = match obj.get("id") {
+fn parse_item(
+    v: &Value,
+    index: usize,
+    display: bool,
+    maybe_window: &mut bool,
+) -> Result<Item, String> {
+    let p = format!("items[{index}]");
+    let o = object(v, &p)?;
+    let id = match o.get("id") {
         None | Some(Value::Null) => Value::from(index as u64),
         Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
-        Some(_) => return Err(format!("{path}.id: expected a string or number")),
+        _ => return Err(format!("{p}.id: expected a string or number")),
     };
-    let steps = match obj.get("steps") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(a)) => a
+    let steps = optional(o, "steps", |v| {
+        v.as_array()
+            .ok_or_else(|| format!("{p}.steps: expected an array"))?
             .iter()
             .enumerate()
-            .map(|(i, s)| parse_step(s, &format!("{path}.steps[{i}]")))
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err(format!("{path}.steps: expected an array")),
-    };
-    let expect = match obj.get("expect") {
-        None | Some(Value::Null) => None,
-        Some(e) => Some(parse_expect(e, &format!("{path}.expect"))?),
-    };
+            .map(|(i, v)| {
+                let path = format!("{p}.steps[{i}]");
+                let step = parse_step(v, &path)?;
+                if display && step.delivery.background {
+                    return Err(format!("{path}.background: not allowed in a display plan"));
+                }
+                if !*maybe_window && step.needs_window() {
+                    return Err(format!(
+                        "{path}: {} needs a window; use a window step first",
+                        step.op_name()
+                    ));
+                }
+                *maybe_window |= matches!(step.op, Op::Window { .. });
+                Ok(step)
+            })
+            .collect()
+    })?
+    .unwrap_or_default();
+    let expect = optional(o, "expect", |v| parse_expect(v, &format!("{p}.expect")))?;
+    if !*maybe_window && matches!(expect, Some(Expect::Element { .. })) {
+        return Err(format!(
+            "{p}.expect: an element needs a window; use a window step first"
+        ));
+    }
     Ok(Item { id, steps, expect })
 }
 
 pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
-    let obj = v.as_object().ok_or("arguments must be an object")?;
-    let optional_str = |key: &str| -> Result<Option<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-            Some(Value::String(_)) => Err(format!("{key}: must not be empty")),
-            Some(_) => Err(format!("{key}: expected a string")),
-        }
+    let o = object(v, "arguments")?;
+    let get = |key| optional(o, key, |v| nonempty(v, key).map(str::to_owned));
+    let window = match (get("window")?, get("app")?, get("display")?) {
+        (Some(w), None, None) => WindowRef::Id(w),
+        (None, Some(a), None) => WindowRef::App(a),
+        (None, None, Some(d)) => WindowRef::Display(d),
+        _ => return Err("window/app/display: give exactly one of window (e.g. w1), app, or display (a display id or active)".into()),
     };
-    let window = match (optional_str("window")?, optional_str("app")?) {
-        (Some(w), None) => WindowRef::Id(w),
-        (None, Some(a)) => WindowRef::App(a),
-        (Some(_), Some(_)) => {
-            return Err("give either window (an id from desktop_windows) or app, not both".into())
-        }
-        (None, None) => {
-            return Err(
-                "window or app: exactly one is required (a window id from desktop_windows, e.g. \"w1\", or an app name)"
-                    .into(),
-            )
-        }
-    };
-    let items = obj
+    let display = matches!(window, WindowRef::Display(_));
+    let mut maybe_window = !display;
+    let items = o
         .get("items")
         .and_then(Value::as_array)
         .ok_or("items: required array")?
         .iter()
         .enumerate()
-        .map(|(i, it)| parse_item(it, i))
-        .collect::<Result<Vec<_>, _>>()?;
-    let settle_ms = match obj.get("settleMs") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(as_ms(v, "settleMs")?),
-    };
-    let stop_on_mismatch = match obj.get("stopOnMismatch") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err("stopOnMismatch: expected a boolean".to_string()),
-    };
+        .map(|(i, v)| parse_item(v, i, display, &mut maybe_window))
+        .collect::<Result<_, _>>()?;
+    let settle_ms = optional(o, "settleMs", |v| ms(v, "settleMs", MAX_WAIT_MS))?;
+    let stop_on_mismatch = optional(o, "stopOnMismatch", |v| {
+        v.as_bool()
+            .ok_or("stopOnMismatch: expected a boolean".to_owned())
+    })?
+    .unwrap_or(false);
     Ok(RunArgs {
         window,
         items,
@@ -552,229 +1014,137 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_all_target_spellings() {
-        let args = parse_run_args(&json!({
-            "window": "w1",
-            "items": [{
-                "id": "a",
-                "steps": [
-                    {"op": "press", "target": {"role": "button", "name": "7"}},
-                    {"op": "press", "target": "e12"},
-                    {"op": "press", "target": {"ref": "e3"}},
-                    {"op": "press", "ref": "e4"},
-                    {"op": "press", "role": "AXButton", "name": "8"},
-                ],
-                "expect": {"target": {"role": "statictext", "name": "x"}, "equals": "56"}
-            }]
-        }))
-        .unwrap();
+    fn parses_existing_and_extended_target_spellings() {
+        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
+            {"op": "press", "target": {"role": "button", "name": "7"}},
+            {"op": "press", "target": "e12"},
+            {"op": "press", "target": {"ref": "e3"}},
+            {"op": "press", "ref": "e4"},
+            {"op": "press", "role": "AXButton", "name": "8"},
+            {"op": "key", "key": "return", "target": {"contains": "Title", "value": "a", "nth": 1}, "background": true}
+        ], "expect": {"target": {"role": "statictext", "name": "x"}, "equals": "56"}}]})).unwrap();
         let steps = &args.items[0].steps;
-        assert_eq!(
-            steps[0].target,
-            Some(Target::Query {
-                role: Some("button".into()),
-                name: Some("7".into())
-            })
-        );
         assert_eq!(steps[1].target, Some(Target::Ref(12)));
         assert_eq!(steps[2].target, Some(Target::Ref(3)));
         assert_eq!(steps[3].target, Some(Target::Ref(4)));
-        assert!(matches!(steps[4].target, Some(Target::Query { .. })));
         assert!(
-            matches!(&args.items[0].expect.as_ref().unwrap().cond, Condition::Equals(s) if s == "56")
+            matches!(&steps[5].target, Some(Target::Query { contains: Some(c), value: Some(v), nth: Some(1), .. }) if c == "Title" && v == "a")
         );
+        assert!(
+            matches!(&args.items[0].expect, Some(Expect::Element { condition: Condition::Equals(s), .. }) if s == "56")
+        );
+        assert!(!args.uses_takeover());
     }
 
     #[test]
-    fn window_is_named_by_exactly_one_of_id_or_app() {
-        let by_id = parse_run_args(&json!({"window": "w1", "items": []})).unwrap();
-        assert_eq!(by_id.window, WindowRef::Id("w1".into()));
-        let by_app = parse_run_args(&json!({"app": "Calculator", "items": []})).unwrap();
-        assert_eq!(by_app.window, WindowRef::App("Calculator".into()));
-        for bad in [
-            json!({"window": "w1", "app": "Calculator", "items": []}),
+    fn errors_name_the_bad_field_and_disambiguate_delivery() {
+        for (step, path) in [
+            (json!({"op": "jump"}), "op"),
+            (json!({"op": "press"}), "target"),
+            (json!({"op": "click", "target": "e1"}), "takeover"),
+            (json!({"op": "activate", "background": true}), "background"),
+            (
+                json!({"op": "type", "text": "x", "background": "true"}),
+                "background",
+            ),
+            (
+                json!({"op": "focus", "target": "e1", "takeover": true}),
+                "takeover",
+            ),
+            (
+                json!({"op": "key", "key": "hyper+a", "takeover": true}),
+                "key",
+            ),
+            (
+                json!({"op": "click", "target": "e1", "holdMs": 5, "count": 2, "takeover": true}),
+                "holdMs",
+            ),
+            (
+                json!({"op": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "frame": "f2"}], "takeover": true}),
+                "path[1].y",
+            ),
+            (
+                json!({"op": "scroll", "at": {"x": 1, "y": 2}, "dx": 0, "takeover": true}),
+                "dx",
+            ),
+            (
+                json!({"op": "selectText", "target": "e1", "start": 4, "end": 3}),
+                "end",
+            ),
+            (
+                json!({"op": "wait", "until": {"target": "e1", "state": "glowing"}}),
+                "until.state",
+            ),
+            (
+                json!({"op": "wait", "until": {"target": "e1", "pattern": "("}}),
+                "until.pattern",
+            ),
+            (json!({"op": "wait", "ms": 999999}), "ms"),
+            (
+                json!({"op": "press", "target": {"ref": "e1", "name": "x"}}),
+                "target.ref",
+            ),
+            (
+                json!({"op": "type", "text": "a\u{1b}b", "takeover": true}),
+                "text",
+            ),
+        ] {
+            let err =
+                parse_run_args(&json!({"window": "w1", "items": [{"steps": [step]}]})).unwrap_err();
+            assert!(err.contains(&format!("items[0].steps[0].{path}")), "{err}");
+            if step["op"] == "click" && step.get("holdMs").is_none() {
+                assert!(
+                    err.contains("\"background\": true") && err.contains("\"takeover\": true"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_is_rejected_before_running_and_typed_text_has_the_original_limit() {
+        let parse = |s| parse_run_args(&json!({"window": "w1", "items": [{"steps": [s]}]}));
+        for step in [
+            json!({"op": "click", "target": "e1"}),
+            json!({"op": "key", "key": "return", "takeover": false}),
+            json!({"op": "type", "text": "x", "takeover": null}),
+        ] {
+            assert!(parse(step)
+                .unwrap_err()
+                .contains("\"background\": true, \"takeover\": true"));
+        }
+        for invalid in [
+            json!({"window": "w1", "app": "Editor", "items": []}),
+            json!({"window": "w1", "display": "active", "items": []}),
             json!({"items": []}),
-            json!({"app": "", "items": []}),
-            json!({"app": 3, "items": []}),
+            json!({"app": " ", "items": []}),
+            json!({"app": 5, "items": []}),
         ] {
-            assert!(parse_run_args(&bad).is_err(), "{bad}");
+            assert!(parse_run_args(&invalid).is_err(), "{invalid}");
         }
-    }
-
-    #[test]
-    fn errors_name_the_offending_path() {
-        let e = parse_run_args(
-            &json!({"window": "w1", "items": [{"steps": [{"op": "jump", "target": "e1"}]}]}),
-        )
-        .unwrap_err();
-        assert!(e.contains("items[0].steps[0].op"), "{e}");
-        let e = parse_run_args(&json!({"window": "w1", "items": [{"steps": [{"op": "press"}]}]}))
-            .unwrap_err();
-        assert!(e.contains("target is required"), "{e}");
-        let e = parse_run_args(&json!({"window": "w1", "items": [{"expect": {"target": "e1"}}]}))
-            .unwrap_err();
-        assert!(e.contains("exactly one"), "{e}");
-        let e = parse_run_args(
-            &json!({"window": "w1", "items": [{"expect": {"target": "e1", "state": "glowing"}}]}),
-        )
-        .unwrap_err();
-        assert!(e.contains("glowing"), "{e}");
-        let e = parse_run_args(
-            &json!({"window": "w1", "items": [{"expect": {"target": "e1", "pattern": "("}}]}),
-        )
-        .unwrap_err();
-        assert!(e.contains("regular expression"), "{e}");
-    }
-
-    #[test]
-    fn wait_forms_and_limits() {
-        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
-            {"op": "wait", "ms": 50},
-            {"op": "wait", "until": {"target": "e1", "state": "checked"}, "timeoutMs": 200},
-        ]}]}))
-        .unwrap();
-        assert!(matches!(args.items[0].steps[0].op, Op::Sleep(50)));
-        assert!(matches!(
-            args.items[0].steps[1].op,
-            Op::Until {
-                timeout_ms: Some(200),
-                ..
-            }
-        ));
-        assert!(parse_run_args(
-            &json!({"window": "w1", "items": [{"steps": [{"op": "wait", "ms": 999999}]}]})
-        )
-        .is_err());
+        let text = "猫".repeat(MAX_TYPE_CHARS);
+        assert!(parse(json!({"op": "type", "text": text, "background": true})).is_ok());
         assert!(
-            parse_run_args(&json!({"window": "w1", "items": [{"steps": [{"op": "wait"}]}]}))
-                .is_err()
+            parse(json!({"op": "type", "text": text + "a", "background": true}))
+                .unwrap_err()
+                .contains("at most")
         );
+        assert!(parse(json!({"op": "type", "text": "猫\tb\n", "takeover": true})).is_ok());
+        assert!(parse(json!({"op": "type", "text": "", "takeover": true})).is_err());
     }
 
     #[test]
-    fn item_id_defaults_to_its_index() {
-        let args = parse_run_args(&json!({"window": "w1", "items": [{}, {"id": 7}]})).unwrap();
-        assert_eq!(args.items[0].id, json!(0));
-        assert_eq!(args.items[1].id, json!(7));
-    }
-
-    #[test]
-    fn ref_and_query_cannot_be_mixed() {
-        let e = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
-            {"op": "press", "target": {"ref": "e1", "name": "x"}}
-        ]}]}))
-        .unwrap_err();
-        assert!(e.contains("either ref or role/name"), "{e}");
-    }
-
-    fn one_step(step: Value) -> Result<RunArgs, String> {
-        parse_run_args(&json!({"window": "w1", "items": [{"steps": [step]}]}))
-    }
-
-    #[test]
-    fn synthetic_steps_are_refused_without_takeover_true() {
-        for step in [
-            json!({"op": "click", "target": {"role": "button", "name": "OK"}}),
-            json!({"op": "key", "key": "return"}),
-            json!({"op": "type", "text": "hi"}),
-        ] {
-            for takeover in [None, Some(json!(false)), Some(Value::Null)] {
-                let mut step = step.clone();
-                if let Some(t) = takeover {
-                    step["takeover"] = t;
-                }
-                let e = one_step(step.clone()).unwrap_err();
-                assert!(e.contains("items[0].steps[0].takeover"), "{step}: {e}");
-                assert!(e.contains("\"takeover\": true"), "{e}");
-            }
-            let mut step = step;
-            step["takeover"] = json!("true");
-            let e = one_step(step).unwrap_err();
-            assert!(e.contains("expected a boolean"), "{e}");
-        }
-    }
-
-    #[test]
-    fn synthetic_steps_parse_with_takeover_true() {
-        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
-            {"op": "click", "target": {"role": "button", "name": "OK"}, "takeover": true},
-            {"op": "click", "ref": "e7", "takeover": true},
-            {"op": "key", "key": "cmd+shift+g", "takeover": true},
-            {"op": "type", "text": "한글 abc\n", "takeover": true},
-        ]}]}))
-        .unwrap();
-        let steps = &args.items[0].steps;
-        assert!(matches!(steps[0].op, Op::Click));
-        assert_eq!(
-            steps[0].target,
-            Some(Target::Query {
-                role: Some("button".into()),
-                name: Some("OK".into())
-            })
-        );
-        assert_eq!(steps[1].target, Some(Target::Ref(7)));
-        assert!(matches!(&steps[2].op, Op::Key(c) if c.to_string() == "cmd+shift+g"));
-        assert!(steps[2].target.is_none());
-        assert!(matches!(&steps[3].op, Op::Type(t) if t == "한글 abc\n"));
-        assert_eq!(
-            steps.iter().map(Step::op_name).collect::<Vec<_>>(),
-            ["click", "click", "key", "type"]
-        );
-        assert!(args.uses_takeover());
-    }
-
-    #[test]
-    fn takeover_is_only_for_synthetic_steps() {
-        for step in [
-            json!({"op": "press", "target": "e1", "takeover": true}),
-            json!({"op": "wait", "ms": 5, "takeover": true}),
-            json!({"op": "focus", "target": "e1", "takeover": true}),
-        ] {
-            let e = one_step(step.clone()).unwrap_err();
-            assert!(e.contains("only click, key and type"), "{step}: {e}");
-        }
-        // false is the same as absent.
-        let args = one_step(json!({"op": "press", "target": "e1", "takeover": false})).unwrap();
-        assert!(!args.uses_takeover());
-        let args = parse_run_args(&json!({"window": "w1", "items": [{"steps": [
-            {"op": "press", "target": "e1"}, {"op": "wait", "ms": 1}]}]}))
-        .unwrap();
-        assert!(!args.uses_takeover());
-    }
-
-    #[test]
-    fn key_and_type_take_no_target_and_need_their_text() {
-        for step in [
-            json!({"op": "key", "key": "return", "target": "e1", "takeover": true}),
-            json!({"op": "type", "text": "x", "role": "textfield", "takeover": true}),
-        ] {
-            let e = one_step(step.clone()).unwrap_err();
-            assert!(e.contains("takes no target"), "{step}: {e}");
-        }
-        let e = one_step(json!({"op": "key", "takeover": true})).unwrap_err();
-        assert!(e.contains("items[0].steps[0].key"), "{e}");
-        let e = one_step(json!({"op": "key", "key": "hyper+a", "takeover": true})).unwrap_err();
-        assert!(
-            e.contains("items[0].steps[0].key") && e.contains("not a modifier"),
-            "{e}"
-        );
-        let e = one_step(json!({"op": "type", "takeover": true})).unwrap_err();
-        assert!(e.contains("items[0].steps[0].text"), "{e}");
-        let e = one_step(json!({"op": "click", "takeover": true})).unwrap_err();
-        assert!(e.contains("target is required"), "{e}");
-    }
-
-    #[test]
-    fn typed_text_is_bounded_and_printable() {
-        let e = one_step(json!({"op": "type", "text": "", "takeover": true})).unwrap_err();
-        assert!(e.contains("must not be empty"), "{e}");
-        let long = "a".repeat(MAX_TYPE_CHARS + 1);
-        let e = one_step(json!({"op": "type", "text": long, "takeover": true})).unwrap_err();
-        assert!(e.contains("at most"), "{e}");
-        let exact = "a".repeat(MAX_TYPE_CHARS);
-        assert!(one_step(json!({"op": "type", "text": exact, "takeover": true})).is_ok());
-        let e = one_step(json!({"op": "type", "text": "a\u{1b}b", "takeover": true})).unwrap_err();
-        assert!(e.contains("U+001B"), "{e}");
-        assert!(one_step(json!({"op": "type", "text": "a\tb\nc", "takeover": true})).is_ok());
+    fn display_only_allows_screen_steps_until_a_window_can_be_selected() {
+        let invalid = json!({"display": "active", "items": [{"steps": [{"op": "move", "target": "e1", "takeover": true}]}]});
+        assert!(parse_run_args(&invalid)
+            .unwrap_err()
+            .contains("items[0].steps[0]"));
+        let valid = json!({"display": "active", "items": [{"steps": [
+            {"op": "wait", "until": {"window": {"app": "Editor"}, "state": "exists"}},
+            {"op": "move", "at": {"x": 0, "y": 2}, "takeover": true},
+            {"op": "window", "app": "Editor"},
+            {"op": "press", "target": "e1"}
+        ]}]});
+        assert!(parse_run_args(&valid).is_ok());
     }
 }

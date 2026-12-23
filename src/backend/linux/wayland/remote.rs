@@ -1,0 +1,561 @@
+//! Portal-owned input session and its monitor coordinate spaces.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+
+use super::*;
+use crate::backend::{Rect, TakeoverError};
+
+const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
+const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+const DEVICES: u32 = 3; // keyboard and pointer
+const CALL_WAIT: Duration = Duration::from_secs(2);
+const PROMPT_WAIT: Duration = Duration::from_secs(30);
+const CLEANUP_WAIT: Duration = Duration::from_millis(500);
+const TOKEN_MAX: u64 = 1024;
+type Options<'a> = HashMap<&'static str, Value<'a>>;
+type Results = HashMap<String, OwnedValue>;
+
+fn unavailable(message: impl Into<String>) -> TakeoverError {
+    TakeoverError::unavailable(message)
+}
+
+async fn timed<T>(wait: Duration, f: impl Future<Output = T>) -> Option<T> {
+    or(async { Some(f.await) }, async {
+        Timer::after(wait).await;
+        None
+    })
+    .await
+}
+
+async fn checked<T>(
+    wait: Duration,
+    what: &str,
+    f: impl Future<Output = zbus::Result<T>>,
+) -> Result<T, TakeoverError> {
+    timed(wait, f)
+        .await
+        .ok_or_else(|| unavailable(format!("the Wayland portal did not answer {what}")))?
+        .map_err(|e| unavailable(format!("the Wayland portal failed {what}: {e}")))
+}
+
+async fn available(conn: &Connection) -> Result<(), TakeoverError> {
+    let prop = conn.call_method(
+        Some(PORTAL_BUS),
+        PORTAL_PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(REMOTE, "AvailableDeviceTypes"),
+    );
+    let reply = match timed(CALL_WAIT, prop).await {
+        Some(Ok(reply)) => reply,
+        Some(Err(e)) => {
+            return Err(unavailable(format!(
+                "xdg-desktop-portal did not expose RemoteDesktop.AvailableDeviceTypes ({e}); \
+                 install or select a portal backend that provides RemoteDesktop keyboard and pointer input"
+            )))
+        }
+        None => return Err(unavailable("xdg-desktop-portal did not answer the RemoteDesktop capability query")),
+    };
+    let devices = reply
+        .body()
+        .deserialize::<OwnedValue>()
+        .ok()
+        .and_then(|v| v.downcast_ref::<u32>().ok());
+    if devices.is_some_and(|types| types & DEVICES == DEVICES) {
+        Ok(())
+    } else {
+        Err(unavailable(
+            "the RemoteDesktop portal does not provide both keyboard and pointer input",
+        ))
+    }
+}
+
+/// Queries capabilities without opening a session or asking permission.
+pub fn input_support() -> Result<(), TakeoverError> {
+    block_on(async {
+        let conn = checked(
+            CALL_WAIT,
+            "the session bus connection",
+            Connection::session(),
+        )
+        .await?;
+        available(&conn).await
+    })
+}
+
+fn token_path() -> Result<PathBuf, String> {
+    let absolute = |var| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+        .map(|state| state.join("a11y-autopilot/remote-desktop-token"))
+        .ok_or_else(|| {
+            "set XDG_STATE_HOME or HOME to an absolute path for the input restore token".into()
+        })
+}
+
+fn read_token() -> Result<Option<String>, String> {
+    let path = token_path()?;
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot open the input restore token {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    let metadata = f
+        .metadata()
+        .map_err(|e| format!("cannot inspect the input restore token: {e}"))?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.len() > TOKEN_MAX
+    {
+        return Err(format!(
+            "{} must be a private regular file (mode 0600); remove it to authorize input again",
+            path.display()
+        ));
+    }
+    let mut token = String::new();
+    f.take(TOKEN_MAX + 1)
+        .read_to_string(&mut token)
+        .map_err(|e| format!("cannot read the input restore token: {e}"))?;
+    if token.is_empty() || token.len() as u64 > TOKEN_MAX || token.chars().any(char::is_control) {
+        return Err(format!(
+            "{} does not contain a valid input restore token; remove it to authorize input again",
+            path.display()
+        ));
+    }
+    Ok(Some(token))
+}
+
+fn save_token(token: &str) -> Result<(), String> {
+    let path = token_path()?;
+    let parent = path
+        .parent()
+        .ok_or("the input restore token has no parent directory")?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let staging = parent.join(request_token());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|e| {
+            format!(
+                "cannot create an input restore token in {}: {e}",
+                parent.display()
+            )
+        })?;
+    if let Err(e) = file
+        .write_all(token.as_bytes())
+        .and_then(|_| fs::rename(&staging, &path))
+    {
+        let _ = fs::remove_file(staging);
+        return Err(format!(
+            "cannot save the input restore token {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes the local credential for restoring a prior portal grant.
+pub fn forget_input_token() -> Result<(), String> {
+    let path = token_path()?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove the input restore token {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn request_token() -> String {
+    format!(
+        "a11y_{}_{}_{}",
+        std::process::id(),
+        REQUESTS.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
+fn request_path(
+    conn: &Connection,
+    kind: &str,
+    token: &str,
+) -> Result<OwnedObjectPath, TakeoverError> {
+    let name = conn
+        .unique_name()
+        .ok_or_else(|| unavailable("the portal session bus has no unique client name"))?;
+    let sender = name.as_str().trim_start_matches(':').replace('.', "_");
+    OwnedObjectPath::try_from(format!(
+        "/org/freedesktop/portal/desktop/{kind}/{sender}/{token}"
+    ))
+    .map_err(|e| unavailable(format!("cannot construct the portal {kind} path: {e}")))
+}
+
+async fn close(conn: &Connection, owner: &str, path: &OwnedObjectPath, iface: &str) -> bool {
+    matches!(
+        timed(
+            CLEANUP_WAIT,
+            conn.call_method(Some(owner), path.as_str(), Some(iface), "Close", &())
+        )
+        .await,
+        Some(Ok(_))
+    )
+}
+
+/// Waits for one request's response and withdraws a request that never completes.
+/// The handle is predicted so a method reply that does not arrive can be withdrawn too.
+async fn request<'a, B>(
+    conn: &Connection,
+    owner: &str,
+    iface: &str,
+    method: &str,
+    wait: Duration,
+    body: impl FnOnce(&'a str) -> B,
+    token: &'a str,
+) -> Result<Results, TakeoverError>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let predicted = request_path(conn, "request", token)?;
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(owner)
+        .and_then(|b| b.interface(REQUEST_IFACE))
+        .and_then(|b| b.member("Response"))
+        .map_err(|e| unavailable(format!("cannot subscribe to input portal responses: {e}")))?
+        .build();
+    let mut replies = checked(
+        CALL_WAIT,
+        "the input response subscription",
+        MessageStream::for_match_rule(rule, conn, None),
+    )
+    .await?;
+    let mut handle = predicted;
+    let outcome = timed(wait, async {
+        let msg = conn
+            .call_method(Some(owner), PORTAL_PATH, Some(iface), method, &body(token))
+            .await?;
+        handle = msg.body().deserialize()?;
+        while let Some(reply) = replies.next().await {
+            let reply = reply?;
+            if reply
+                .header()
+                .path()
+                .is_some_and(|p| p.as_str() == handle.as_str())
+            {
+                return reply.body().deserialize::<(u32, Results)>();
+            }
+        }
+        Err(zbus::Error::Failure(
+            "the bus closed while waiting for the permission response".into(),
+        ))
+    })
+    .await;
+    match outcome {
+        Some(Ok((0, results))) => Ok(results),
+        Some(Ok((code, _))) => Err(unavailable(format!(
+            "the Wayland portal refused {method} (response {code}); approve keyboard, pointer and screen sharing \
+             in the desktop permission dialog, or run `a11y-autopilot install --allow-input` on KDE"
+        ))),
+        Some(Err(e)) => {
+            close(conn, owner, &handle, REQUEST_IFACE).await;
+            Err(unavailable(format!("the Wayland portal failed {method}: {e}")))
+        }
+        None => {
+            close(conn, owner, &handle, REQUEST_IFACE).await;
+            Err(unavailable(if method == "Start" {
+                "the Wayland portal did not answer within 30 s; a permission dialog may have been on screen and the request was closed. \
+                 Retry and allow keyboard, pointer and screen sharing (choose to remember permission if desired), \
+                 or run `a11y-autopilot install --allow-input` on KDE to avoid the prompt".into()
+            } else {
+                format!("the Wayland portal did not answer {method} in time; the request was closed")
+            }))
+        }
+    }
+}
+
+pub struct RemoteDesktop {
+    conn: Connection,
+    owner: String,
+    session: Option<OwnedObjectPath>,
+    /// PipeWire node identifiers are used for coordinates; no video is read.
+    pub streams: Vec<(u32, Rect)>,
+}
+
+fn rect_from_stream(props: &Results) -> Option<Rect> {
+    let (x, y): (i32, i32) = props.get("position")?.try_clone().ok()?.try_into().ok()?;
+    let (width, height): (i32, i32) = props.get("size")?.try_clone().ok()?.try_into().ok()?;
+    let rect = Rect::new(x.into(), y.into(), width.into(), height.into());
+    rect.is_usable().then_some(rect)
+}
+
+impl RemoteDesktop {
+    /// Starts the portal session. The input session contract has no cancellation
+    /// hook at this stage, so the permission dialog may block for up to 30 s.
+    pub fn start() -> Result<Self, TakeoverError> {
+        block_on(async {
+            let conn = checked(
+                CALL_WAIT,
+                "the session bus connection",
+                Connection::session(),
+            )
+            .await?;
+            let (registration, owner) =
+                checked(CALL_WAIT, "application id registration", register(&conn)).await?;
+            if let Registration::Refused(reason) = registration {
+                return Err(unavailable(format!("the Wayland portal refused the application id ({reason}); run `a11y-autopilot install` and retry")));
+            }
+            let owner = match owner {
+                Some(owner) => owner,
+                None => timed(CALL_WAIT, portal_owner(&conn))
+                    .await
+                    .flatten()
+                    .ok_or_else(|| unavailable("the Wayland portal is not running"))?,
+            };
+            available(&conn).await?;
+            let session_token = request_token();
+            let session = request_path(&conn, "session", &session_token)?;
+            let mut remote = Self {
+                conn,
+                owner,
+                session: Some(session),
+                streams: Vec::new(),
+            };
+            match remote.configure(&session_token).await {
+                Ok(()) => Ok(remote),
+                Err(e) => {
+                    remote.close_async().await;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    async fn configure(&mut self, session_token: &str) -> Result<(), TakeoverError> {
+        let mut result = request(
+            &self.conn,
+            &self.owner,
+            REMOTE,
+            "CreateSession",
+            CALL_WAIT,
+            |token| {
+                (Options::from([
+                    ("handle_token", Value::from(token)),
+                    ("session_handle_token", Value::from(session_token)),
+                ]),)
+            },
+            &request_token(),
+        )
+        .await?;
+        let handle = result
+            .remove("session_handle")
+            .and_then(|v| {
+                if let Ok(path) = v.downcast_ref::<&str>() {
+                    OwnedObjectPath::try_from(path.to_owned()).ok()
+                } else {
+                    v.try_into().ok()
+                }
+            })
+            .ok_or_else(|| unavailable("the Wayland portal returned no input session handle"))?;
+        self.session = Some(handle);
+        let session = self.session.as_ref().expect("input session was created");
+        let restore_token = read_token().map_err(unavailable)?;
+        request(
+            &self.conn,
+            &self.owner,
+            REMOTE,
+            "SelectDevices",
+            CALL_WAIT,
+            |token| {
+                let mut opts = Options::from([
+                    ("handle_token", Value::from(token)),
+                    ("types", Value::from(DEVICES)),
+                    ("persist_mode", Value::from(2u32)),
+                ]);
+                if let Some(restore_token) = restore_token.as_deref() {
+                    opts.insert("restore_token", Value::from(restore_token));
+                }
+                (session, opts)
+            },
+            &request_token(),
+        )
+        .await?;
+        request(
+            &self.conn,
+            &self.owner,
+            SCREENCAST,
+            "SelectSources",
+            CALL_WAIT,
+            |token| {
+                (
+                    session,
+                    Options::from([
+                        ("handle_token", Value::from(token)),
+                        ("types", Value::from(1u32)),
+                        ("multiple", Value::from(true)),
+                    ]),
+                )
+            },
+            &request_token(),
+        )
+        .await?;
+        let mut response = request(
+            &self.conn,
+            &self.owner,
+            REMOTE,
+            "Start",
+            PROMPT_WAIT,
+            |token| {
+                (
+                    session,
+                    "",
+                    Options::from([("handle_token", Value::from(token))]),
+                )
+            },
+            &request_token(),
+        )
+        .await?;
+        if let Some(token) = response
+            .get("restore_token")
+            .and_then(|v| v.downcast_ref::<&str>().ok())
+        {
+            save_token(token).map_err(unavailable)?;
+        } else if restore_token.is_some() {
+            forget_input_token().map_err(unavailable)?;
+        }
+        let devices = response
+            .get("devices")
+            .and_then(|v| v.downcast_ref::<u32>().ok());
+        if !devices.is_some_and(|mask| mask & DEVICES == DEVICES) {
+            return Err(unavailable("the portal did not grant both keyboard and pointer input; enable both devices in the desktop permission dialog"));
+        }
+        let streams: Vec<(u32, Results)> = response.remove("streams").and_then(|v| v.try_into().ok())
+            .ok_or_else(|| unavailable("the portal did not grant monitor streams for absolute pointer input; allow screen sharing too"))?;
+        self.streams = streams
+            .into_iter()
+            .filter_map(|(id, props)| Some((id, rect_from_stream(&props)?)))
+            .collect();
+        if self.streams.is_empty() {
+            return Err(unavailable("the screen-cast portal returned no monitor positions and sizes for absolute pointer input"));
+        }
+        Ok(())
+    }
+
+    async fn close_async(&mut self) -> bool {
+        match self.session.take() {
+            Some(session) => close(&self.conn, &self.owner, &session, SESSION_IFACE).await,
+            None => true,
+        }
+    }
+
+    pub fn close(&mut self) -> bool {
+        block_on(self.close_async())
+    }
+
+    fn notify<B: serde::Serialize + zbus::zvariant::DynamicType>(
+        &self,
+        method: &str,
+        body: B,
+    ) -> Result<(), TakeoverError> {
+        block_on(timed(
+            CALL_WAIT,
+            self.conn.call_method(
+                Some(self.owner.as_str()),
+                PORTAL_PATH,
+                Some(REMOTE),
+                method,
+                &body,
+            ),
+        ))
+        .ok_or_else(|| {
+            TakeoverError::failed(format!("the Wayland portal did not answer {method}"))
+        })?
+        .map_err(|e| TakeoverError::failed(format!("the Wayland portal rejected {method}: {e}")))?;
+        Ok(())
+    }
+
+    fn path(&self) -> Result<&OwnedObjectPath, TakeoverError> {
+        self.session
+            .as_ref()
+            .ok_or_else(|| TakeoverError::failed("the Wayland input session has ended"))
+    }
+
+    pub fn motion(&self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        let (node, bounds) = self
+            .streams
+            .iter()
+            .find(|(_, bounds)| bounds.contains(x, y))
+            .ok_or_else(|| {
+                TakeoverError::new(
+                    crate::backend::TakeoverErrorKind::Offscreen,
+                    "the point is not on a monitor shared with the Wayland input portal",
+                )
+            })?;
+        self.notify(
+            "NotifyPointerMotionAbsolute",
+            (
+                self.path()?,
+                Options::new(),
+                *node,
+                x - bounds.x,
+                y - bounds.y,
+            ),
+        )
+    }
+
+    pub fn button(&self, code: i32, down: bool) -> Result<(), TakeoverError> {
+        self.notify(
+            "NotifyPointerButton",
+            (self.path()?, Options::new(), code, u32::from(down)),
+        )
+    }
+
+    pub fn keycode(&self, code: i32, down: bool) -> Result<(), TakeoverError> {
+        self.notify(
+            "NotifyKeyboardKeycode",
+            (self.path()?, Options::new(), code, u32::from(down)),
+        )
+    }
+
+    pub fn keysym(&self, symbol: i32, down: bool) -> Result<(), TakeoverError> {
+        self.notify(
+            "NotifyKeyboardKeysym",
+            (self.path()?, Options::new(), symbol, u32::from(down)),
+        )
+    }
+
+    pub fn scroll(&self, axis: u32, steps: i32) -> Result<(), TakeoverError> {
+        self.notify(
+            "NotifyPointerAxisDiscrete",
+            (self.path()?, Options::new(), axis, steps),
+        )
+    }
+}
+
+impl Drop for RemoteDesktop {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

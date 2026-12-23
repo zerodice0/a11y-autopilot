@@ -9,17 +9,25 @@
 //!
 //! * [`Backend::begin_takeover`](super::Backend::begin_takeover) shows a banner
 //!   on every screen, remembers the frontmost app and the pointer position,
-//!   brings the target app and window to the front and returns a [`Takeover`].
-//! * The [`Takeover`] methods send input. Each of them first re-checks that
+//!   brings the target app and window to the front and returns a [`InputSession`].
+//! * The [`InputSession`] methods send input. Each of them first re-checks that
 //!   nothing makes it unsafe (see [`TakeoverErrorKind`]) and sends nothing when
 //!   a check fails.
-//! * [`Takeover::end`] closes the banner and gives the user back the app in
+//! * [`InputSession::end`] closes the banner and gives the user back the app in
 //!   front and the pointer position.
+//!
+//! A *background* session ([`Backend::begin_background`](super::Backend::begin_background))
+//! has the same methods. It delivers events to the target app only: the user's
+//! pointer does not move, their app stays in front and no banner is shown. What
+//! has no such route fails with [`TakeoverErrorKind::BackgroundUnavailable`]
+//! before anything is sent.
 //!
 //! The engine owns the session: it begins it at the first step that needs it
 //! and ends it when the run ends, however the run ends.
 
-use crate::keys::KeyCombo;
+use std::time::Duration;
+
+use crate::keys::{Key, KeyCombo, Modifiers};
 
 /// A rectangle in screen points: global coordinates with the origin at the top
 /// left of the primary display, y growing downwards.
@@ -76,6 +84,11 @@ pub enum TakeoverErrorKind {
     Obstructed,
     /// The point to click is not on any screen.
     Offscreen,
+    /// This input has no background route; nothing was sent, so it can be sent
+    /// again in a takeover.
+    BackgroundUnavailable,
+    /// The [`StopCheck`] asked to stop. Held keys and buttons were released.
+    Stopped,
     /// The platform call failed.
     Failed,
 }
@@ -92,6 +105,8 @@ impl TakeoverErrorKind {
             TakeoverErrorKind::FocusLost => "focus_lost",
             TakeoverErrorKind::Obstructed => "obstructed",
             TakeoverErrorKind::Offscreen => "offscreen",
+            TakeoverErrorKind::BackgroundUnavailable => "background_unavailable",
+            TakeoverErrorKind::Stopped => "stopped",
             TakeoverErrorKind::Failed => "input_failed",
         }
     }
@@ -128,17 +143,131 @@ impl std::fmt::Display for TakeoverError {
 
 impl std::error::Error for TakeoverError {}
 
-/// One takeover of the pointer and keyboard, from the first synthetic step of a
-/// run until the run ends. Dropping it ends it.
-pub trait Takeover: Send {
-    /// Left click at a point of the screen (see [`Rect`]).
-    fn click(&mut self, x: f64, y: f64) -> Result<(), TakeoverError>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
 
-    /// Presses a key combination (all its keys down, then up).
-    fn key(&mut self, combo: &KeyCombo) -> Result<(), TakeoverError>;
+/// How to click. `ClickOpts::default()` is one plain left click.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClickOpts {
+    pub button: Button,
+    /// 1 to 3; 2 is a double click.
+    pub count: u8,
+    pub modifiers: Modifiers,
+    /// Further keys held down during the click (e.g. space).
+    pub keys: Vec<Key>,
+    /// How long the button stays down; zero for an ordinary click. Not combined
+    /// with `count` above 1.
+    pub hold: Duration,
+    /// The caller expects this click to open a menu and picks an item from it.
+    /// A menu may take the keyboard of the desktop while it is open, so a
+    /// background session refuses a click that would open one without this
+    /// ([`TakeoverErrorKind::BackgroundUnavailable`], nothing is sent).
+    pub opens_menu: bool,
+}
 
-    /// Types `text` as keyboard events. Any Unicode text is accepted.
+impl Default for ClickOpts {
+    fn default() -> Self {
+        Self {
+            button: Button::Left,
+            count: 1,
+            modifiers: Modifiers::default(),
+            keys: Vec::new(),
+            hold: Duration::ZERO,
+            opens_menu: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DragOpts {
+    pub button: Button,
+    pub modifiers: Modifiers,
+    /// Further keys held down during the drag (e.g. space).
+    pub keys: Vec<Key>,
+    /// Time the movement takes in all; zero lets the backend choose.
+    pub duration: Duration,
+}
+
+/// Called at least every 50 ms while input is held down or paced. `true` means:
+/// release everything that is held and return [`TakeoverErrorKind::Stopped`].
+pub type StopCheck<'a> = dyn FnMut() -> bool + 'a;
+
+/// Where a takeover works.
+#[derive(Clone, Copy, Debug)]
+pub enum SessionTarget<'a, E> {
+    /// Brings the window to the front first and puts the previous one back at the end.
+    Window(&'a super::WindowInfo<E>),
+    /// Leaves the windows as they are: the pointer goes to screen points and the
+    /// keys to whatever has the keyboard focus. The checks for forbidden apps and
+    /// password fields apply to the window under the point or with the focus.
+    Screen,
+}
+
+/// One use of synthetic input, from the first step of a run that needs it until
+/// the run ends. Dropping it ends it. Points are screen points (see [`Rect`]).
+///
+/// Every method checks first that nothing makes the input unsafe and sends
+/// nothing when a check fails. No key or button stays down when a method
+/// returns, whatever it returns.
+pub trait InputSession: Send {
+    fn click(
+        &mut self,
+        x: f64,
+        y: f64,
+        opts: &ClickOpts,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError>;
+
+    /// Moves the pointer without pressing anything (hover).
+    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError>;
+
+    /// Presses the button at the first point, moves through the others and
+    /// releases it at the last one. `path` has at least two points.
+    fn drag(
+        &mut self,
+        path: &[(f64, f64)],
+        opts: &DragOpts,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError>;
+
+    /// Turns the wheel over a point. Positive `dy` scrolls down, positive `dx`
+    /// right, in pixels; a wheel notch counts as 100 pixels, at least one notch
+    /// is sent for a delta that is not zero.
+    fn scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        modifiers: Modifiers,
+    ) -> Result<(), TakeoverError>;
+
+    /// Presses a key combination: all its keys down, `hold` long, then up.
+    fn key(
+        &mut self,
+        combo: &KeyCombo,
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError>;
+
+    /// Refuses text the route cannot type completely. Called with a step's whole
+    /// text before its first piece is typed, so that nothing arrives in part.
+    fn check_text(&mut self, _text: &str) -> Result<(), TakeoverError> {
+        Ok(())
+    }
+
+    /// Types `text` as keyboard events. Any Unicode text is accepted unless
+    /// [`check_text`](Self::check_text) refuses it.
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError>;
+
+    /// Leaves the target in front when the session ends instead of putting the
+    /// previous app back (the `activate` step).
+    fn keep_in_front(&mut self) {}
 
     /// Closes the banner and puts back the app that was in front and the
     /// pointer, where the user did not move them meanwhile. Safe to call more

@@ -10,7 +10,9 @@ use super::plan::parse_run_args;
 use super::*;
 use crate::backend::fake::{FakeBackend, FakeEl, FakeState};
 use crate::backend::{
-    ActionKind, AppInfo, Change, Check, Children, InputGuard, Interruption, Rect, Reports, ValueArg,
+    ActionKind, AppInfo, Capabilities, Capture, CaptureRequest, Change, Check, Children,
+    DisplayInfo, InputGuard, InsertAt, Interruption, Rect, Reports, TakeoverErrorKind, ValueArg,
+    WindowState,
 };
 use crate::cancel::CancelToken;
 use crate::lock::InputLock;
@@ -1327,6 +1329,27 @@ fn windows_with_elements_that_report_nothing_are_never_kept() {
     assert!(e.tracked.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_named_app_needs_the_complete_list_only_when_a_match_shows_no_window() {
+    for (bare, complete) in [(vec![], 0), (vec![2], 1), (vec![1, 2], 1)] {
+        let fake = FakeBackend::new();
+        for title in ["First", "Second"] {
+            fake.add_app_window("Editor", None, "editor", title);
+        }
+        let pids: Vec<_> = fake.apps().unwrap().iter().map(|app| app.pid).collect();
+        fake.with(|s| {
+            s.quick_without_windows = Some(bare.iter().map(|n| pids[n - 1]).collect());
+            s.complete_app_lists = 0;
+        });
+        let e = Engine::new(fake, EngineConfig::default());
+        assert_eq!(e.windows(Some("editor")).unwrap().windows.len(), 2);
+        assert_eq!(e.backend.with(|s| s.complete_app_lists), complete);
+        // A part of the name could mean an app outside the quick list.
+        assert_eq!(e.windows(Some("edit")).unwrap().windows.len(), 2);
+        assert_eq!(e.backend.with(|s| s.complete_app_lists), complete + 1);
+    }
+}
+
 struct BatchedFake(FakeBackend);
 
 impl Backend for BatchedFake {
@@ -1365,19 +1388,23 @@ impl Backend for BatchedFake {
         self.0.set_value(el, value)
     }
 
-    fn insert_text(&self, el: &FakeEl, text: &str) -> BackendResult<()> {
-        self.0.insert_text(el, text)
+    fn insert_text(&self, el: &FakeEl, text: &str, at: InsertAt) -> BackendResult<()> {
+        self.0.insert_text(el, text, at)
     }
 
     fn focus(&self, el: &FakeEl) -> BackendResult<()> {
         self.0.focus(el)
     }
 
-    fn screenshot(&self, window: &WindowInfo<FakeEl>) -> BackendResult<Screenshot> {
-        self.0.screenshot(window)
+    fn capture(&self, request: &CaptureRequest<'_, FakeEl>) -> BackendResult<Capture> {
+        self.0.capture(request)
     }
 
-    fn input_guard(&self, app: &AppInfo) -> Box<dyn InputGuard> {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+
+    fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
         self.0.input_guard(app)
     }
 }
@@ -1509,7 +1536,7 @@ fn run_by_app_name_needs_no_prior_window_listing() {
         let r = run(&e, press_plus_plan(json!({ "app": app })));
         assert_eq!((r.done, r.total), (1, 1), "{app}");
         assert!(r.failures.is_empty(), "{app}");
-        assert_eq!(r.window, "w1");
+        assert_eq!(r.window.as_deref(), Some("w1"));
         assert_eq!(e.backend.log().len(), i + 1);
         e.backend
             .with(|s| s.nodes[c.display].value = Some("0".into()));
@@ -1532,8 +1559,8 @@ fn run_by_app_uses_the_window_id_of_desktop_windows() {
         .iter()
         .find(|w| w.app == "Calculator")
         .unwrap();
-    assert_eq!(calc_row.id, r.window);
-    assert!(e.observe(&r.window, None, false).is_ok());
+    assert_eq!(Some(calc_row.id.as_str()), r.window.as_deref());
+    assert!(e.observe(&calc_row.id, None, false).is_ok());
 
     // Asking by id afterwards reaches the same window and reports the same id.
     e.backend
@@ -1774,6 +1801,23 @@ fn typed_text_goes_out_in_short_pieces_in_order() {
         .all(|p| p.chars().count() <= super::run::TYPE_CHUNK_CHARS));
     assert_eq!(pieces.concat(), text, "no character lost or split");
     assert_eq!(e.backend.with(|s| s.takeover.count("banner:start")), 1);
+}
+
+#[test]
+fn text_that_cannot_be_typed_completely_is_not_typed_in_part() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| s.takeover.untypable = Some('한'));
+    let e = engine(fake, "takeover-untypable");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [
+            {"op": "type", "text": "longer than one piece of typed text, 한", "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(r.done, 0);
+    assert!(e.backend.inputs().is_empty(), "{:?}", e.backend.inputs());
 }
 
 #[test]
@@ -2240,6 +2284,638 @@ fn a_forbidden_app_is_not_taken_over() {
         let err = e.run(&args, &CancelToken::new()).unwrap_err();
         assert_eq!(err.code, "forbidden_app", "{app}");
     }
+    assert!(e.backend.inputs().is_empty());
+    assert!(e.backend.takeover_events().is_empty());
+}
+
+#[test]
+fn background_only_runs_without_takeover_support_or_banner() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| {
+        s.background.available = true;
+        s.takeover.unavailable = Some("takeover is unavailable".into());
+        s.takeover.frontmost_other = true;
+    });
+    let e = engine(fake, "background-only");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "click", "target": {"name": "plus"}, "background": true},
+            {"op": "key", "key": "tab", "background": true},
+            {"op": "type", "text": "hello", "background": true}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(
+        e.backend.inputs(),
+        ["click:120,110", "key:tab", "type:hello"]
+    );
+    assert_eq!(
+        e.backend.takeover_events(),
+        [
+            "background:try:Calculator",
+            "background:start:Calculator",
+            "background:stop"
+        ]
+    );
+    e.backend
+        .with(|s| assert_eq!(s.prepared_apps, ["Calculator"]));
+}
+
+#[test]
+fn fallback_only_retries_an_input_that_was_not_sent() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.with(|s| {
+        use TakeoverErrorKind::{BackgroundUnavailable, Failed};
+        s.background.available = true;
+        s.background.input_errors.extend([
+            Some(BackgroundUnavailable),
+            Some(BackgroundUnavailable),
+            Some(Failed),
+            None,
+            Some(BackgroundUnavailable),
+        ]);
+    });
+    let e = engine(fake, "background-fallback");
+    let window = first_window(&e);
+    let past_chunk = "a".repeat(super::run::TYPE_CHUNK_CHARS + 1);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [
+            {"id": 1, "steps": [{"op": "key", "key": "tab", "background": true, "takeover": true}]},
+            {"id": 2, "steps": [{"op": "key", "key": "enter", "background": true, "takeover": true}]},
+            {"id": 3, "steps": [{"op": "key", "key": "escape", "background": true, "takeover": true}]},
+            {"id": 4, "steps": [{"op": "type", "text": past_chunk, "background": true, "takeover": true}]}
+        ]}),
+    );
+    assert_eq!(report.done, 2);
+    assert_eq!(
+        failure_reasons(&report),
+        [
+            ("3".into(), "input_failed".into()),
+            ("4".into(), "input_failed".into())
+        ]
+    );
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(
+        e.backend.inputs(),
+        ["key:tab", "key:return", "type:aaaaaaaaaaaaaaaa"]
+    );
+    e.backend.with(|s| {
+        assert_eq!(s.takeover.count("background:start:Calculator"), 1);
+        assert_eq!(s.takeover.count("banner:start"), 1);
+    });
+}
+
+#[test]
+fn only_background_unavailable_at_start_allows_takeover() {
+    for (kind, expected) in [
+        (TakeoverErrorKind::BackgroundUnavailable, true),
+        (TakeoverErrorKind::SecureInput, false),
+        (TakeoverErrorKind::Failed, false),
+    ] {
+        let fake = FakeBackend::new();
+        calc_with_frames(&fake);
+        fake.with(|s| s.background.start_error = Some(kind));
+        let e = engine(fake, "background-start-fallback");
+        let window = first_window(&e);
+        let report = run(
+            &e,
+            json!({"window": window, "items": [{"steps": [
+                {"op": "key", "key": "tab", "background": true, "takeover": true}
+            ]}]}),
+        );
+        assert_eq!(report.done == 1, expected, "{:?}", report.failures);
+        assert_eq!(e.backend.inputs().len(), usize::from(expected));
+        assert_eq!(
+            e.backend.with(|s| s.takeover.count("banner:start")),
+            usize::from(expected)
+        );
+    }
+}
+
+#[test]
+fn a_stop_while_a_key_is_held_releases_input_and_ends_both_sessions_under_the_lock() {
+    for (cancel, expected) in [
+        (false, StopReason::UserAbort),
+        (true, StopReason::Cancelled),
+    ] {
+        let fake = FakeBackend::new();
+        calc_with_frames(&fake);
+        let token = CancelToken::new();
+        if cancel {
+            let token = token.clone();
+            fake.with(|s| {
+                s.takeover.on_input = Some(Box::new(move |input| {
+                    if input.starts_with("key:space:") {
+                        token.cancel();
+                    }
+                }))
+            });
+        } else {
+            fake.script_guard(2, Interruption::UserAbort);
+        }
+        let e = engine(fake, "held-input-stop");
+        let window = first_window(&e);
+        e.backend.with(|s| {
+            s.background.available = true;
+            s.takeover.lock_probe = Some(e.cfg.lock_path.clone());
+        });
+        let args = parse_run_args(
+            &json!({"window": window, "items": [{"id": "hold", "steps": [
+                {"op": "key", "key": "tab", "background": true},
+                {"op": "key", "key": "space", "takeover": true, "holdMs": 30000},
+                {"op": "type", "text": "not sent", "takeover": true}
+            ]}]}),
+        )
+        .unwrap();
+        let report = e.run(&args, &token).unwrap();
+        let stopped = report.stopped.unwrap();
+        assert_eq!(stopped.reason, expected);
+        assert_eq!(stopped.item, Some(json!("hold")));
+        assert_eq!(stopped.step, Some(1));
+        assert_eq!(
+            e.backend.inputs(),
+            ["key:tab", "key:space:30000ms", "release:key"]
+        );
+        e.backend.with(|s| {
+            assert_eq!(s.takeover.count("banner:stop"), 1);
+            assert_eq!(s.takeover.count("background:stop"), 1);
+            assert_eq!(s.takeover.lock_held_at_end, Some(true));
+            assert_eq!(s.background.lock_held_at_end, Some(true));
+        });
+    }
+}
+
+#[test]
+fn a_window_step_ends_the_old_sessions_and_later_items_use_the_new_app() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let editor = fake.add_app_window("Editor", None, "editor", "Document — 1");
+    let save = fake.with(|s| {
+        s.background.available = true;
+        s.add_button(editor, "Save")
+    });
+    let e = engine(fake, "switch-window");
+    let rows = e.windows(None).unwrap().windows;
+    let source = &rows.iter().find(|w| w.app == "Calculator").unwrap().id;
+    let dest = &rows.iter().find(|w| w.app == "Editor").unwrap().id;
+    let report = run(
+        &e,
+        json!({"window": source, "items": [
+            {"steps": [{"op": "key", "key": "tab", "background": true}, click_plus(),
+                        {"op": "window", "title": "document", "timeoutMs": 0}]},
+            {"steps": [{"op": "press", "target": {"name": "Save"}}, {"op": "activate", "takeover": true}],
+             "expect": {"window": {"title": "document"}, "state": "exists"}},
+            {"expect": {"window": {"title": "Missing"}, "state": "gone"}}
+        ]}),
+    );
+    assert_eq!(report.done, 3, "{:?}", report.failures);
+    assert_eq!(report.window.as_ref(), Some(dest));
+    assert_eq!(e.backend.log(), [format!("press:{save}")]);
+    assert_eq!(
+        e.backend.inputs(),
+        ["key:tab", "click:120,110", "keep_in_front"]
+    );
+    e.backend.with(|s| {
+        assert_eq!(s.prepared_apps, ["Calculator", "Editor"]);
+        assert_eq!(
+            s.guarded_apps,
+            [Some("Calculator".into()), Some("Editor".into())]
+        );
+        assert_eq!(s.takeover.count("restore:front"), 1);
+        let idx = |needle| s.takeover.events.iter().position(|e| e == needle).unwrap();
+        assert!(idx("background:stop") < idx("activate:Editor"));
+        assert!(idx("banner:stop") < idx("activate:Editor"));
+    });
+}
+
+#[test]
+fn a_window_step_refuses_a_forbidden_app_without_switching_or_sending_input() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    fake.add_app_window(
+        "1Password",
+        Some("com.1password.1password"),
+        "1password",
+        "Passwords",
+    );
+    let e = engine(fake, "switch-refuses-password-manager");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [
+            {"id": "forbidden", "steps": [{"op": "window", "app": "1Password", "timeoutMs": 0},
+                    {"op": "type", "text": "not sent", "takeover": true}]},
+            {"steps": [click_plus()]}
+        ]}),
+    );
+    assert_eq!(report.done, 1);
+    assert_eq!(report.window.as_ref(), Some(&window));
+    assert_eq!(
+        failure_reasons(&report),
+        [("\"forbidden\"".into(), "forbidden_app".into())]
+    );
+    assert_eq!(e.backend.inputs(), ["click:120,110"]);
+    e.backend
+        .with(|s| assert_eq!(s.prepared_apps, ["Calculator"]));
+}
+
+#[test]
+fn screenshot_points_follow_a_moved_window_but_never_use_a_stale_size() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    let original = Rect::new(100.0, 100.0, 40.0, 40.0);
+    fake.with(|s| {
+        s.window_states.insert(
+            calc.window,
+            WindowState {
+                frame: Some(original),
+                ..WindowState::default()
+            },
+        );
+    });
+    let e = engine(fake, "run-stale-frame");
+    let window = first_window(&e);
+    let shot = e.screenshot(&window).unwrap();
+    e.backend.with(|s| {
+        s.window_states.get_mut(&calc.window).unwrap().frame = Some(Rect {
+            x: 120.0,
+            ..original
+        })
+    });
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "click", "at": {"x": 0, "y": 0, "frame": shot.frame}, "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(e.backend.inputs(), ["click:130,110"]);
+    e.backend.with(|s| {
+        s.window_states.get_mut(&calc.window).unwrap().frame = Some(Rect {
+            width: 60.0,
+            ..original
+        })
+    });
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "move", "at": {"x": 0, "y": 0}, "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(report.failures[0].reason, "stale_frame");
+    assert_eq!(e.backend.inputs(), ["click:130,110"]);
+}
+
+#[test]
+fn secure_fields_are_not_read_typed_into_or_selected() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let el = s.add_node(Some(c.window), "textfield", Some("Secret"));
+        s.nodes[el].secure = true;
+        s.nodes[el].value = Some("secret-value".into());
+        s.leak_secure_values = true;
+    });
+    let e = engine(fake, "run-secure-new-ops");
+    let window = first_window(&e);
+    let target = json!({"name": "Secret"});
+    let report = run(
+        &e,
+        json!({"window": window, "items": [
+            {"steps": [{"op": "read", "target": target}]},
+            {"steps": [{"op": "type", "target": target, "text": "bar", "takeover": true}]},
+            {"steps": [{"op": "selectText", "target": target, "all": true}]}
+        ]}),
+    );
+    assert_eq!(
+        report
+            .failures
+            .iter()
+            .map(|f| f.reason.as_str())
+            .collect::<Vec<_>>(),
+        ["secure_field"; 3]
+    );
+    assert!(!report.to_json().to_string().contains("secret-value"));
+    assert!(
+        e.backend.log().is_empty(),
+        "must not focus or read full text"
+    );
+    assert!(e.backend.inputs().is_empty());
+}
+
+#[test]
+fn gone_rechecks_live_even_if_the_cached_element_is_still_readable() {
+    let (e, c, window) = tracked_calc("run-gone-live");
+    let plus_ref = ref_of(&e.observe(&window, None, false).unwrap(), "button \"plus\"");
+    e.backend.on_perform(move |s, _, _| {
+        for node in &mut s.nodes {
+            node.children
+                .retain(|&child| child != c.other && child != c.plus);
+        }
+        s.nodes[c.plus].dead = true;
+    });
+    let report = run(
+        &e,
+        json!({"window": window, "settleMs": 0, "items": [
+            {"steps": [{"op": "press", "target": plus_ref}],
+             "expect": {"target": {"name": "other"}, "state": "gone"}},
+            {"expect": {"target": plus_ref, "state": "gone"}},
+            {"expect": {"target": {"name": "Display"}, "state": "exists"}}
+        ]}),
+    );
+    assert_eq!(report.done, 3, "{:?}", report.failures);
+}
+
+#[test]
+fn indexed_value_queries_use_document_order_and_reads_preserve_distinct_default_keys() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let group = s.add_node(Some(c.window), "group", None);
+        let nested = s.add_node(Some(group), "textfield", Some("Åb nested"));
+        let sibling = s.add_node(Some(c.window), "textfield", Some("Åb sibling"));
+        for field in [nested, sibling] {
+            s.nodes[field].value = Some("Old".into());
+        }
+    });
+    let e = engine(fake, "run-indexed-read");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"id": "field", "steps": [
+            {"op": "setValue", "target": {"role": "textfield", "contains": "åB", "value": "Old", "nth": 0}, "value": "New"},
+            {"op": "read", "target": {"name": "Åb nested"}},
+            {"op": "read", "target": {"name": "Åb sibling"}},
+            {"op": "read", "target": {"role": "textfield", "value": "Old"}, "as": "matched"}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(
+        report.to_json()["reads"],
+        json!({"field": "New", "field.2": "Old", "matched": "Old"})
+    );
+}
+
+#[test]
+fn targeted_keyboard_input_requires_focus_before_sending_a_key() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let (accepted, ignored) = fake.with(|s| {
+        s.background.available = true;
+        let accepted = s.add_node(Some(c.window), "textfield", Some("Accept"));
+        let ignored = s.add_node(Some(c.window), "textfield", Some("Ignore"));
+        s.nodes[ignored].ignores_focus = true;
+        (accepted, ignored)
+    });
+    let e = engine(fake, "run-focus-key");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [
+            {"steps": [{"op": "key", "target": {"name": "Accept"}, "key": "enter", "background": true}]},
+            {"steps": [{"op": "type", "target": {"name": "Ignore"}, "text": "not sent", "background": true}]}
+        ]}),
+    );
+    assert_eq!(report.done, 1);
+    assert_eq!(report.failures[0].reason, "focus_failed");
+    assert_eq!(
+        e.backend.log(),
+        [format!("focus:{accepted}"), format!("focus:{ignored}")]
+    );
+    assert_eq!(e.backend.inputs(), ["key:return"]);
+}
+
+#[test]
+fn select_text_uses_the_whole_field_and_insert_text_replaces_the_selection() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let field = fake.with(|s| {
+        let field = s.add_node(Some(c.window), "textfield", Some("Editor"));
+        s.nodes[field].value = Some("가猫".into());
+        s.nodes[field].full_text = Some("가猫가猫".into());
+        field
+    });
+    let e = engine(fake, "run-select-insert");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "selectText", "target": {"name": "Editor"}, "start": 1, "end": 3},
+            {"op": "insertText", "target": {"name": "Editor"}, "at": "selection", "text": "X"},
+            {"op": "read", "target": {"name": "Editor"}, "as": "result"}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(report.reads["result"], "가X猫");
+    assert!(e.backend.log().contains(&format!("select:{field}:3..9")));
+}
+
+#[test]
+fn a_display_plan_uses_screen_input_and_reports_the_resolved_display() {
+    use super::frames::{Frame, FrameTarget};
+    let fake = FakeBackend::new();
+    let display = Rect::new(500.0, 0.0, 200.0, 100.0);
+    fake.with(|s| {
+        s.displays.push(DisplayInfo {
+            id: "ext".into(),
+            name: "External".into(),
+            bounds: display,
+            scale: 1.0,
+            primary: true,
+        })
+    });
+    let e = engine(fake, "run-display");
+    e.frames.lock().unwrap().add(
+        Frame {
+            target: FrameTarget::Display("ext".into()),
+            width: 200,
+            height: 100,
+            area: Some(display),
+            window: None,
+        },
+        true,
+    );
+    let report = run(
+        &e,
+        json!({"display": "ext", "items": [{"steps": [
+            {"op": "move", "at": {"x": 4, "y": 9}, "takeover": true},
+            {"op": "drag", "from": {"x": 4, "y": 9}, "to": {"x": 6, "y": 5}, "takeover": true},
+            {"op": "scroll", "at": {"x": 6, "y": 5}, "dx": -50, "dy": 42, "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(report.to_json()["display"], "ext");
+    assert!(report.to_json().get("window").is_none());
+    let inputs = e.backend.inputs();
+    assert_eq!(inputs[0], "move:504.5,9.5");
+    assert!(inputs[1].starts_with("drag:[(504.5, 9.5), (506.5, 5.5)]"));
+    assert_eq!(inputs[2], "release:drag");
+    assert!(inputs[3].starts_with("scroll:506.5,5.5:-50,42:"));
+    e.backend.with(|s| {
+        assert_eq!(s.guarded_apps, [None]);
+        assert!(!s.takeover.events.iter().any(|e| e.starts_with("activate:")));
+    });
+}
+
+#[test]
+fn active_display_is_where_the_focused_window_center_lies() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        for (id, x, primary) in [("main", 0.0, true), ("external", 600.0, false)] {
+            s.displays.push(DisplayInfo {
+                id: id.into(),
+                name: id.into(),
+                bounds: Rect::new(x, 0.0, 600.0, 400.0),
+                primary,
+                scale: 1.0,
+            });
+        }
+        s.window_states.insert(
+            c.window,
+            WindowState {
+                frame: Some(Rect::new(570.0, 20.0, 160.0, 120.0)),
+                focused: true,
+                minimized: false,
+            },
+        );
+    });
+    let e = engine(fake, "run-active-display");
+    let report = run(&e, json!({"display": "active", "items": []}));
+    assert_eq!(report.display.as_deref(), Some("external"));
+    e.backend
+        .with(|s| s.window_states.get_mut(&c.window).unwrap().focused = false);
+    let report = run(&e, json!({"display": "active", "items": []}));
+    assert_eq!(report.display.as_deref(), Some("main"));
+}
+
+#[test]
+fn a_background_click_that_would_open_an_unrequested_menu_uses_only_takeover() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.background.available = true;
+        let menu = s.add_node(None, "menu", Some("Popup"));
+        s.menus_on_input.insert("click:120,110".into(), vec![menu]);
+    });
+    let e = engine(fake, "run-popup-fallback");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "click", "target": {"name": "plus"}, "background": true, "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(e.backend.inputs(), ["click:120,110"]);
+    assert_eq!(report.warnings.len(), 1);
+    e.backend.with(|s| {
+        assert_eq!(s.takeover.count("banner:start"), 1);
+        assert_eq!(s.open_menus[&c.window].len(), 1);
+    });
+}
+
+#[test]
+fn click_menu_prefers_the_new_popup_and_closes_a_failed_lookup() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    let (new_root, new_item) = fake.with(|s| {
+        s.background.available = true;
+        let old_root = s.add_node(None, "menu", Some("Previous"));
+        let old_item = s.add_node(Some(old_root), "menuitem", Some("Copy"));
+        s.nodes[old_item].actions.push("press".into());
+        s.open_menus.insert(c.window, vec![old_root]);
+        let new_root = s.add_node(None, "menu", Some("Popup"));
+        let new_item = s.add_node(Some(new_root), "menuitem", Some("Copy…"));
+        s.nodes[new_item].actions.push("press".into());
+        s.nodes[new_root].actions.push("cancel".into());
+        s.menus_on_input
+            .insert("click:120,110".into(), vec![old_root, new_root]);
+        (new_root, new_item)
+    });
+    let e = engine(fake, "run-menu");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "click", "target": {"name": "plus"}, "background": true, "takeover": true, "menu": ["copy"]}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(e.backend.log(), [format!("press:{new_item}")]);
+    assert_eq!(e.backend.inputs(), ["click:120,110"]);
+    assert!(report.warnings.is_empty());
+    e.backend
+        .with(|s| assert_eq!(s.takeover.count("banner:start"), 0));
+    e.backend.with(|s| {
+        s.open_menus.remove(&c.window);
+        s.menus_on_input
+            .insert("click:120,110".into(), vec![new_root]);
+    });
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "click", "target": {"name": "plus"}, "takeover": true, "menu": ["Missing"]}
+        ]}]}),
+    );
+    assert_eq!(report.failures.len(), 1);
+    assert!(report.failures[0].detail.as_ref().unwrap().contains("Copy"));
+    assert_eq!(
+        e.backend.log().last(),
+        Some(&format!("perform:{new_root}:cancel"))
+    );
+}
+
+#[test]
+fn menu_bar_commands_and_ax_triggered_popups_need_no_synthetic_input() {
+    let fake = FakeBackend::new();
+    let c = calc_with_frames(&fake);
+    let (save, command, menu) = fake.with(|s| {
+        s.nodes[c.plus].actions.push("showmenu".into());
+        let bar = s.add_node(None, "menubar", None);
+        s.menu_bars.insert(c.window, bar);
+        let file = s.add_node(Some(bar), "menu", Some("File"));
+        let save = s.add_node(Some(file), "menuitem", Some("Save…"));
+        s.nodes[save].actions.push("press".into());
+        let menu = s.add_node(None, "menu", Some("Popup"));
+        let command = s.add_node(Some(menu), "menuitem", Some("Inspect"));
+        s.nodes[command].actions.push("press".into());
+        (save, command, menu)
+    });
+    let (trigger, window) = (c.plus, c.window);
+    fake.on_perform(move |s, el, _| {
+        if el == trigger {
+            s.open_menus.insert(window, vec![menu]);
+        } else if el == command {
+            s.open_menus.remove(&window);
+        }
+    });
+    let e = engine(fake, "run-menu-ax");
+    let window = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window": window, "items": [{"steps": [
+            {"op": "menu", "path": ["File", "Save"]},
+            {"op": "press", "target": {"name": "plus"}, "menu": ["Inspect"]},
+            {"op": "perform", "target": {"name": "plus"}, "action": "showmenu", "menu": ["Inspect"]}
+        ]}]}),
+    );
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(
+        e.backend.log(),
+        [
+            format!("press:{save}"),
+            format!("press:{trigger}"),
+            format!("press:{command}"),
+            format!("perform:{trigger}:showmenu"),
+            format!("press:{command}"),
+        ]
+    );
     assert!(e.backend.inputs().is_empty());
     assert!(e.backend.takeover_events().is_empty());
 }

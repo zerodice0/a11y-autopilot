@@ -12,7 +12,7 @@ use a11y_autopilot::setup::{self, Command};
 const USAGE: &str =
     "a11y-autopilot: MCP server (stdio) that drives desktop apps through accessibility APIs.
 
-Usage: a11y-autopilot [install | uninstall | status | native-host | banner | --help | --version]
+Usage: a11y-autopilot [install [--allow-input] | uninstall | status | native-host | banner | --help | --version]
 
 Without arguments the server speaks MCP (JSON-RPC 2.0, one message per line) on
 stdin/stdout. Register it in an MCP client as a stdio server; see README.md.
@@ -22,6 +22,9 @@ Commands:
               screenshots without a confirmation prompt (a desktop entry and a stored
               permission). macOS: show which permissions this process inherited and where
               to grant the missing ones.
+              --allow-input (Linux/KDE): also authorize keyboard and pointer takeover
+              without a portal prompt. By default install does not authorize input;
+              choose whether to allow it in the desktop prompt on first use.
   uninstall   Linux: remove what install created. macOS: nothing to remove.
   status      Show what install sets up and whether it is in place. Exits with status 1 when
               something is missing.
@@ -68,11 +71,18 @@ fn main() -> ExitCode {
         }
     };
     if let Some(command) = command {
-        if let Some(extra) = args.next() {
+        let mut extra = args.next();
+        let allow_input = cfg!(target_os = "linux")
+            && command == Command::Install
+            && extra.as_deref() == Some("--allow-input");
+        if allow_input {
+            extra = args.next();
+        }
+        if let Some(extra) = extra {
             eprintln!("unexpected argument '{extra}'\n\n{USAGE}");
             return ExitCode::from(2);
         }
-        return setup::run(command);
+        return setup::run(command, allow_input);
     }
 
     let engine = Arc::new(Engine::new(PlatformBackend::new(), EngineConfig::default()));

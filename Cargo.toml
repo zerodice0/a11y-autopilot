@@ -20,23 +20,32 @@ path = "src/main.rs"
 serde_json = "1"
 regex = "1"
 libc = "0.2"
+png = "0.17"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 # The takeover banner window (the `banner` subcommand).
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSArray", "NSObject", "NSEnumerator"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSWindow", "NSPanel", "NSScreen", "NSView", "NSColor", "NSControl", "NSTextField", "NSText", "NSFont", "NSGraphics", "NSCell", "NSTextFieldCell", "NSActionCell"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSArray", "NSObject", "NSEnumerator", "NSBundle", "NSError", "NSFileManager", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSWindow", "NSPanel", "NSScreen", "NSView", "NSColor", "NSControl", "NSTextField", "NSText", "NSFont", "NSGraphics", "NSCell", "NSTextFieldCell", "NSActionCell", "NSPasteboard", "NSWorkspace", "block2", "libc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 serde = "1"
-png = "0.17"
 futures-lite = "2"
 async-io = "2"
+# Text clipboard on Wayland (serves the copied text from a thread, no fork).
+wl-clipboard-rs = "0.9.5"
+# Input on compositors without the RemoteDesktop portal (virtual keyboard and
+# pointer) and the takeover banner as a native Wayland overlay.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # Synthetic input (XTest) and the takeover banner window on X11.
-x11rb = { version = "0.14", features = ["xtest", "randr", "shape"] }
+x11rb = { version = "0.14", features = ["xtest", "randr", "shape", "xinput", "composite", "res"] }
 # Draws the banner text.
 ab_glyph = "0.2"
 

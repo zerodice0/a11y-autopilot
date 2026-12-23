@@ -1,0 +1,403 @@
+//! Observe XI2 raw keys and buttons on a thread for the lifetime of a plan.
+//!
+//! Raw input has a source device but no originating client ID. Other programs
+//! using XTEST use the same virtual devices as us, so ignoring these devices
+//! would miss that input. Instead, issue our presses on the observing connection
+//! inside a short server grab. Drain older events after acquiring the grab, then
+//! count out just one matching press from an XTEST source before ungrabbing.
+//! No competing client request can run between those two barriers; physical
+//! input can still arrive, but has a different source. An absent matching event
+//! does not leave a credit that could consume later foreign XTEST input.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xinput::{ConnectionExt as _, Device, EventMask, KeyEventFlags, XIEventMask};
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use super::{windows::Xserver, x};
+use crate::backend::x11_logic::keysym;
+use crate::backend::{AppInfo, InputGuard, Interruption};
+use crate::keys::Key;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(8);
+const ESC_WINDOW_MS: u32 = 1000;
+
+static CURRENT: Mutex<Weak<Mutex<Watch>>> = Mutex::new(Weak::new());
+
+fn require_xi2(conn: &RustConnection) -> Result<u16, String> {
+    let version = x(
+        x(conn.xinput_xi_query_version(2, 2), "querying XInput 2")?.reply(),
+        "XInput 2 is not available on this X server",
+    )?;
+    if version.major_version < 2 {
+        return Err("XInput 2 is not available on this X server".into());
+    }
+    Ok(version.minor_version)
+}
+
+pub fn input_watch_support() -> Result<(), String> {
+    let (conn, _) = x(
+        RustConnection::connect(None),
+        "cannot connect to the X server",
+    )?;
+    require_xi2(&conn).map(|_| ())
+}
+
+pub(super) struct Watch {
+    server: Xserver,
+    app: Option<AppInfo>,
+    /// Cached in event order under an EWMH WM. The click that changes the
+    /// active window still belongs to the state before its PropertyNotify.
+    target_active: Option<bool>,
+    xtest_keys: Vec<u16>,
+    xtest_buttons: Vec<u16>,
+    own_held_keys: HashSet<u8>,
+    escape: Option<u8>,
+    last_escape: Option<u32>,
+    interrupted: Option<Interruption>,
+    warning: Option<String>,
+}
+
+impl Watch {
+    fn start(app: Option<&AppInfo>) -> Result<Self, String> {
+        let server = Xserver::connect()?;
+        let minor = require_xi2(&server.conn)?;
+        let mask = EventMask {
+            deviceid: Device::ALL_MASTER.into(),
+            mask: vec![XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS],
+        };
+        for root in &server.conn.setup().roots {
+            x(
+                x(
+                    server
+                        .conn
+                        .xinput_xi_select_events(root.root, std::slice::from_ref(&mask)),
+                    "selecting XInput 2 raw events",
+                )?
+                .check(),
+                "selecting XInput 2 raw events",
+            )?;
+        }
+        let devices = x(
+            x(
+                server.conn.xinput_xi_query_device(Device::ALL),
+                "listing XInput 2 devices",
+            )?
+            .reply(),
+            "listing XInput 2 devices",
+        )?;
+        let mut xtest_keys = Vec::new();
+        let mut xtest_buttons = Vec::new();
+        for device in devices.infos {
+            if device.name.ends_with(b" XTEST keyboard") {
+                xtest_keys.push(device.deviceid);
+            } else if device.name.ends_with(b" XTEST pointer") {
+                xtest_buttons.push(device.deviceid);
+            }
+        }
+        if server.check_xtest().is_ok() && (xtest_keys.is_empty() || xtest_buttons.is_empty()) {
+            return Err("XInput 2 did not identify the XTEST source devices".into());
+        }
+        let target_active = if let Some(app) = app.filter(|_| server.active_property().is_some()) {
+            x(
+                x(
+                    server.conn.change_window_attributes(
+                        server.root,
+                        &xproto::ChangeWindowAttributesAux::new()
+                            .event_mask(xproto::EventMask::PROPERTY_CHANGE),
+                    ),
+                    "watching X window activation",
+                )?
+                .check(),
+                "watching X window activation",
+            )?;
+            Some(target_is_active(&server, app))
+        } else {
+            None
+        };
+        let escape = server
+            .keymap()?
+            .lookup(keysym(Key::Escape))
+            .map(|key| key.keycode);
+        let warning = if minor == 0 {
+            Some("XInput 2.0 cannot observe input during another client's device grab.".into())
+        } else if escape.is_none() {
+            Some(
+                "The keyboard mapping has no Escape key; double Escape cannot stop this run."
+                    .into(),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            server,
+            app: app.cloned(),
+            target_active,
+            xtest_keys,
+            xtest_buttons,
+            escape,
+            last_escape: None,
+            interrupted: None,
+            warning,
+            own_held_keys: HashSet::new(),
+        })
+    }
+
+    fn drain(&mut self, mut own_press: Option<(u8, u8)>) -> Result<(), String> {
+        while let Some(event) = x(
+            self.server.conn.poll_for_event(),
+            "reading XInput 2 raw events",
+        )? {
+            let (kind, source, detail, repeat, time) = match event {
+                Event::XinputRawKeyPress(e) => (
+                    xproto::KEY_PRESS_EVENT,
+                    e.sourceid,
+                    e.detail,
+                    e.flags.contains(KeyEventFlags::KEY_REPEAT),
+                    e.time,
+                ),
+                Event::XinputRawButtonPress(e) => (
+                    xproto::BUTTON_PRESS_EVENT,
+                    e.sourceid,
+                    e.detail,
+                    false,
+                    e.time,
+                ),
+                Event::PropertyNotify(e)
+                    if e.window == self.server.root
+                        && Some(e.atom) == self.server.active_property() =>
+                {
+                    self.target_active = self
+                        .app
+                        .as_ref()
+                        .map(|app| target_is_active(&self.server, app));
+                    continue;
+                }
+                Event::MappingNotify(_) => {
+                    self.escape = self
+                        .server
+                        .keymap()?
+                        .lookup(keysym(Key::Escape))
+                        .map(|key| key.keycode);
+                    continue;
+                }
+                _ => continue,
+            };
+            let Ok(detail) = u8::try_from(detail) else {
+                continue;
+            };
+            let is_key = kind == xproto::KEY_PRESS_EVENT;
+            let xtest = if is_key {
+                &self.xtest_keys
+            } else {
+                &self.xtest_buttons
+            }
+            .contains(&source);
+            if xtest && own_press == Some((kind, detail)) && !repeat {
+                own_press = None;
+                continue;
+            }
+            if xtest && is_key && repeat && self.own_held_keys.contains(&detail) {
+                continue;
+            }
+            if is_key && !repeat && Some(detail) == self.escape {
+                if self
+                    .last_escape
+                    .is_some_and(|last| time.wrapping_sub(last) <= ESC_WINDOW_MS)
+                {
+                    self.interrupted = Some(Interruption::UserAbort);
+                    self.last_escape = None;
+                } else {
+                    self.last_escape = Some(time);
+                }
+            }
+            if self.interrupted.is_none()
+                && self.app.as_ref().is_none_or(|app| {
+                    self.target_active
+                        .unwrap_or_else(|| target_is_active(&self.server, app))
+                })
+            {
+                self.interrupted = Some(Interruption::UserIntervened);
+            }
+        }
+        Ok(())
+    }
+
+    fn fake(&mut self, kind: u8, detail: u8, at: (i16, i16)) -> Result<(), String> {
+        if !matches!(kind, xproto::KEY_PRESS_EVENT | xproto::BUTTON_PRESS_EVENT) {
+            let sent = send(&self.server, kind, detail, at);
+            if kind == xproto::KEY_RELEASE_EVENT {
+                self.own_held_keys.remove(&detail);
+            }
+            return sent;
+        }
+        x(
+            x(
+                self.server.conn.grab_server(),
+                "serializing the XTEST press",
+            )?
+            .check(),
+            "serializing the XTEST press",
+        )?;
+        let result = (|| {
+            self.drain(None)?;
+            send(&self.server, kind, detail, at)?;
+            self.drain(Some((kind, detail)))?;
+            if kind == xproto::KEY_PRESS_EVENT {
+                self.own_held_keys.insert(detail);
+            }
+            Ok(())
+        })();
+        let ungrab = x(self.server.conn.ungrab_server(), "releasing the X server").and_then(|c| {
+            c.ignore_error();
+            x(self.server.conn.flush(), "releasing the X server")
+        });
+        result.and(ungrab)
+    }
+}
+
+fn target_is_active(server: &Xserver, wanted: &AppInfo) -> bool {
+    server.active_window().is_some_and(|window| {
+        let actual = server.window_app(window);
+        actual.pid == wanted.pid
+            || (actual.pid == 0
+                && wanted
+                    .aliases
+                    .iter()
+                    .chain([&wanted.name, &wanted.process])
+                    .any(|name| {
+                        actual
+                            .aliases
+                            .iter()
+                            .any(|alias| name.eq_ignore_ascii_case(alias))
+                    }))
+    })
+}
+
+pub(super) fn current() -> Weak<Mutex<Watch>> {
+    CURRENT.lock().unwrap().clone()
+}
+
+pub(super) fn interrupted(feed: &Weak<Mutex<Watch>>) -> bool {
+    feed.upgrade()
+        .is_some_and(|watch| watch.lock().unwrap().interrupted.is_some())
+}
+
+pub(super) fn fake(
+    server: &Xserver,
+    feed: &Weak<Mutex<Watch>>,
+    kind: u8,
+    detail: u8,
+    at: (i16, i16),
+) -> Result<(), String> {
+    if let Some(watch) = feed.upgrade() {
+        watch.lock().unwrap().fake(kind, detail, at)
+    } else {
+        send(server, kind, detail, at)
+    }
+}
+
+fn send(server: &Xserver, kind: u8, detail: u8, at: (i16, i16)) -> Result<(), String> {
+    x(
+        x(
+            server
+                .conn
+                .xtest_fake_input(kind, detail, 0, server.root, at.0, at.1, 0),
+            "sending XTEST input",
+        )?
+        .check(),
+        "sending XTEST input",
+    )?;
+    // XTEST queues the device event separately from its request. Wait for the
+    // server to process input before reporting a release or inspecting a move.
+    x(
+        x(server.conn.get_input_focus(), "synchronizing XTEST input")?.reply(),
+        "synchronizing XTEST input",
+    )?;
+    Ok(())
+}
+
+struct Guard {
+    watch: Option<Arc<Mutex<Watch>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    warning: Option<String>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.thread.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl InputGuard for Guard {
+    fn poll(&mut self) -> Option<Interruption> {
+        self.watch.as_ref()?.lock().unwrap().interrupted
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warning
+            .iter()
+            .cloned()
+            .chain(
+                self.watch
+                    .as_ref()
+                    .and_then(|watch| watch.lock().unwrap().warning.clone()),
+            )
+            .collect()
+    }
+}
+
+pub fn input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+    let mut guard = Guard {
+        watch: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: None,
+        warning: None,
+    };
+    let started = Watch::start(app).and_then(|watch| {
+        let watch = Arc::new(Mutex::new(watch));
+        let stop = Arc::clone(&guard.stop);
+        let reader = Arc::clone(&watch);
+        let worker = thread::Builder::new()
+            .name("x11-input-watch".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    {
+                        let mut reader = reader.lock().unwrap();
+                        if let Err(reason) = reader.drain(None) {
+                            reader.warning =
+                                Some(format!("The X11 input monitor stopped: {reason}."));
+                            break;
+                        }
+                    }
+                    thread::park_timeout(POLL_INTERVAL);
+                }
+            })
+            .map_err(|e| format!("cannot start the XInput 2 monitor: {e}"))?;
+        *CURRENT.lock().unwrap() = Arc::downgrade(&watch);
+        Ok((watch, worker))
+    });
+    match started {
+        Ok((watch, worker)) => {
+            guard.watch = Some(watch);
+            guard.thread = Some(worker);
+        }
+        Err(reason) => {
+            guard.warning = Some(format!("X11 user input is not monitored: {reason}. Typing, clicking, and double Escape will not interrupt this run."));
+        }
+    }
+    Box::new(guard)
+}

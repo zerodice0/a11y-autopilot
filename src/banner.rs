@@ -81,6 +81,12 @@ pub struct Banner {
 }
 
 impl Banner {
+    /// The PID used to distinguish this process's pass-through overlay from other windows.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Starts the banner process of this executable and waits until it shows.
     pub fn start() -> Result<Banner, String> {
         let exe = std::env::current_exe()

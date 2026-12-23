@@ -12,12 +12,30 @@ for program in kwin_wayland dbus-run-session setsid mountpoint; do
     fi
 done
 
+# The portal backend and optional PipeWire daemon must inherit the private desktop.
+if [[ ${A11Y_ISOLATED_PORTALS:-0} == 1 ]]; then
+    for program in dbus-update-activation-environment pipewire; do
+        command -v "$program" >/dev/null || {
+            printf 'isolated_session: %s is required with A11Y_ISOLATED_PORTALS=1\n' "$program" >&2
+            exit 1
+        }
+    done
+fi
+
 # Wayland and D-Bus use Unix sockets, so keep the runtime path short.
 runtime=$(mktemp -d "${TMPDIR:-/var/tmp}/a11y-iso.XXXXXX") || exit 1
 export XDG_RUNTIME_DIR="$runtime" ATSPI_DBUS_IMPLEMENTATION=dbus-daemon XDG_CURRENT_DESKTOP=none
 export XDG_SESSION_TYPE=wayland A11Y_AUTOPILOT_LOCK_FILE="$runtime/input.lock"
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID SESSION_MANAGER
 unset AT_SPI_BUS_ADDRESS NO_AT_BRIDGE
+unset XAUTHORITY PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR UMBRIEL_SOCKET LIBEI_SOCKET
+unset A11Y_AUTOPILOT_NATIVE_HOSTS_DIR A11Y_AUTOPILOT_RELAY_SOCKET
+if [[ ${A11Y_ISOLATED_PORTALS:-0} == 1 ]]; then
+    export XDG_CURRENT_DESKTOP=KDE
+    export XDG_CONFIG_HOME="$runtime/config" XDG_DATA_HOME="$runtime/data"
+    export XDG_STATE_HOME="$runtime/state" XDG_CACHE_HOME="$runtime/cache"
+    mkdir -p -- "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+fi
 session_pid=
 session_done=0
 
@@ -55,6 +73,29 @@ trap 'exit 143' TERM
 chmod 700 -- "$runtime" || exit 1
 
 run_desktop() {
+    if [[ ${A11Y_ISOLATED_PORTALS:-0} == 1 ]]; then
+        local entry="$XDG_RUNTIME_DIR/start" pipewire_pid
+        {
+            printf '#!/usr/bin/env bash\n'
+            printf 'export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland\n'
+            printf 'dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY QT_QPA_PLATFORM\n'
+            printf 'exec'
+            printf ' %q' "$@"
+            printf ' >&5 2>&3\n'
+        } >"$entry"
+        chmod 700 "$entry" || return
+        pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
+        pipewire_pid=$!
+        trap "kill $pipewire_pid 2>/dev/null || :; wait $pipewire_pid 2>/dev/null || :" EXIT
+        kwin_wayland --virtual --width 1920 --height 1080 --no-lockscreen --socket wlb \
+            --xwayland --scale "${A11Y_ISOLATED_SCALE:-1}" \
+            --output-count "${A11Y_ISOLATED_OUTPUTS:-1}" --exit-with-session "$entry" \
+            5>&1 >"$XDG_RUNTIME_DIR/kwin.log" 2>&1 || {
+                cat -- "$XDG_RUNTIME_DIR/kwin.log" >&3
+                return 1
+            }
+        return
+    fi
     local started=$SECONDS compositor
     kwin_wayland --virtual --width 1920 --height 1080 --no-lockscreen --socket wlb \
         >"$XDG_RUNTIME_DIR/kwin.log" 2>&1 &

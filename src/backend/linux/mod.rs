@@ -1,22 +1,24 @@
 //! Linux backend: AT-SPI2 over D-Bus.
 //!
-//! Wayland and X11 are handled the same way because only the accessibility bus
-//! is used. Every operation is an action, value or text call on an accessible
-//! object. Wayland offers no way to watch global input, so `input_guard` is a
-//! no-op there and a running plan is stopped by cancelling the MCP request.
-//!
-//! The exception is a takeover (`x11.rs`), which a plan asks for explicitly: it
-//! sends real keyboard and pointer input through XTest, with a banner on screen
-//! for as long as it lasts. That works on X11 only; a Wayland session refuses it.
+//! Accessibility operations use the same bus on Wayland and X11. The two
+//! sessions have separate implementations for capture, coordinates and input.
 
 mod atspi;
 pub mod banner;
+mod clipboard;
+mod desktop_apps;
+mod native;
+mod password;
 pub mod permission_store;
 pub mod portal;
 #[cfg(test)]
 mod test_peer;
+mod wake;
+mod wayland;
 mod x11;
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,10 +27,13 @@ use zbus::zvariant::Value;
 
 use atspi::{backend_error, state, value_f64, value_i32, AtspiRef, Bus};
 
+use crate::backend::x11_logic::{session_kind, SessionKind};
 use crate::backend::{
-    ActionKind, AppInfo, Backend, BackendError, BackendResult, Change, Check, Children, ErrorKind,
-    InputGuard, NoGuard, NodeInfo, Position, ReadOpts, Rect, Reports, Screenshot, States, Takeover,
-    TakeoverError, Tree, ValueArg, ValueRead, WindowInfo,
+    ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
+    CaptureRequest, Change, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession,
+    InsertAt, InstalledApp, NoGuard, NodeInfo, OpenRequest, Opened, Position, ReadOpts, Rect,
+    Reports, SessionTarget, States, TakeoverError, Tree, ValueArg, ValueRead, WindowInfo,
+    WindowState,
 };
 use crate::roles::role_carries_value;
 
@@ -40,17 +45,22 @@ pub const APP_ID: &str = "io.github.zerodice0.A11yAutopilot";
 
 /// Longest text read from a text element, in characters.
 const MAX_TEXT_CHARS: i32 = 4096;
+const NO_DISPLAY: &str =
+    "no display is set (WAYLAND_DISPLAY or DISPLAY), so there is no desktop to work with";
 /// How long to wait for the screenshot portal before giving up.
 const SCREENSHOT_WAIT: Duration = Duration::from_secs(15);
 
 pub struct LinuxBackend {
     bus: Mutex<Option<Arc<Bus>>>,
+    /// One compositor listing shared by the `windows` calls following `apps`.
+    native_windows: Mutex<Arc<[native::NativeWindow]>>,
 }
 
 impl LinuxBackend {
     pub fn new() -> Self {
         Self {
             bus: Mutex::new(None),
+            native_windows: Mutex::new(Arc::from([])),
         }
     }
 
@@ -58,13 +68,102 @@ impl LinuxBackend {
     /// can start (and list its tools) without a desktop session.
     fn bus(&self) -> BackendResult<Arc<Bus>> {
         let mut slot = self.bus.lock().unwrap();
-        if let Some(bus) = slot.as_ref() {
+        if let Some(bus) = slot.as_ref().filter(|bus| !bus.is_closed()) {
             return Ok(Arc::clone(bus));
         }
         let bus = Arc::new(Bus::connect()?);
         *slot = Some(Arc::clone(&bus));
         Ok(bus)
     }
+
+    fn atspi_apps(&self) -> BackendResult<Vec<AppInfo>> {
+        let bus = self.bus()?;
+        let registry = AtspiRef::new(atspi::REGISTRY_BUS, atspi::ROOT_PATH);
+        let roots = bus
+            .children(&registry)
+            .map_err(|e| backend_error(&e, "listing accessible applications"))?;
+        let own = std::process::id();
+        // Every application is asked at once; one that vanished is not listed.
+        let probes = bus.app_probes(&roots);
+        Ok(roots
+            .into_iter()
+            .zip(probes)
+            .filter_map(|(root, (name, pid))| {
+                let name = name.ok()?.unwrap_or_default();
+                let pid = pid.ok().filter(|pid| *pid != own)?;
+                let (process, aliases) = process_names(pid, &name);
+                Some(AppInfo {
+                    name: if name.is_empty() {
+                        process.clone()
+                    } else {
+                        name
+                    },
+                    bundle_id: None,
+                    process,
+                    pid,
+                    aliases,
+                    handle: app_handle(&root),
+                })
+            })
+            .collect())
+    }
+}
+
+fn native_windows() -> BackendResult<Vec<native::NativeWindow>> {
+    match session_kind() {
+        SessionKind::Wayland => wayland::native_windows(),
+        SessionKind::X11 => x11::native_windows(),
+        SessionKind::Headless => Ok(Vec::new()),
+    }
+}
+
+fn no_accessibility() -> BackendError {
+    BackendError::unsupported(
+        "this app exposes no accessibility elements; use a screenshot and at points instead",
+    )
+}
+
+fn live_native<'a>(
+    el: &AtspiRef,
+    windows: &'a [native::NativeWindow],
+) -> BackendResult<&'a native::NativeWindow> {
+    let id = native::window_id(el).ok_or_else(no_accessibility)?;
+    let window = windows
+        .iter()
+        .find(|window| window.id == id && window.pid.is_some_and(|pid| u64::from(pid) == el.epoch))
+        .ok_or_else(|| {
+            BackendError::stale(
+                "the display server no longer reports this window; call desktop_windows again",
+            )
+        })?;
+    let pid = window.pid.unwrap_or_default();
+    let (process, aliases) = process_names(pid, window.app_id.as_deref().unwrap_or_default());
+    let app = AppInfo {
+        name: window.app_id.clone().unwrap_or_default(),
+        bundle_id: window.app_id.clone(),
+        process,
+        pid,
+        aliases,
+        handle: String::new(),
+    };
+    if let Some(reason) = crate::safety::forbidden_reason(&app) {
+        return Err(BackendError::new(ErrorKind::Permission, reason));
+    }
+    Ok(window)
+}
+
+fn native_info(el: &AtspiRef, windows: &[native::NativeWindow]) -> BackendResult<NodeInfo> {
+    let window = live_native(el, windows)?;
+    Ok(NodeInfo {
+        role: "window".to_string(),
+        name: (!window.title.is_empty()).then(|| window.title.clone()),
+        states: States {
+            focused: window.focused,
+            ..States::default()
+        },
+        reports: Reports::Nothing,
+        ..NodeInfo::default()
+    })
 }
 
 impl Default for LinuxBackend {
@@ -73,14 +172,22 @@ impl Default for LinuxBackend {
     }
 }
 
-/// `bus path` as stored in `AppInfo::handle`.
+/// Ends the handle of an app listed by `quick_apps`: the display server was not
+/// asked, so the windows it reported to an earlier call say nothing about it.
+const QUICK: &str = " quick";
+
+/// The accessibility bus generation, unique bus name and root path.
 fn app_handle(app_ref: &AtspiRef) -> String {
-    format!("{} {}", app_ref.bus, app_ref.path)
+    format!("{} {} {}", app_ref.epoch, app_ref.bus, app_ref.path)
 }
 
 fn parse_app_handle(handle: &str) -> Option<AtspiRef> {
-    let (bus, path) = handle.split_once(' ')?;
-    Some(AtspiRef::new(bus, path))
+    let handle = handle.strip_suffix(QUICK).unwrap_or(handle);
+    let (epoch, target) = handle.split_once(' ')?;
+    let (bus, path) = target.split_once(' ')?;
+    let mut app = AtspiRef::new(bus, path);
+    app.epoch = epoch.parse().ok()?;
+    Some(app)
 }
 
 /// Process name and alternative names of a process, from `/proc`.
@@ -222,73 +329,134 @@ impl Backend for LinuxBackend {
     const BATCH: usize = 64;
 
     fn apps(&self) -> BackendResult<Vec<AppInfo>> {
-        let bus = self.bus()?;
-        let registry = AtspiRef::new(atspi::REGISTRY_BUS, atspi::ROOT_PATH);
-        let roots = bus
-            .children(&registry)
-            .map_err(|e| backend_error(&e, "listing accessible applications"))?;
-        let own = std::process::id();
-        let mut apps = Vec::new();
-        // Every application is asked at once.
-        let probes = bus.app_probes(&roots);
-        for (root, (name, pid)) in roots.into_iter().zip(probes) {
-            // Applications that vanished or do not answer are simply not listed.
-            let Ok(name) = name else {
+        let atspi = self.atspi_apps();
+        let windows: Arc<[_]> = native_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|window| {
+                window
+                    .pid
+                    .is_some_and(|pid| pid != 0 && pid != std::process::id())
+            })
+            .collect::<Vec<_>>()
+            .into();
+        *self.native_windows.lock().unwrap() = Arc::clone(&windows);
+        let mut apps = match atspi {
+            Ok(apps) => apps,
+            Err(error) if windows.is_empty() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+        let mut known: HashSet<_> = apps.iter().map(|a| a.pid).collect();
+        let mut desktop_names = None;
+        for window in windows.iter() {
+            let Some(pid) = window.pid.filter(|pid| known.insert(*pid)) else {
                 continue;
             };
-            let Ok(pid) = pid else {
-                continue;
-            };
-            if pid == own {
+            let desktop = window.app_id.as_ref().and_then(|id| {
+                desktop_names
+                    .get_or_insert_with(|| {
+                        desktop_apps::native_names(
+                            windows.iter().filter_map(|w| w.app_id.as_deref()),
+                        )
+                    })
+                    .get(id)
+            });
+            let (process, mut aliases) =
+                process_names(pid, window.app_id.as_deref().unwrap_or_default());
+            if process.is_empty() && desktop.is_none() {
                 continue;
             }
-            let name = name.unwrap_or_default();
-            let (process, aliases) = process_names(pid, &name);
+            aliases.extend(window.app_id.iter().cloned());
+            if let Some(desktop) = desktop {
+                aliases.extend(desktop.aliases.iter().cloned());
+            }
             apps.push(AppInfo {
-                name: if name.is_empty() {
-                    process.clone()
-                } else {
-                    name
-                },
-                bundle_id: None,
+                name: desktop.map_or_else(|| process.clone(), |desktop| desktop.name.clone()),
+                bundle_id: desktop
+                    .map(|desktop| desktop.id.clone())
+                    .or_else(|| window.app_id.clone()),
                 process,
                 pid,
                 aliases,
-                handle: app_handle(&root),
+                handle: String::new(),
             });
         }
         Ok(apps)
     }
 
+    fn quick_apps(&self) -> Option<BackendResult<Vec<AppInfo>>> {
+        let mut apps = self.atspi_apps();
+        for app in apps.iter_mut().flatten() {
+            app.handle.push_str(QUICK);
+        }
+        Some(apps)
+    }
+
+    /// An app that has accessible windows is described by these alone. The two
+    /// lists are never read at the same moment, so comparing them would bring
+    /// back windows that were closed or renamed in between.
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<AtspiRef>>> {
-        let bus = self.bus()?;
-        let root = parse_app_handle(&app.handle)
-            .ok_or_else(|| BackendError::failed("the application has no accessibility handle"))?;
-        let children = bus
-            .children(&root)
-            .map_err(|e| backend_error(&e, &format!("listing the windows of {}", app.name)))?;
-        let titles = bus.names(&children);
-        Ok(children
-            .into_iter()
-            .zip(titles)
-            .filter_map(|(element, title)| {
-                let title = title.ok()?.unwrap_or_default();
-                Some(WindowInfo {
+        let snapshot = Arc::clone(&self.native_windows.lock().unwrap());
+        let native = snapshot
+            .iter()
+            .filter(|window| window.pid == Some(app.pid) && !app.handle.ends_with(QUICK));
+        let atspi = if let Some(root) = parse_app_handle(&app.handle) {
+            self.bus().and_then(|bus| {
+                bus.top_levels(&root)
+                    .map_err(|e| backend_error(&e, &format!("listing the windows of {}", app.name)))
+            })
+        } else {
+            Ok(Vec::new())
+        };
+        let mut windows: Vec<_> = match atspi {
+            Ok(windows) => windows,
+            Err(error) if native.clone().next().is_none() => return Err(error),
+            Err(_) => Vec::new(),
+        }
+        .into_iter()
+        .map(|(element, title)| WindowInfo {
+            element,
+            app: app.clone(),
+            title: title.unwrap_or_default(),
+        })
+        .collect();
+        if windows.is_empty() {
+            windows.extend(native.map(|window| {
+                let mut element = native::element(&window.id);
+                element.epoch = u64::from(app.pid);
+                WindowInfo {
                     element,
                     app: app.clone(),
-                    title,
-                })
-            })
-            .collect())
+                    title: window.title.clone(),
+                }
+            }));
+        }
+        Ok(windows)
     }
 
     fn read(&self, el: &AtspiRef, opts: ReadOpts) -> BackendResult<NodeInfo> {
+        if native::window_id(el).is_some() {
+            return native_info(el, &native_windows()?);
+        }
         block_on(self.bus()?.read_node_async(el, opts))
     }
 
     fn read_many(&self, reads: &[(AtspiRef, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
         if reads.is_empty() {
             return Vec::new();
+        }
+        if reads.iter().any(|(el, _)| native::window_id(el).is_some()) {
+            let windows = native_windows();
+            return reads
+                .iter()
+                .map(|(el, opts)| {
+                    if native::window_id(el).is_some() {
+                        native_info(el, windows.as_deref().map_err(Clone::clone)?)
+                    } else {
+                        self.read(el, *opts)
+                    }
+                })
+                .collect();
         }
         match self.bus() {
             Ok(bus) => bus.read_nodes(reads),
@@ -297,6 +465,12 @@ impl Backend for LinuxBackend {
     }
 
     fn children(&self, el: &AtspiRef, limit: usize) -> BackendResult<Children<AtspiRef>> {
+        if native::window_id(el).is_some() {
+            return Ok(Children {
+                items: Vec::new(),
+                total: 0,
+            });
+        }
         block_on(self.bus()?.limited_children_async(el, limit))
     }
 
@@ -308,6 +482,9 @@ impl Backend for LinuxBackend {
         if els.is_empty() {
             return Vec::new();
         }
+        if els.iter().any(|el| native::window_id(el).is_some()) {
+            return els.iter().map(|el| self.children(el, limit)).collect();
+        }
         match self.bus() {
             Ok(bus) => bus.limited_children_many(els, limit),
             Err(err) => vec![Err(err); els.len()],
@@ -315,29 +492,20 @@ impl Backend for LinuxBackend {
     }
 
     fn perform(&self, el: &AtspiRef, action: ActionKind<'_>) -> BackendResult<()> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
+        }
         let bus = self.bus()?;
         let ctx = "performing an action";
         let index = match action {
             ActionKind::Press => {
-                // The default action is action 0. Some elements accept it without
-                // having any action and do nothing (web content): only an element
-                // that lists one counts.
-                let listed = match bus.has_actions(el) {
-                    Ok(listed) => listed,
-                    Err(e) => {
-                        let error = backend_error(&e, ctx);
-                        if error.kind != ErrorKind::Unsupported {
-                            return Err(error);
-                        }
-                        false
-                    }
+                return if bus.press(el)? {
+                    Ok(())
+                } else {
+                    Err(BackendError::unsupported(
+                        "the element refused its activation action",
+                    ))
                 };
-                if !listed {
-                    return Err(BackendError::unsupported(
-                        "the element has no default action (action 0); available: none",
-                    ));
-                }
-                0
             }
             ActionKind::Named(wanted) => {
                 let atspi::Actions { localized, names } =
@@ -373,6 +541,9 @@ impl Backend for LinuxBackend {
     }
 
     fn set_value(&self, el: &AtspiRef, value: &ValueArg) -> BackendResult<()> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
+        }
         let bus = self.bus()?;
         let ctx = "setting the value";
         // A checkbox is flipped by its default action; no interface list is needed.
@@ -436,30 +607,94 @@ impl Backend for LinuxBackend {
         }
     }
 
-    fn insert_text(&self, el: &AtspiRef, text: &str) -> BackendResult<()> {
-        let bus = self.bus()?;
-        let ctx = "inserting text";
-        // Toolkits disagree about where the caret is after a programmatic change
-        // (GTK reports 0), so text is always appended at the end.
-        let position = bus
-            .get_property(el, atspi::IFACE_TEXT, "CharacterCount")
-            .ok()
-            .as_ref()
-            .and_then(value_i32)
-            .unwrap_or(0);
-        let ok = bus
-            .insert_text(el, position, text)
-            .map_err(|e| backend_error(&e, ctx))?;
-        if ok {
-            Ok(())
-        } else {
-            Err(BackendError::failed(
-                "the element refused the text (read-only?)",
-            ))
+    fn insert_text(&self, el: &AtspiRef, text: &str, at: InsertAt) -> BackendResult<()> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
         }
+        self.bus()?.insert_at(el, text, at)
+    }
+
+    fn full_text(&self, el: &AtspiRef) -> BackendResult<String> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
+        }
+        self.bus()?.full_text(el)
+    }
+
+    fn select_range(&self, el: &AtspiRef, text: &str, range: Range<usize>) -> BackendResult<()> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
+        }
+        self.bus()?.select_text(el, text, range)
+    }
+
+    fn parent(&self, el: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
+        if native::window_id(el).is_some() {
+            return Ok(None);
+        }
+        self.bus()?.parent(el)
+    }
+
+    fn attributes(&self, el: &AtspiRef) -> BackendResult<Vec<(String, String)>> {
+        if native::window_id(el).is_some() {
+            return Ok(vec![("processId".to_string(), el.epoch.to_string())]);
+        }
+        self.bus()?.attributes(el)
+    }
+
+    fn element_at(
+        &self,
+        window: &WindowInfo<AtspiRef>,
+        x: f64,
+        y: f64,
+    ) -> BackendResult<Option<AtspiRef>> {
+        if native::window_id(&window.element).is_some() {
+            return Err(no_accessibility());
+        }
+        let bus = self.bus()?;
+        let (x, y, coords) = match session_kind() {
+            SessionKind::Wayland => {
+                let (origin_x, origin_y) = wayland::window_atspi_origin(window)?;
+                (x - origin_x, y - origin_y, 1)
+            }
+            SessionKind::X11 => (x, y, 0),
+            SessionKind::Headless => return Err(BackendError::unsupported(NO_DISPLAY)),
+        };
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
+            || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&y)
+        {
+            return Ok(None);
+        }
+        bus.hit_test(&window.element, x.floor() as i32, y.floor() as i32, coords)
+    }
+
+    fn focused_element(&self, window: &WindowInfo<AtspiRef>) -> BackendResult<Option<AtspiRef>> {
+        if native::window_id(&window.element).is_some() {
+            return Err(no_accessibility());
+        }
+        self.bus()?.focused_below(&window.element)
+    }
+
+    fn menu_bar(&self, window: &WindowInfo<AtspiRef>) -> BackendResult<Option<AtspiRef>> {
+        if native::window_id(&window.element).is_some() {
+            return Err(no_accessibility());
+        }
+        self.bus()?.menu_bar(&window.element)
+    }
+
+    fn open_menus(&self, window: &WindowInfo<AtspiRef>) -> BackendResult<Vec<AtspiRef>> {
+        if native::window_id(&window.element).is_some() {
+            return Err(no_accessibility());
+        }
+        let root = parse_app_handle(&window.app.handle)
+            .ok_or_else(|| BackendError::failed("the application has no accessibility handle"))?;
+        self.bus()?.open_menus(&root)
     }
 
     fn focus(&self, el: &AtspiRef) -> BackendResult<()> {
+        if native::window_id(el).is_some() {
+            return Err(no_accessibility());
+        }
         let bus = self.bus()?;
         let ok = bus
             .grab_focus(el)
@@ -471,31 +706,76 @@ impl Backend for LinuxBackend {
         }
     }
 
-    fn screenshot(&self, window: &WindowInfo<AtspiRef>) -> BackendResult<Screenshot> {
-        let full = portal::capture_screen(SCREENSHOT_WAIT)?;
-        // Only X11 reports real screen coordinates; on Wayland the toolkit does
-        // not know where its window is, so cropping would pick the wrong area.
-        let on_x11 =
-            std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some();
-        if on_x11 {
-            if let Ok(bus) = self.bus() {
-                if let Ok((x, y, w, h)) = bus.extents(&window.element) {
-                    if w > 0 && h > 0 {
-                        if let Ok(png) = portal::crop_png(&full, x, y, w, h) {
-                            return Ok(Screenshot { png, note: None });
-                        }
-                    }
-                }
-            }
+    fn capture(&self, request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture> {
+        let bus = self.bus()?;
+        match session_kind() {
+            SessionKind::Wayland => wayland::capture(&bus, request),
+            SessionKind::X11 => x11::capture(&bus, request),
+            SessionKind::Headless => Err(BackendError::unsupported(NO_DISPLAY)),
         }
-        Ok(Screenshot {
-            png: full,
-            note: Some(
-                "Full-screen screenshot: the window cannot be cropped on this session (Wayland does not tell \
-                 applications where their windows are)."
+    }
+
+    fn displays(&self) -> BackendResult<Vec<DisplayInfo>> {
+        match session_kind() {
+            SessionKind::Wayland => wayland::displays(),
+            SessionKind::X11 => x11::displays(),
+            SessionKind::Headless => Err(BackendError::unsupported(NO_DISPLAY)),
+        }
+    }
+
+    fn window_states(&self, windows: &[&WindowInfo<AtspiRef>]) -> Vec<WindowState> {
+        let unknown = || vec![WindowState::default(); windows.len()];
+        let Ok(bus) = self.bus() else {
+            return unknown();
+        };
+        match session_kind() {
+            SessionKind::Wayland => wayland::window_states(&bus, windows),
+            SessionKind::X11 => x11::window_states(&bus, windows),
+            SessionKind::Headless => unknown(),
+        }
+    }
+
+    fn installed_apps(&self) -> BackendResult<Vec<InstalledApp>> {
+        desktop_apps::installed_apps(&self.apps().unwrap_or_default())
+    }
+
+    fn open(&self, request: &OpenRequest) -> BackendResult<Opened> {
+        desktop_apps::open(request)
+    }
+
+    fn clipboard_read(&self) -> BackendResult<Option<String>> {
+        clipboard::read()
+    }
+
+    fn clipboard_write(&self, text: &str) -> BackendResult<()> {
+        clipboard::write(text)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let kind = session_kind();
+        Capabilities {
+            platform: match kind {
+                SessionKind::Wayland => "linux-wayland",
+                SessionKind::X11 => "linux-x11",
+                SessionKind::Headless => "linux-headless",
+            },
+            capture: match kind {
+                SessionKind::Headless => Err(NO_DISPLAY.to_string()),
+                _ => Ok(()),
+            },
+            takeover: self.takeover_support().map_err(|e| e.message),
+            background: Err(
+                "Linux desktops have no way to send input to a window in the background"
                     .to_string(),
             ),
-        })
+            clipboard: clipboard::support(),
+            user_input_watch: match kind {
+                SessionKind::X11 => x11::input_watch_support(),
+                _ => Err("Wayland does not let applications watch the user's input".to_string()),
+            },
+            screen_locked: desktop_apps::screen_locked(),
+            secure_input: None,
+        }
     }
 
     fn bulk_tree(
@@ -505,15 +785,24 @@ impl Backend for LinuxBackend {
         max_nodes: usize,
         opts: ReadOpts,
     ) -> Option<Tree<AtspiRef>> {
+        if native::window_id(root).is_some() {
+            return None;
+        }
         self.bus().ok()?.bulk_tree(root, max_depth, max_nodes, opts)
     }
 
     fn follow(&self, window: &AtspiRef) -> Option<Position> {
+        if native::window_id(window).is_some() {
+            return None;
+        }
         self.bus().ok()?.follow(window)
     }
 
     fn covers(&self, window: &AtspiRef, el: &AtspiRef) -> bool {
-        window.bus == el.bus
+        if native::window_id(window).is_some() {
+            return window == el;
+        }
+        window.epoch == el.epoch && window.bus == el.bus
     }
 
     fn changes(
@@ -521,19 +810,39 @@ impl Backend for LinuxBackend {
         window: &AtspiRef,
         since: Position,
     ) -> Option<(Vec<Change<AtspiRef>>, Position)> {
+        if native::window_id(window).is_some() {
+            return None;
+        }
         self.bus().ok()?.changes(window, since)
     }
 
-    fn input_guard(&self, _app: &AppInfo) -> Box<dyn InputGuard> {
-        Box::new(NoGuard)
+    fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+        match session_kind() {
+            SessionKind::Wayland => wayland::input_guard(app),
+            SessionKind::X11 => x11::input_guard(app),
+            SessionKind::Headless => Box::new(NoGuard),
+        }
     }
 
     fn takeover_support(&self) -> Result<(), TakeoverError> {
-        x11::support()
+        match session_kind() {
+            SessionKind::Wayland => wayland::support(),
+            SessionKind::X11 => x11::support(),
+            SessionKind::Headless => Err(TakeoverError::unavailable(NO_DISPLAY)),
+        }
     }
 
-    fn frame(&self, el: &AtspiRef) -> BackendResult<Option<Rect>> {
+    fn frame(&self, window: &WindowInfo<AtspiRef>, el: &AtspiRef) -> BackendResult<Option<Rect>> {
+        if let (SessionKind::X11, Some(id)) = (session_kind(), native::window_id(el)) {
+            if el != &window.element {
+                return Err(no_accessibility());
+            }
+            return x11::native_frame(id);
+        }
         let bus = self.bus()?;
+        if session_kind() == SessionKind::Wayland {
+            return wayland::frame(&bus, window, el);
+        }
         match bus.extents(el) {
             Ok((x, y, width, height)) => Ok(Some(Rect::new(
                 f64::from(x),
@@ -556,9 +865,13 @@ impl Backend for LinuxBackend {
 
     fn begin_takeover(
         &self,
-        window: &WindowInfo<AtspiRef>,
-    ) -> Result<Box<dyn Takeover>, TakeoverError> {
+        target: SessionTarget<'_, AtspiRef>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
+        self.takeover_support()?;
         let bus = self.bus().map_err(|e| TakeoverError::failed(e.message))?;
-        Ok(Box::new(x11::begin(bus, window)?))
+        match session_kind() {
+            SessionKind::Wayland => wayland::begin(bus, target),
+            _ => Ok(Box::new(x11::begin(bus, target)?)),
+        }
     }
 }

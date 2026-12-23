@@ -12,8 +12,8 @@ use crate::keys::Key;
 pub enum SessionKind {
     /// An X11 display is reachable and no Wayland compositor is in the way.
     X11,
-    /// A Wayland session: its compositor accepts no synthetic input from here,
-    /// and XTest only reaches X clients under XWayland.
+    /// A Wayland session. Input goes through its compositor, because XTest only
+    /// reaches X clients under XWayland.
     Wayland,
     /// Neither a Wayland nor an X11 display is set.
     Headless,
@@ -196,10 +196,135 @@ pub fn pick_window(
     }
 }
 
+/// Clip in screen space and return whole pixels of the drawable. Fractional
+/// request edges are rounded out before clipping.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn capture_area(bounds: Rect, region: Option<Rect>, root: Rect) -> Option<Rect> {
+    let region = region.unwrap_or(bounds);
+    if !region.is_usable() {
+        return None;
+    }
+    let x = bounds.x.max(region.x.floor()).max(root.x);
+    let y = bounds.y.max(region.y.floor()).max(root.y);
+    let right = (bounds.x + bounds.width)
+        .min((region.x + region.width).ceil())
+        .min(root.x + root.width);
+    let bottom = (bounds.y + bounds.height)
+        .min((region.y + region.height).ceil())
+        .min(root.y + root.height);
+    (x < right && y < bottom).then(|| Rect::new(x, y, right - x, bottom - y))
+}
+
+/// One notch per 100 pixels, rounded to the nearest notch with a minimum of
+/// one per nonzero axis. Validate the request before any input is sent.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn scroll_notches(delta: f64) -> Option<u16> {
+    if delta == 0.0 {
+        return Some(0);
+    }
+    let notches = (delta.abs() / 100.0).round().max(1.0);
+    (delta.is_finite() && notches <= 273.0).then_some(notches as u16)
+}
+
+/// Decode the server's ZPixmap layout, omitting any bits outside the visual's
+/// channel masks and the padding after every row.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn z_pixels(
+    data: &[u8],
+    (width, height): (u16, u16),
+    (bpp, pad): (u8, u8),
+    msb_first: bool,
+    mut rgba_at: impl FnMut(u32) -> [u8; 4],
+) -> Option<crate::image::Pixels> {
+    if width == 0 || height == 0 || !matches!(bpp, 8 | 16 | 24 | 32) || !matches!(pad, 8 | 16 | 32)
+    {
+        return None;
+    }
+    let width = usize::from(width);
+    let height = usize::from(height);
+    let bytes = usize::from(bpp / 8);
+    let pad = usize::from(pad / 8);
+    let stride = (width * bytes).next_multiple_of(pad);
+    let data = data.get(..stride * height)?;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in data.chunks_exact(stride) {
+        for pixel in row[..width * bytes].chunks_exact(bytes) {
+            let mut word = [0; 4];
+            let value = if msb_first {
+                word[4 - bytes..].copy_from_slice(pixel);
+                u32::from_be_bytes(word)
+            } else {
+                word[..bytes].copy_from_slice(pixel);
+                u32::from_le_bytes(word)
+            };
+            rgba.extend_from_slice(&rgba_at(value));
+        }
+    }
+    crate::image::Pixels::new(width as u32, height as u32, rgba)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn true_color(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max = u64::from(mask >> shift);
+    let value = u64::from((pixel & mask) >> shift);
+    ((value * 255 + max / 2) / max) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn padded_big_endian_rgb565_rows_have_no_gap_or_swapped_colors() {
+        let bytes = [
+            0xf8, 0x00, 0x00, 0x1f, 0x07, 0xe0, 0xff, 0xff, 0x00, 0x1f, 0x07, 0xe0, 0xf8, 0x00,
+            0xff, 0xff,
+        ];
+        let image = z_pixels(&bytes, (3, 2), (16, 32), true, |p| {
+            [
+                true_color(p, 0xf800),
+                true_color(p, 0x07e0),
+                true_color(p, 0x001f),
+                255,
+            ]
+        })
+        .unwrap();
+        assert_eq!(
+            image.rgba,
+            [
+                255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255,
+                255, 0, 0, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn window_and_region_clipping_preserve_the_pixel_origin() {
+        let root = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let window = Rect::new(-40.0, 55.0, 70.0, 100.0);
+        let region = Rect::new(-10.5, 65.5, 20.7, 30.7);
+        assert_eq!(
+            capture_area(window, Some(region), root),
+            Some(Rect::new(0.0, 65.0, 11.0, 32.0))
+        );
+        assert_eq!(
+            capture_area(window, None, root),
+            Some(Rect::new(0.0, 55.0, 30.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn tiny_scrolls_are_not_dropped_and_oversized_scrolls_are_not_truncated() {
+        assert_eq!(scroll_notches(-0.1), Some(1));
+        assert_eq!(scroll_notches(150.0), Some(2));
+        assert_eq!(scroll_notches(27300.0), Some(273));
+        assert_eq!(scroll_notches(27400.0), None);
+        assert_eq!(scroll_notches(f64::INFINITY), None);
+    }
     #[test]
     fn a_wayland_display_wins_over_xwayland() {
         assert_eq!(

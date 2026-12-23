@@ -1,17 +1,17 @@
 //! Human input detection while a plan runs.
 //!
-//! A listen-only event tap observes key presses and mouse clicks. It never
+//! A listen-only event tap observes key presses and pointer activity. It never
 //! modifies or blocks events. The tap lives exactly as long as one plan runs:
 //! it is created when the run starts and torn down when the run ends, so
 //! nothing is observed in between.
 //!
-//! * Keys or clicks while the target app is frontmost: the user is working in
+//! * Keyboard or pointer input while the target app is frontmost: the user is working in
 //!   the app that is being automated, so the run stops (`UserIntervened`).
 //! * Esc pressed twice within one second, in any app: the run stops (`UserAbort`).
 //!
-//! The tap callback only bumps counters. Deciding whether the target app is
-//! frontmost happens later, in [`InputGuard::poll`], so the callback stays fast
-//! and the system never disables the tap for being slow.
+//! The tap attributes input to WindowServer's frontmost app when it is seen.
+//! Accessibility is not queried in the callback; on systems without the
+//! WindowServer query, the guard checks unclassified events when polled.
 //!
 //! The events of a takeover (`synth.rs`) pass through the same event stream.
 //! They carry a mark, and the callback ignores them: only the user's own keys
@@ -23,7 +23,7 @@
 //! so typing in such a field cannot be seen.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +58,7 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetIntegerValueField(event: EventRef, field: u32) -> i64;
+    fn CGEventGetFlags(event: EventRef) -> u64;
 }
 
 const SESSION_EVENT_TAP: u32 = 1;
@@ -66,14 +67,30 @@ const LISTEN_ONLY: u32 = 1;
 
 const LEFT_MOUSE_DOWN: u32 = 1;
 const RIGHT_MOUSE_DOWN: u32 = 3;
+const MOUSE_MOVED: u32 = 5;
+const LEFT_MOUSE_DRAGGED: u32 = 6;
+const RIGHT_MOUSE_DRAGGED: u32 = 7;
 const KEY_DOWN: u32 = 10;
+const FLAGS_CHANGED: u32 = 12;
+const SCROLL_WHEEL: u32 = 22;
 const OTHER_MOUSE_DOWN: u32 = 25;
+const OTHER_MOUSE_DRAGGED: u32 = 27;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const KEYCODE_ESCAPE: i64 = 53;
+const CONTROL_OR_COMMAND: u64 = 0x0014_0000;
+
+static MONITORS: AtomicUsize = AtomicUsize::new(0);
+static USER_CHOICES: AtomicU64 = AtomicU64::new(0);
+
+/// Window/app switches can follow a real click or shortcut, but input posted
+/// by the server must not make restoration look like it would undo a choice.
+pub(super) fn user_switch_generation() -> Option<u64> {
+    (MONITORS.load(Ordering::Acquire) != 0).then(|| USER_CHOICES.load(Ordering::Acquire))
+}
 
 /// Two Esc presses closer than this abort the run.
 const ESC_WINDOW: Duration = Duration::from_secs(1);
@@ -86,8 +103,10 @@ const REENABLE_MIN_GAP: Duration = Duration::from_millis(200);
 /// State written by the tap callback and read by the guard.
 struct Shared {
     started: Instant,
-    /// Key presses and clicks seen so far.
+    /// Key presses and pointer input seen while the target was in front.
     events: AtomicU64,
+    unclassified: AtomicU64,
+    target_pid: Option<u32>,
     /// Double-Esc gestures seen so far.
     aborts: AtomicU64,
     /// Time of the previous Esc press in nanoseconds since `started` (+1; 0 = none).
@@ -101,10 +120,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(target_pid: Option<u32>) -> Self {
         Self {
             started: Instant::now(),
             events: AtomicU64::new(0),
+            unclassified: AtomicU64::new(0),
+            target_pid,
             aborts: AtomicU64::new(0),
             last_esc: AtomicU64::new(0),
             tap: AtomicPtr::new(std::ptr::null_mut()),
@@ -115,8 +136,8 @@ impl Shared {
 
     /// A key went down, `now` after the monitor started. Auto-repeat events of a
     /// held key do not count as a second press.
-    fn key_down(&self, keycode: i64, autorepeat: i64, now: Duration) {
-        self.events.fetch_add(1, Ordering::SeqCst);
+    fn key_down(&self, keycode: i64, autorepeat: i64, now: Duration, front: Option<u32>) {
+        self.human_event(front);
         if keycode != KEYCODE_ESCAPE || autorepeat != 0 {
             return;
         }
@@ -129,8 +150,17 @@ impl Shared {
         }
     }
 
-    fn click(&self) {
-        self.events.fetch_add(1, Ordering::SeqCst);
+    fn native_front(&self) -> Option<u32> {
+        self.target_pid
+            .and_then(|_| super::background::native_front_pid())
+    }
+
+    fn human_event(&self, front: Option<u32>) {
+        if self.target_pid.is_none() || front == self.target_pid {
+            self.events.fetch_add(1, Ordering::SeqCst);
+        } else if front.is_none() {
+            self.unclassified.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Re-enables the tap after the system switched it off, unless that was
@@ -152,7 +182,7 @@ impl Shared {
     }
 }
 
-/// Whether the event was posted by this server (a takeover), not by the user.
+/// Whether the event belongs to this server, including process-routed input.
 ///
 /// # Safety
 /// `event` must be valid for the duration of the call.
@@ -176,21 +206,44 @@ extern "C" fn tap_callback(
     match kind {
         KEY_DOWN => {
             // SAFETY: `event` is valid for the duration of the callback.
-            let (autorepeat, keycode, ours) = unsafe {
+            let (autorepeat, keycode, flags, ours) = unsafe {
                 (
                     CGEventGetIntegerValueField(event, KEYBOARD_EVENT_AUTOREPEAT),
                     CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE),
+                    CGEventGetFlags(event),
                     posted_by_this_server(event),
                 )
             };
             if !ours {
-                shared.key_down(keycode, autorepeat, shared.started.elapsed());
+                if flags & CONTROL_OR_COMMAND != 0 {
+                    USER_CHOICES.fetch_add(1, Ordering::Release);
+                }
+                shared.key_down(
+                    keycode,
+                    autorepeat,
+                    shared.started.elapsed(),
+                    shared.native_front(),
+                );
             }
         }
         LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => {
             // SAFETY: `event` is valid for the duration of the callback.
             if !unsafe { posted_by_this_server(event) } {
-                shared.click();
+                USER_CHOICES.fetch_add(1, Ordering::Release);
+                shared.human_event(shared.native_front());
+            }
+        }
+        FLAGS_CHANGED => {
+            // SAFETY: `event` is valid for the duration of the callback.
+            if !unsafe { posted_by_this_server(event) } {
+                USER_CHOICES.fetch_add(1, Ordering::Release);
+            }
+        }
+        MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED
+        | SCROLL_WHEEL => {
+            // SAFETY: `event` is valid for the duration of the callback.
+            if !unsafe { posted_by_this_server(event) } {
+                shared.human_event(shared.native_front());
             }
         }
         TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER_INPUT => {
@@ -220,15 +273,15 @@ struct TapSession {
 impl TapSession {
     /// A session without a tap, for tests.
     #[cfg(test)]
-    fn untapped() -> TapSession {
+    fn untapped(target_pid: Option<u32>) -> TapSession {
         TapSession {
-            shared: Arc::new(Shared::new()),
+            shared: Arc::new(Shared::new(target_pid)),
             run_loop: 0,
         }
     }
 
     /// Creates the tap on its own thread with its own run loop.
-    fn start() -> Result<TapSession, String> {
+    fn start(target_pid: Option<u32>) -> Result<TapSession, String> {
         if !input_monitoring_granted() {
             return Err(
                 "Input Monitoring access is not granted to the app that launched this server \
@@ -236,7 +289,7 @@ impl TapSession {
                     .to_string(),
             );
         }
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(target_pid));
         let thread_shared = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel::<Result<usize, String>>();
         thread::Builder::new()
@@ -244,7 +297,10 @@ impl TapSession {
             .spawn(move || run_tap_thread(thread_shared, tx))
             .map_err(|e| format!("cannot start the input monitor thread: {e}"))?;
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(run_loop)) => Ok(TapSession { shared, run_loop }),
+            Ok(Ok(run_loop)) => {
+                MONITORS.fetch_add(1, Ordering::Release);
+                Ok(TapSession { shared, run_loop })
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 shared.stop.store(true, Ordering::SeqCst);
@@ -258,6 +314,7 @@ impl Drop for TapSession {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if self.run_loop != 0 {
+            MONITORS.fetch_sub(1, Ordering::Release);
             // SAFETY: the tap thread retained the run loop for this session, so the
             // object is alive even if the thread has already exited; stopping a
             // finished loop is harmless.
@@ -273,9 +330,15 @@ impl Drop for TapSession {
 /// then take everything down again.
 fn run_tap_thread(shared: Arc<Shared>, ready: mpsc::Sender<Result<usize, String>>) {
     let mask: u64 = (1 << KEY_DOWN)
+        | (1 << FLAGS_CHANGED)
         | (1 << LEFT_MOUSE_DOWN)
         | (1 << RIGHT_MOUSE_DOWN)
-        | (1 << OTHER_MOUSE_DOWN);
+        | (1 << OTHER_MOUSE_DOWN)
+        | (1 << MOUSE_MOVED)
+        | (1 << LEFT_MOUSE_DRAGGED)
+        | (1 << RIGHT_MOUSE_DRAGGED)
+        | (1 << OTHER_MOUSE_DRAGGED)
+        | (1 << SCROLL_WHEEL);
     // SAFETY: valid callback; `shared` (held by this thread) outlives the tap.
     let tap = unsafe {
         CGEventTapCreate(
@@ -344,6 +407,10 @@ pub(super) fn register_process() {
 
 /// The pid of the frontmost app, from the system-wide AX element.
 pub(super) fn frontmost_pid() -> Option<u32> {
+    super::background::native_front_pid().or_else(ax_frontmost_pid)
+}
+
+fn ax_frontmost_pid() -> Option<u32> {
     register_process();
     let system = AxElement::system_wide();
     system.set_timeout(0.25);
@@ -354,18 +421,21 @@ pub(super) fn frontmost_pid() -> Option<u32> {
 }
 
 struct EventTapGuard {
-    target_pid: u32,
+    /// `None`: input in any app is an intervention.
+    target_pid: Option<u32>,
     session: TapSession,
     seen_events: u64,
+    seen_unclassified: u64,
     seen_aborts: u64,
     frontmost: fn() -> Option<u32>,
     warnings: Vec<String>,
 }
 
 impl EventTapGuard {
-    fn new(session: TapSession, target_pid: u32, frontmost: fn() -> Option<u32>) -> Self {
+    fn new(session: TapSession, frontmost: fn() -> Option<u32>) -> Self {
+        let target_pid = session.shared.target_pid;
         // Typing in the target app can only be recognized if the frontmost app is known.
-        let warnings = if frontmost().is_none() {
+        let warnings = if target_pid.is_some() && frontmost().is_none() {
             vec!["the frontmost app cannot be determined, so typing or clicking in the target app will not stop this run (a double Esc still does)"
                 .to_string()]
         } else {
@@ -374,6 +444,7 @@ impl EventTapGuard {
         Self {
             target_pid,
             seen_events: session.shared.events.load(Ordering::SeqCst),
+            seen_unclassified: session.shared.unclassified.load(Ordering::SeqCst),
             seen_aborts: session.shared.aborts.load(Ordering::SeqCst),
             session,
             frontmost,
@@ -388,10 +459,13 @@ impl InputGuard for EventTapGuard {
         if shared.aborts.load(Ordering::SeqCst) != self.seen_aborts {
             return Some(Interruption::UserAbort);
         }
-        let events = shared.events.load(Ordering::SeqCst);
-        if events != self.seen_events {
-            self.seen_events = events;
-            if (self.frontmost)() == Some(self.target_pid) {
+        if shared.events.load(Ordering::SeqCst) != self.seen_events {
+            return Some(Interruption::UserIntervened);
+        }
+        let unclassified = shared.unclassified.load(Ordering::SeqCst);
+        if unclassified != self.seen_unclassified {
+            self.seen_unclassified = unclassified;
+            if (self.frontmost)() == self.target_pid {
                 return Some(Interruption::UserIntervened);
             }
         }
@@ -422,9 +496,11 @@ impl InputGuard for UnavailableGuard {
 }
 
 /// Starts watching for human input while a plan runs against `target_pid`.
-pub fn guard_for(target_pid: u32) -> Box<dyn InputGuard> {
-    match TapSession::start() {
-        Ok(session) => Box::new(EventTapGuard::new(session, target_pid, frontmost_pid)),
+pub fn guard_for(target_pid: Option<u32>) -> Box<dyn InputGuard> {
+    // Resolve the native query before the event-tap callback first needs it.
+    let _ = frontmost_pid();
+    match TapSession::start(target_pid) {
+        Ok(session) => Box::new(EventTapGuard::new(session, frontmost_pid)),
         Err(reason) => Box::new(UnavailableGuard { reason }),
     }
 }
@@ -439,41 +515,41 @@ mod tests {
 
     #[test]
     fn two_escapes_within_a_second_abort() {
-        let s = Shared::new();
-        s.key_down(KEYCODE_ESCAPE, 0, at(100));
+        let s = Shared::new(None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(100), None);
         assert_eq!(s.aborts.load(Ordering::SeqCst), 0);
-        s.key_down(KEYCODE_ESCAPE, 0, at(900));
+        s.key_down(KEYCODE_ESCAPE, 0, at(900), None);
         assert_eq!(s.aborts.load(Ordering::SeqCst), 1);
         // A third press starts over instead of aborting again.
-        s.key_down(KEYCODE_ESCAPE, 0, at(1000));
+        s.key_down(KEYCODE_ESCAPE, 0, at(1000), None);
         assert_eq!(s.aborts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn slow_repeated_and_other_keys_do_not_abort() {
-        let s = Shared::new();
-        s.key_down(KEYCODE_ESCAPE, 0, at(0));
-        s.key_down(KEYCODE_ESCAPE, 0, at(1500));
+        let s = Shared::new(None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(0), None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(1500), None);
         assert_eq!(
             s.aborts.load(Ordering::SeqCst),
             0,
             "more than a second apart"
         );
 
-        let s = Shared::new();
-        s.key_down(KEYCODE_ESCAPE, 0, at(0));
-        s.key_down(KEYCODE_ESCAPE, 1, at(100));
-        s.key_down(KEYCODE_ESCAPE, 1, at(200));
+        let s = Shared::new(None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(0), None);
+        s.key_down(KEYCODE_ESCAPE, 1, at(100), None);
+        s.key_down(KEYCODE_ESCAPE, 1, at(200), None);
         assert_eq!(
             s.aborts.load(Ordering::SeqCst),
             0,
             "auto-repeat is one long press"
         );
 
-        let s = Shared::new();
-        s.key_down(KEYCODE_ESCAPE, 0, at(0));
-        s.key_down(0, 0, at(100));
-        s.key_down(KEYCODE_ESCAPE, 0, at(200));
+        let s = Shared::new(None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(0), None);
+        s.key_down(0, 0, at(100), None);
+        s.key_down(KEYCODE_ESCAPE, 0, at(200), None);
         assert_eq!(
             s.aborts.load(Ordering::SeqCst),
             1,
@@ -484,38 +560,36 @@ mod tests {
 
     #[test]
     fn input_in_the_target_app_intervenes_but_input_elsewhere_does_not() {
-        let session = TapSession::untapped();
+        let session = TapSession::untapped(Some(42));
         let shared = Arc::clone(&session.shared);
-        let mut guard = EventTapGuard::new(session, 42, || Some(7));
-        assert_eq!(guard.poll(), None);
-        shared.click();
-        assert_eq!(guard.poll(), None, "another app is frontmost");
-        assert_eq!(guard.poll(), None, "the same event is not examined twice");
-
-        let session = TapSession::untapped();
-        let shared = Arc::clone(&session.shared);
-        shared.click(); // before the run
-        let mut guard = EventTapGuard::new(session, 42, || Some(42));
+        shared.human_event(Some(42)); // before the run
+        let mut guard = EventTapGuard::new(session, || Some(42));
         assert_eq!(guard.poll(), None, "events from before the run are ignored");
-        shared.key_down(0, 0, at(5));
+        shared.human_event(Some(7));
+        assert_eq!(
+            guard.poll(),
+            None,
+            "the other app was frontmost at dispatch"
+        );
+        shared.key_down(0, 0, at(5), Some(42));
         assert_eq!(guard.poll(), Some(Interruption::UserIntervened));
     }
 
     #[test]
     fn a_double_escape_stops_a_run_whatever_app_is_in_front() {
-        let session = TapSession::untapped();
+        let session = TapSession::untapped(Some(42));
         let shared = Arc::clone(&session.shared);
-        let mut guard = EventTapGuard::new(session, 42, || Some(7));
-        shared.key_down(KEYCODE_ESCAPE, 0, at(0));
-        shared.key_down(KEYCODE_ESCAPE, 0, at(300));
+        let mut guard = EventTapGuard::new(session, || Some(7));
+        shared.key_down(KEYCODE_ESCAPE, 0, at(0), Some(7));
+        shared.key_down(KEYCODE_ESCAPE, 0, at(300), Some(7));
         assert_eq!(guard.poll(), Some(Interruption::UserAbort));
     }
 
     #[test]
     fn an_unknown_frontmost_app_is_reported_as_a_warning() {
-        let guard = EventTapGuard::new(TapSession::untapped(), 42, || None);
+        let guard = EventTapGuard::new(TapSession::untapped(Some(42)), || None);
         assert_eq!(guard.warnings().len(), 1);
-        let guard = EventTapGuard::new(TapSession::untapped(), 42, || Some(1));
+        let guard = EventTapGuard::new(TapSession::untapped(Some(42)), || Some(1));
         assert!(guard.warnings().is_empty());
     }
 
@@ -580,7 +654,9 @@ mod tests {
 
         let synth = synth::Synth::new().expect("an event source");
         let at = synth::cursor_position().expect("the pointer position");
-        synth.move_to(at).expect("post a pointer move");
+        synth
+            .move_to(synth::Route::Hid, at)
+            .expect("post a pointer move");
         for _ in 0..40 {
             // SAFETY: runs this thread's loop for a short slice.
             unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
@@ -608,7 +684,7 @@ mod tests {
 
     #[test]
     fn reenabling_is_rate_limited_and_skipped_without_a_tap() {
-        let s = Shared::new();
+        let s = Shared::new(None);
         // No tap port yet: nothing to re-enable, and no timestamp is recorded.
         s.reenable(at(10));
         assert_eq!(s.last_reenable.load(Ordering::SeqCst), 0);

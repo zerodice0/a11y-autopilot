@@ -244,15 +244,14 @@ def scenario_calculator(client, report):
         keypad = [n for n, _ in buttons]
         start = keypad.index("7") - 4
         multiply, equals, clear_all = keypad[start + 7], keypad[start + 19], keypad[start + 1]
-        # The display is the static text inside the scroll area (a second static
-        # text with the recent expression may exist next to it).
+        # The display is a static text inside a scroll area; one with the recent
+        # expression may come before it.
         display = None
         for index, (depth, role, name, _, value) in enumerate(tree):
             if role == "statictext" and value is not None:
                 parent = next((t for t in reversed(tree[:index]) if t[0] == depth - 1), None)
                 if parent is not None and parent[1] == "scrollarea":
                     display = name
-                    break
         if display is None:
             raise RuntimeError("cannot find the calculator display in the accessibility tree")
         log(f"  keys: multiply={multiply!r} equals={equals!r} display={display!r}")
@@ -389,7 +388,8 @@ def scenario_extras(client, report):
         window = fx.window
         tree_text = observe(client, window)
         nodes = list(parse_tree(tree_text))
-        check(sum(1 for _, role, *_ in nodes if role == "checkbox") == 20, "observe lists 20 checkboxes")
+        boxes = [name for _, role, name, *_ in nodes if role == "checkbox" and (name or "").startswith("Item ")]
+        check(len(boxes) == 20, "observe lists the 20 item checkboxes")
         password = [n for n in nodes if n[1] == "securetextfield"]
         check(len(password) == 1 and password[0][4] is None, "password field is listed without a value")
         check("hunter2" not in tree_text, "the password never appears in observe output")

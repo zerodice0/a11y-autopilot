@@ -28,6 +28,10 @@ use super::permission_store::{self, Access};
 use super::APP_ID;
 use crate::backend::{BackendError, ErrorKind};
 
+#[path = "wayland/remote.rs"]
+mod remote;
+pub use remote::{forget_input_token, input_support, RemoteDesktop};
+
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";

@@ -85,6 +85,10 @@ pub(crate) fn parse_ref(s: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+pub(crate) fn format_window_id(id: u32) -> String {
+    format!("w{id}")
+}
+
 pub(crate) fn format_ref(id: u32) -> String {
     format!("e{id}")
 }

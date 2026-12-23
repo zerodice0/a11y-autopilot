@@ -5,7 +5,15 @@ use std::time::Instant;
 
 use super::refs::format_ref;
 use super::Engine;
-use crate::backend::{Backend, BackendResult, Check, NodeInfo, ReadOpts, Tree, TreeNode};
+use crate::backend::{
+    Backend, BackendResult, Check, NodeInfo, ReadOpts, Tree, TreeNode, ValueRead,
+};
+
+pub(super) const OBSERVE_READ: ReadOpts = ReadOpts {
+    value: ValueRead::IfLikely,
+    actions: true,
+    checked: true,
+};
 
 /// Longest name printed on a line, in characters.
 const NAME_CLIP: usize = 120;
@@ -16,6 +24,27 @@ pub(super) struct Collected<E> {
     pub tree: Tree<E>,
     /// Some failed reads can be skipped when printing, but not when caching.
     pub reliable: bool,
+}
+
+pub(super) const NO_ACCESSIBLE_CONTENT: &str =
+    "The window has no accessible content beyond its chrome; use desktop_screenshot and at points in desktop_run.";
+
+impl<E> Collected<E> {
+    pub fn no_accessible_content(&self) -> bool {
+        let Some(window) = self.tree.nodes.first() else {
+            return false;
+        };
+        self.reliable
+            && !self.tree.truncated
+            && window.info.role == "window"
+            && self.tree.nodes.iter().all(|n| n.hidden_children == 0)
+            && window.children.iter().all(|&i| {
+                matches!(
+                    self.tree.nodes[i].info.role.as_str(),
+                    "titlebar" | "closebutton" | "minimizebutton" | "maximizebutton" | "zoombutton"
+                )
+            })
+    }
 }
 
 pub(super) fn redacted(mut info: NodeInfo) -> NodeInfo {

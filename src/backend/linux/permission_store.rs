@@ -13,6 +13,8 @@ const STORE_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
 const STORE_IFACE: &str = "org.freedesktop.impl.portal.PermissionStore";
 const TABLE: &str = "screenshot";
 const ENTRY: &str = "screenshot";
+const INPUT_TABLE: &str = "kde-authorized";
+const INPUT_ENTRY: &str = "remote-desktop";
 /// The store answers this while its table does not exist, which is the case
 /// until the first permission has been written to it.
 const NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
@@ -71,7 +73,21 @@ fn is_not_found(error: &zbus::Error) -> bool {
 
 /// The screenshot access recorded for `app_id`.
 pub async fn access(conn: &Connection, app_id: &str) -> zbus::Result<Access> {
-    match call(conn, "GetPermission", &(TABLE, ENTRY, app_id)).await {
+    recorded(conn, TABLE, ENTRY, app_id).await
+}
+
+/// The KDE RemoteDesktop backend checks whether its entry contains `yes`.
+pub async fn input_access(conn: &Connection, app_id: &str) -> zbus::Result<Access> {
+    recorded(conn, INPUT_TABLE, INPUT_ENTRY, app_id).await
+}
+
+async fn recorded(
+    conn: &Connection,
+    table: &str,
+    entry: &str,
+    app_id: &str,
+) -> zbus::Result<Access> {
+    match call(conn, "GetPermission", &(table, entry, app_id)).await {
         Ok(reply) => {
             let permissions: Vec<String> = reply.body().deserialize()?;
             Ok(Access::from_permissions(&permissions))
@@ -84,10 +100,19 @@ pub async fn access(conn: &Connection, app_id: &str) -> zbus::Result<Access> {
 /// Records that `app_id` may take screenshots without being asked. Writing the
 /// same value again changes nothing.
 pub async fn allow(conn: &Connection, app_id: &str) -> zbus::Result<()> {
+    grant(conn, TABLE, ENTRY, app_id).await
+}
+
+/// Explicitly pre-authorizes keyboard and pointer control through KDE's portal.
+pub async fn allow_input(conn: &Connection, app_id: &str) -> zbus::Result<()> {
+    grant(conn, INPUT_TABLE, INPUT_ENTRY, app_id).await
+}
+
+async fn grant(conn: &Connection, table: &str, entry: &str, app_id: &str) -> zbus::Result<()> {
     call(
         conn,
         "SetPermission",
-        &(TABLE, true, ENTRY, app_id, vec!["yes"]),
+        &(table, true, entry, app_id, &["yes"][..]),
     )
     .await?;
     Ok(())
@@ -96,7 +121,16 @@ pub async fn allow(conn: &Connection, app_id: &str) -> zbus::Result<()> {
 /// Removes whatever is recorded for `app_id`; the desktop asks again afterwards.
 /// Removing nothing is not an error.
 pub async fn forget(conn: &Connection, app_id: &str) -> zbus::Result<()> {
-    match call(conn, "DeletePermission", &(TABLE, ENTRY, app_id)).await {
+    revoke(conn, TABLE, ENTRY, app_id).await
+}
+
+/// Revokes just this application's KDE pre-authorization.
+pub async fn forget_input(conn: &Connection, app_id: &str) -> zbus::Result<()> {
+    revoke(conn, INPUT_TABLE, INPUT_ENTRY, app_id).await
+}
+
+async fn revoke(conn: &Connection, table: &str, entry: &str, app_id: &str) -> zbus::Result<()> {
+    match call(conn, "DeletePermission", &(table, entry, app_id)).await {
         Ok(_) => Ok(()),
         Err(e) if is_not_found(&e) => Ok(()),
         Err(e) => Err(e),

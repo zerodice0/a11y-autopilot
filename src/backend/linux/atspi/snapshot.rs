@@ -652,6 +652,7 @@ fn cached_node(
         element: AtspiRef {
             bus: root.bus.clone(),
             path: item.path.into(),
+            epoch: root.epoch,
         },
         info: node_info(role, Some(item.name), role_name(item.role)?, &item.states),
         depth,

@@ -14,6 +14,7 @@ pub mod banner;
 pub mod browser;
 pub mod cancel;
 pub mod engine;
+pub mod image;
 pub mod keys;
 pub mod lock;
 pub mod mcp;

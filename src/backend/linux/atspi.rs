@@ -6,9 +6,11 @@
 
 mod events;
 mod snapshot;
+mod tools;
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -43,9 +45,11 @@ pub mod state {
     pub const DEFUNCT: u32 = 6;
     pub const ENABLED: u32 = 8;
     pub const FOCUSED: u32 = 12;
+    pub const ICONIFIED: u32 = 15;
     pub const MULTI_LINE: u32 = 17;
     pub const SELECTED: u32 = 23;
     pub const SENSITIVE: u32 = 24;
+    pub const SHOWING: u32 = 25;
     pub const STALE: u32 = 27;
     pub const TRANSIENT: u32 = 28;
     pub const MANAGES_DESCENDANTS: u32 = 31;
@@ -64,6 +68,7 @@ pub mod state {
 pub struct AtspiRef {
     pub bus: Arc<str>,
     pub path: Arc<str>,
+    pub(super) epoch: u64,
 }
 
 impl AtspiRef {
@@ -71,7 +76,13 @@ impl AtspiRef {
         Self {
             bus: bus.into(),
             path: path.into(),
+            epoch: 0,
         }
+    }
+
+    fn on_bus(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
     }
 }
 
@@ -107,6 +118,10 @@ pub fn backend_error(e: &zbus::Error, context: &str) -> BackendError {
                 ),
             )
         }
+        zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::NotConnected => (
+            ErrorKind::Stale,
+            "the accessibility bus restarted; refresh the list of windows".to_string(),
+        ),
         zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => (
             ErrorKind::Busy,
             "the app did not answer in time".to_string(),
@@ -119,6 +134,7 @@ pub fn backend_error(e: &zbus::Error, context: &str) -> BackendError {
 /// A connection to the accessibility bus.
 pub struct Bus {
     conn: Connection,
+    epoch: u64,
     events: events::Events,
     action_cache: snapshot::ActionCache,
 }
@@ -259,9 +275,11 @@ async fn join_all<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output
 impl Bus {
     /// Connects to the accessibility bus announced on the session bus.
     pub fn connect() -> Result<Bus, BackendError> {
-        let session = Connection::session().map_err(|e| {
-            BackendError::failed(format!("cannot connect to the D-Bus session bus: {e}"))
-        })?;
+        let session = Builder::session()
+            .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
+            .map_err(|e| {
+                BackendError::failed(format!("cannot connect to the D-Bus session bus: {e}"))
+            })?;
         let reply = session
             .call_method(
                 Some("org.a11y.Bus"),
@@ -286,11 +304,29 @@ impl Bus {
                     "cannot connect to the accessibility bus at {address}: {e}"
                 ))
             })?;
+        if let Err(error) = super::wake::enable_desktop() {
+            eprintln!("a11y-autopilot: cannot enable desktop accessibility: {error}");
+        }
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         Ok(Bus {
             conn,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             events: Default::default(),
             action_cache: Default::default(),
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+
+    fn check_target(&self, target: &AtspiRef) -> BusResult<()> {
+        // Unique names can be reissued by the next D-Bus instance. An old
+        // window reference must never resolve to the new name's owner.
+        if target.epoch != 0 && target.epoch != self.epoch {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+        }
+        Ok(())
     }
 
     fn call<B>(
@@ -303,6 +339,7 @@ impl Bus {
     where
         B: serde::Serialize + DynamicType,
     {
+        self.check_target(target)?;
         self.conn
             .call_method(Some(&*target.bus), &*target.path, Some(iface), method, body)
     }
@@ -319,6 +356,7 @@ impl Bus {
     where
         B: serde::Serialize + DynamicType,
     {
+        self.check_target(target)?;
         self.conn
             .inner()
             .call_method(Some(&*target.bus), &*target.path, Some(iface), method, body)
@@ -435,7 +473,7 @@ impl Bus {
         Ok(list
             .into_iter()
             .filter(|(bus, path)| !bus.is_empty() && path.as_str() != "/org/a11y/atspi/null")
-            .map(|(bus, path)| AtspiRef::new(&bus, path.as_str()))
+            .map(|(bus, path)| AtspiRef::new(&bus, path.as_str()).on_bus(self.epoch))
             .collect())
     }
 
@@ -462,15 +500,6 @@ impl Bus {
             .await?
             .body()
             .deserialize()
-    }
-
-    /// Whether the element lists any action.
-    pub fn has_actions(&self, target: &AtspiRef) -> BusResult<bool> {
-        let listed: Vec<(String, String, String)> = self
-            .call(target, IFACE_ACTION, "GetActions", &())?
-            .body()
-            .deserialize()?;
-        Ok(!listed.is_empty())
     }
 
     /// The actions of an element: one `GetActions`, then every non-localized
@@ -521,12 +550,18 @@ impl Bus {
             .deserialize()
     }
 
-    pub fn insert_text(&self, target: &AtspiRef, position: i32, text: &str) -> BusResult<bool> {
+    fn insert_text(
+        &self,
+        target: &AtspiRef,
+        position: i32,
+        text: &str,
+        len: i32,
+    ) -> BusResult<bool> {
         self.call(
             target,
             IFACE_EDITABLE_TEXT,
             "InsertText",
-            &(position, text, text.len() as i32),
+            &(position, text, len),
         )?
         .body()
         .deserialize()
@@ -540,7 +575,16 @@ impl Bus {
 
     /// Screen coordinates (x, y, width, height).
     pub fn extents(&self, target: &AtspiRef) -> BusResult<(i32, i32, i32, i32)> {
-        self.call(target, IFACE_COMPONENT, "GetExtents", &(0u32,))?
+        self.extents_at(target, 0)
+    }
+
+    /// Coordinates relative to the containing window.
+    pub fn window_extents(&self, target: &AtspiRef) -> BusResult<(i32, i32, i32, i32)> {
+        self.extents_at(target, 1)
+    }
+
+    fn extents_at(&self, target: &AtspiRef, coord: u32) -> BusResult<(i32, i32, i32, i32)> {
+        self.call(target, IFACE_COMPONENT, "GetExtents", &(coord,))?
             .body()
             .deserialize()
     }
@@ -554,6 +598,7 @@ impl Bus {
     /// connection; the address itself is neither used nor kept. Any other
     /// error, and a failed registration, leave the first error as it was.
     pub(crate) fn cache_items(&self, root: &AtspiRef) -> BusResult<zbus::Message> {
+        self.check_target(root)?;
         let items = || {
             self.conn.call_method(
                 Some(&*root.bus),

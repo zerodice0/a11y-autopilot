@@ -5,24 +5,33 @@
 //! this process, so a step costs one or two accessibility round trips instead
 //! of a model turn.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::plan::{Condition, Expect, Item, Op, RunArgs, StateCheck, Step, Target, WindowRef};
+use super::find::WindowFilter;
+use super::frames::FrameTarget;
+use super::plan::{
+    Condition, Delivery, Expect, Item, Op, Pixel, Place, Point, RunArgs, StateCheck, Step, Target,
+    TextMatch, WindowRef,
+};
 use super::refs::format_ref;
 use super::tracked::{Tracked, MAX_ROUNDS};
 use super::tree::redacted;
 use super::{Engine, ToolError};
 use crate::backend::{
-    ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, Interruption, NodeInfo,
-    ReadOpts, Rect, States, Takeover, TakeoverError, Tree, ValueRead, WindowInfo,
+    ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, InputSession, Interruption,
+    NodeInfo, ReadOpts, Rect, SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind,
+    Tree, ValueRead, WindowInfo,
 };
 use crate::cancel::CancelToken;
+use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::lock::LockError;
 use crate::roles::normalize_role;
+use crate::safety;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
@@ -92,8 +101,10 @@ impl Failure {
 
 #[derive(Debug, Clone)]
 pub struct RunReport {
-    /// Id of the window the plan ran in (e.g. `w1`).
-    pub window: String,
+    /// The window the plan ended in, or a display when it never entered a window.
+    pub window: Option<String>,
+    pub display: Option<String>,
+    pub reads: BTreeMap<String, String>,
     /// Items whose steps ran and whose expectation held.
     pub done: usize,
     pub total: usize,
@@ -105,9 +116,14 @@ pub struct RunReport {
 }
 
 impl RunReport {
-    fn new(window: String, total: usize) -> Self {
+    fn new<E>(target: &Current<E>, total: usize) -> Self {
         Self {
-            window,
+            window: target.window_id().map(|id| format!("w{id}")),
+            display: match target {
+                Current::Display(id) => Some(id.clone()),
+                Current::Window(..) => None,
+            },
+            reads: BTreeMap::new(),
             done: 0,
             total,
             failures: Vec::new(),
@@ -120,13 +136,20 @@ impl RunReport {
     pub fn to_json(&self) -> Value {
         let failures: Vec<Value> = self.failures.iter().map(Failure::to_json).collect();
         let mut v = json!({
-            "window": self.window,
             "done": self.done,
             "total": self.total,
             "failures": failures,
             "ms": self.ms,
         });
         let obj = v.as_object_mut().expect("object");
+        if let Some(window) = &self.window {
+            obj.insert("window".into(), json!(window));
+        } else if let Some(display) = &self.display {
+            obj.insert("display".into(), json!(display));
+        }
+        if !self.reads.is_empty() {
+            obj.insert("reads".into(), json!(self.reads));
+        }
         let not_run = self.total.saturating_sub(self.done + self.failures.len());
         if not_run > 0 {
             obj.insert("notRun".into(), json!(not_run));
@@ -193,14 +216,48 @@ fn press_flow(e: BackendError, label: &str) -> Flow {
     fail(
         "action_unsupported",
         format!(
-            "{label}: {}; nothing was sent. If only a real mouse click works on it, use a click step with \"takeover\": true",
+            "{label}: {}; nothing was sent. If only a real mouse click works on it, use a click step with \"background\": true or \"takeover\": true",
             e.message
         ),
     )
 }
 
-fn takeover_flow(e: TakeoverError, label: &str) -> Flow {
+fn takeover_flow(e: &TakeoverError, label: &str) -> Flow {
     fail(e.kind.reason(), format!("{label}: {}", e.message))
+}
+
+fn tool_flow(e: ToolError) -> Flow {
+    fail(e.code, e.message)
+}
+
+fn poll_stop(cancel: &CancelToken, guard: &mut dyn InputGuard) -> Option<StopReason> {
+    if cancel.is_cancelled() {
+        return Some(StopReason::Cancelled);
+    }
+    guard.poll().map(|interruption| match interruption {
+        Interruption::UserIntervened => StopReason::UserIntervened,
+        Interruption::UserAbort => StopReason::UserAbort,
+    })
+}
+
+fn guarded<T>(
+    cancel: &CancelToken,
+    guard: &mut dyn InputGuard,
+    action: impl FnOnce(&mut StopCheck<'_>) -> Result<T, TakeoverError>,
+) -> Result<T, Flow> {
+    let mut reason = None;
+    let result = action(&mut || {
+        reason = reason.or_else(|| poll_stop(cancel, guard));
+        reason.is_some()
+    });
+    result.map_err(|e| {
+        if e.kind == TakeoverErrorKind::Stopped {
+            if let Some(reason) = reason {
+                return Flow::Stop(reason);
+            }
+        }
+        takeover_flow(&e, "input")
+    })
 }
 
 /// Characters typed between two checks for user input or cancellation.
@@ -217,6 +274,9 @@ fn is_transient(reason: &str) -> bool {
 struct Query<'a> {
     role: Option<&'a str>,
     name: Option<&'a str>,
+    contains_lower: Option<String>,
+    value: Option<&'a str>,
+    nth: Option<usize>,
     label: String,
 }
 
@@ -224,6 +284,14 @@ impl Query<'_> {
     fn matches(&self, info: &NodeInfo) -> bool {
         self.role.is_none_or(|r| info.role == r)
             && self.name.is_none_or(|nm| info.name.as_deref() == Some(nm))
+            && self.contains_lower.as_ref().is_none_or(|part| {
+                info.name
+                    .as_ref()
+                    .is_some_and(|name| name.to_lowercase().contains(part))
+            })
+            && self
+                .value
+                .is_none_or(|value| !info.secure && info.value.as_deref() == Some(value))
     }
 }
 
@@ -245,32 +313,92 @@ struct Resolved<E> {
     label: String,
 }
 
-/// The takeover of the pointer and keyboard of one run.
-enum TakeoverSlot {
+/// One input delivery route of the current window or display.
+enum SessionSlot {
     /// No step has needed it yet.
     NotStarted,
-    Active(Box<dyn Takeover>),
-    /// Starting it failed. The run does not try again: every later step that
-    /// needs it fails the same way at once.
+    Active(Box<dyn InputSession>),
+    /// Starting it failed. The route is not retried until the target changes.
     Failed(TakeoverError),
 }
 
-impl TakeoverSlot {
-    /// Ends the takeover if there is one (closes the banner, puts back the app in
-    /// front and the pointer) and returns what could not be undone.
+impl SessionSlot {
     fn finish(&mut self) -> Vec<String> {
-        match std::mem::replace(self, TakeoverSlot::NotStarted) {
-            TakeoverSlot::Active(mut session) => session.end(),
+        match std::mem::replace(self, Self::NotStarted) {
+            Self::Active(mut session) => session.end(),
             _ => Vec::new(),
+        }
+    }
+
+    fn start(
+        &mut self,
+        start: impl FnOnce() -> Result<Box<dyn InputSession>, TakeoverError>,
+    ) -> Result<(), Flow> {
+        if matches!(self, Self::NotStarted) {
+            *self = match start() {
+                Ok(session) => Self::Active(session),
+                Err(error) => Self::Failed(error),
+            };
+        }
+        match self {
+            Self::Active(_) => Ok(()),
+            Self::Failed(e) => Err(takeover_flow(e, "start input session")),
+            Self::NotStarted => unreachable!("session was started"),
+        }
+    }
+
+    fn active(&mut self) -> &mut dyn InputSession {
+        match self {
+            Self::Active(session) => session.as_mut(),
+            _ => unreachable!("session must be started first"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Background,
+    Takeover,
+}
+
+enum PreparedPoint<'a, E> {
+    Element(Resolved<E>),
+    Pixel(&'a Pixel),
+}
+
+enum PreparedInput<'a, E> {
+    None,
+    Point(PreparedPoint<'a, E>),
+    Path(Vec<PreparedPoint<'a, E>>),
+    Focus(Resolved<E>),
+}
+
+enum Current<E> {
+    Window(u32, WindowInfo<E>),
+    Display(String),
+}
+
+impl<E> Current<E> {
+    fn window(&self) -> Result<(u32, &WindowInfo<E>), Flow> {
+        match self {
+            Self::Window(id, info) => Ok((*id, info)),
+            Self::Display(_) => Err(fail(
+                "no_window",
+                "use a window step before acting on a window or element",
+            )),
+        }
+    }
+
+    fn window_id(&self) -> Option<u32> {
+        match self {
+            Self::Window(id, _) => Some(*id),
+            Self::Display(_) => None,
         }
     }
 }
 
 struct RunCtx<'a, E> {
-    window_id: u32,
-    window: E,
-    /// The window and its app, to start a takeover in.
-    info: WindowInfo<E>,
+    current: Current<E>,
     tracked: Option<Tracked<E>>,
     live: Option<Tree<E>>,
     read_live: bool,
@@ -279,7 +407,32 @@ struct RunCtx<'a, E> {
     settle: Duration,
     /// Index of the step being executed (`None` while checking `expect`).
     step: Option<usize>,
-    takeover: TakeoverSlot,
+    takeover: SessionSlot,
+    background: SessionSlot,
+    used_fallback: bool,
+    reads: BTreeMap<String, String>,
+    warnings: Vec<String>,
+}
+
+impl<E> RunCtx<'_, E> {
+    fn with_input<T>(
+        &mut self,
+        route: Route,
+        action: impl FnOnce(&mut dyn InputSession, &mut StopCheck<'_>) -> Result<T, TakeoverError>,
+    ) -> Result<T, Flow> {
+        let slot = match route {
+            Route::Background => &mut self.background,
+            Route::Takeover => &mut self.takeover,
+        };
+        guarded(self.cancel, self.guard.as_mut(), |stop| {
+            action(slot.active(), stop)
+        })
+    }
+
+    fn end_sessions(&mut self) {
+        self.warnings.extend(self.background.finish());
+        self.warnings.extend(self.takeover.finish());
+    }
 }
 
 enum Eval {
@@ -330,11 +483,18 @@ impl<B: Backend> Engine<B> {
     /// items that failed.
     pub fn run(&self, args: &RunArgs, cancel: &CancelToken) -> Result<RunReport, ToolError> {
         let started = Instant::now();
-        let (window_id, win) = match &args.window {
-            WindowRef::Id(id) => self.resolve_window(id)?,
-            WindowRef::App(app) => self.resolve_app_window(app)?,
+        let current = match &args.window {
+            WindowRef::Id(id) => {
+                let (id, info) = self.resolve_window(id)?;
+                Current::Window(id, info)
+            }
+            WindowRef::App(app) => {
+                let (id, info) = self.resolve_app_window(app)?;
+                Current::Window(id, info)
+            }
+            WindowRef::Display(id) => Current::Display(self.resolve_display(id)?.id),
         };
-        let mut report = RunReport::new(format!("w{window_id}"), args.items.len());
+        let mut report = RunReport::new(&current, args.items.len());
         if args.items.is_empty() {
             report.ms = started.elapsed().as_millis() as u64;
             return Ok(report);
@@ -376,16 +536,18 @@ impl<B: Backend> Engine<B> {
             }
         };
 
-        let guard = self.backend.input_guard(&win.app);
-        report.warnings = guard.warnings();
+        let app = current.window().ok().map(|(_, window)| &window.app);
+        if let Some(app) = app {
+            self.backend.prepare_app(app);
+        }
+        let guard = self.backend.input_guard(app);
+        let warnings = guard.warnings();
         let settle = args
             .settle_ms
             .map(Duration::from_millis)
             .unwrap_or(self.cfg.default_settle);
         let mut ctx = RunCtx {
-            window_id,
-            window: win.element.clone(),
-            info: win,
+            current,
             tracked: None,
             live: None,
             read_live: false,
@@ -393,7 +555,11 @@ impl<B: Backend> Engine<B> {
             guard,
             settle,
             step: None,
-            takeover: TakeoverSlot::NotStarted,
+            takeover: SessionSlot::NotStarted,
+            background: SessionSlot::NotStarted,
+            used_fallback: false,
+            reads: BTreeMap::new(),
+            warnings,
         };
 
         for item in &args.items {
@@ -428,45 +594,40 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
-        if let Some(tree) = ctx.tracked {
-            self.put_tracked(window_id, tree);
+        // Restore the desktop before releasing the input lock.
+        ctx.end_sessions();
+        if let (Some(id), Some(tree)) = (ctx.current.window_id(), ctx.tracked.take()) {
+            self.put_tracked(id, tree);
         }
-        // However the run ended, the user gets the banner, the app in front and
-        // the pointer back while the input lock is still held.
-        report.warnings.extend(ctx.takeover.finish());
+        if let Some(id) = ctx.current.window_id() {
+            report.window = Some(format!("w{id}"));
+            report.display = None;
+        }
+        report.reads = ctx.reads;
+        report.warnings = ctx.warnings;
         drop(lock);
         report.ms = started.elapsed().as_millis() as u64;
         Ok(report)
     }
 
-    /// The takeover of this run, started by the first step that needs it. A
-    /// takeover that could not start is not retried.
-    fn takeover_session<'c>(
-        &self,
-        ctx: &'c mut RunCtx<'_, B::Element>,
-    ) -> Result<&'c mut dyn Takeover, Flow> {
-        if matches!(ctx.takeover, TakeoverSlot::NotStarted) {
-            ctx.takeover = match self.backend.begin_takeover(&ctx.info) {
-                Ok(session) => TakeoverSlot::Active(session),
-                Err(e) => TakeoverSlot::Failed(e),
-            };
-        }
-        match &mut ctx.takeover {
-            TakeoverSlot::Active(session) => Ok(session.as_mut()),
-            TakeoverSlot::Failed(e) => Err(takeover_flow(e.clone(), "takeover")),
-            TakeoverSlot::NotStarted => unreachable!("started above"),
+    fn begin_session(&self, ctx: &mut RunCtx<'_, B::Element>, route: Route) -> Result<(), Flow> {
+        match route {
+            Route::Background => {
+                let (_, win) = ctx.current.window()?;
+                ctx.background.start(|| self.backend.begin_background(win))
+            }
+            Route::Takeover => {
+                let target = match &ctx.current {
+                    Current::Window(_, win) => SessionTarget::Window(win),
+                    Current::Display(_) => SessionTarget::Screen,
+                };
+                ctx.takeover.start(|| self.backend.begin_takeover(target))
+            }
         }
     }
 
     fn check_stop(&self, ctx: &mut RunCtx<'_, B::Element>) -> Result<(), Flow> {
-        if ctx.cancel.is_cancelled() {
-            return Err(Flow::Stop(StopReason::Cancelled));
-        }
-        match ctx.guard.poll() {
-            Some(Interruption::UserIntervened) => Err(Flow::Stop(StopReason::UserIntervened)),
-            Some(Interruption::UserAbort) => Err(Flow::Stop(StopReason::UserAbort)),
-            None => Ok(()),
-        }
+        poll_stop(ctx.cancel, ctx.guard.as_mut()).map_or(Ok(()), |r| Err(Flow::Stop(r)))
     }
 
     /// Pauses in short slices so cancellation and user input are noticed.
@@ -486,7 +647,7 @@ impl<B: Backend> Engine<B> {
         for (i, step) in item.steps.iter().enumerate() {
             ctx.step = Some(i);
             self.check_stop(ctx)?;
-            self.run_step(ctx, step)?;
+            self.run_step(ctx, step, &item.id)?;
         }
         ctx.step = None;
         if let Some(expect) = &item.expect {
@@ -497,31 +658,55 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn run_step(&self, ctx: &mut RunCtx<'_, B::Element>, step: &Step) -> Result<(), Flow> {
+    fn run_step(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        step: &Step,
+        item_id: &Value,
+    ) -> Result<(), Flow> {
         match &step.op {
             Op::Sleep(ms) => self.sleep_checked(ctx, Duration::from_millis(*ms)),
             Op::Until { expect, timeout_ms } => {
                 let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(ctx.settle);
                 self.wait_expect(ctx, expect, timeout, "wait_timeout")
             }
-            Op::Key(combo) => {
-                let session = self.takeover_session(ctx)?;
-                session
-                    .key(combo)
-                    .map_err(|e| takeover_flow(e, &format!("key {combo}")))
+            Op::Window { filter, timeout_ms } => {
+                let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(ctx.settle);
+                self.switch_window(ctx, filter, timeout)
             }
-            Op::Type(text) => {
-                // Typed in short pieces so that a double Esc, user input and a
-                // cancel stop it between two of them.
-                let chars: Vec<char> = text.chars().collect();
-                for (i, piece) in chars.chunks(TYPE_CHUNK_CHARS).enumerate() {
-                    if i > 0 {
-                        self.check_stop(ctx)?;
-                    }
-                    let piece: String = piece.iter().collect();
-                    self.takeover_session(ctx)?
-                        .type_text(&piece)
-                        .map_err(|e| takeover_flow(e, "type"))?;
+            Op::Activate => {
+                ctx.current.window()?;
+                self.begin_session(ctx, Route::Takeover)?;
+                ctx.takeover.active().keep_in_front();
+                Ok(())
+            }
+            Op::Menu(path) => {
+                let (_, win) = ctx.current.window()?;
+                let root = self
+                    .backend
+                    .menu_bar(win)
+                    .map_err(|e| backend_flow(e, "menu bar"))?
+                    .ok_or_else(|| fail("no_menu", "this window has no accessible menu bar"))?;
+                self.press_menu_item(ctx, &[root], path)
+            }
+            Op::Click { .. }
+            | Op::Move(_)
+            | Op::Drag { .. }
+            | Op::Scroll { .. }
+            | Op::Key { .. }
+            | Op::Type(_) => {
+                let input = self.prepare_input(ctx, step)?;
+                let before = step
+                    .menu
+                    .as_ref()
+                    .map(|_| self.open_menus(ctx))
+                    .transpose()?;
+                self.check_cancel(ctx)?;
+                let route = self.deliver(ctx, step.delivery, |ctx, route| {
+                    self.synthetic_step(ctx, step, &input, route)
+                })?;
+                if let Some((path, before)) = step.menu.as_ref().zip(before) {
+                    self.finish_menu(ctx, path, &before, Some(route), Delivery::default())?;
                 }
                 Ok(())
             }
@@ -531,87 +716,526 @@ impl<B: Backend> Engine<B> {
                     .as_ref()
                     .ok_or_else(|| fail("invalid_step", "step has no target"))?;
                 let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
-                if info.states.disabled {
-                    return Err(fail(
-                        "disabled",
-                        format!("{} is disabled; nothing was sent", resolved.label),
-                    ));
+                if !matches!(op, Op::Read(_)) {
+                    check_enabled(&resolved, &info)?;
                 }
-                // Resolving can be slow; a cancel that arrived meanwhile must
-                // not be followed by one more input.
                 if ctx.cancel.is_cancelled() {
                     return Err(Flow::Stop(StopReason::Cancelled));
                 }
                 match op {
-                    Op::Press => self
-                        .backend
-                        .perform(&resolved.element, ActionKind::Press)
-                        .map_err(|e| press_flow(e, &resolved.label)),
-                    Op::Perform(action) => self
-                        .backend
-                        .perform(&resolved.element, ActionKind::Named(action))
-                        .map_err(|e| backend_flow(e, &resolved.label)),
+                    Op::Press | Op::Perform(_) => {
+                        let before = step
+                            .menu
+                            .as_ref()
+                            .map(|_| self.open_menus(ctx))
+                            .transpose()?;
+                        let action = match op {
+                            Op::Perform(action) => ActionKind::Named(action),
+                            _ => ActionKind::Press,
+                        };
+                        self.check_cancel(ctx)?;
+                        self.backend.perform(&resolved.element, action).map_err(
+                            |e| match action {
+                                ActionKind::Press => press_flow(e, &resolved.label),
+                                ActionKind::Named(_) => backend_flow(e, &resolved.label),
+                            },
+                        )?;
+                        if let Some((path, before)) = step.menu.as_ref().zip(before) {
+                            self.finish_menu(ctx, path, &before, None, step.delivery)?;
+                        }
+                        Ok(())
+                    }
                     Op::Focus => self
                         .backend
                         .focus(&resolved.element)
                         .map_err(|e| backend_flow(e, &resolved.label)),
                     Op::SetValue(value) => {
-                        if info.secure {
-                            return Err(fail(
-                                "secure_field",
-                                format!(
-                                    "{} is a password field; it is never written",
-                                    resolved.label
-                                ),
-                            ));
-                        }
+                        check_not_secure(&resolved, &info)?;
                         self.backend
                             .set_value(&resolved.element, value)
                             .map_err(|e| backend_flow(e, &resolved.label))
                     }
-                    Op::InsertText(text) => {
-                        if info.secure {
-                            return Err(fail(
-                                "secure_field",
-                                format!(
-                                    "{} is a password field; it is never written",
-                                    resolved.label
-                                ),
-                            ));
-                        }
+                    Op::InsertText { text, at } => {
+                        check_not_secure(&resolved, &info)?;
                         self.backend
-                            .insert_text(&resolved.element, text)
+                            .insert_text(&resolved.element, text, *at)
                             .map_err(|e| backend_flow(e, &resolved.label))
                     }
-                    Op::Click => {
-                        // Begin first: bringing the app and window to the front
-                        // can move the element.
-                        self.takeover_session(ctx)?;
-                        let frame = self
+                    Op::SelectText { selection, place } => {
+                        check_not_secure(&resolved, &info)?;
+                        let text = self
                             .backend
-                            .frame(&resolved.element)
-                            .map_err(|e| backend_flow(e, &resolved.label))?
-                            .filter(Rect::is_usable);
-                        let Some(frame) = frame else {
-                            return Err(fail(
-                                "offscreen",
-                                format!(
-                                    "{} has no frame on the screen (it is not shown); nothing was sent",
-                                    resolved.label
-                                ),
-                            ));
-                        };
-                        let (x, y) = frame.center();
-                        self.takeover_session(ctx)?
-                            .click(x, y)
-                            .map_err(|e| takeover_flow(e, &resolved.label))
+                            .full_text(&resolved.element)
+                            .map_err(|e| backend_flow(e, &resolved.label))?;
+                        let range = selection_range(&text, selection, *place)
+                            .map_err(|(reason, detail)| fail(reason, detail))?;
+                        if ctx.cancel.is_cancelled() {
+                            return Err(Flow::Stop(StopReason::Cancelled));
+                        }
+                        self.backend
+                            .select_range(&resolved.element, &text, range)
+                            .map_err(|e| backend_flow(e, &resolved.label))
                     }
-                    Op::Sleep(_) | Op::Until { .. } | Op::Key(_) | Op::Type(_) => {
-                        unreachable!("handled above")
+                    Op::Read(alias) => {
+                        check_not_secure(&resolved, &info)?;
+                        let info =
+                            verify_read(&resolved, self.read_node(&resolved.element, VALUE_OPTS))?;
+                        check_not_secure(&resolved, &info)?;
+                        let key = match alias {
+                            Some(key) => key.clone(),
+                            None => read_key(
+                                &ctx.reads,
+                                item_id,
+                                ctx.step.expect("read runs in a step"),
+                            ),
+                        };
+                        ctx.reads.insert(key, info.value.unwrap_or_default());
+                        Ok(())
+                    }
+                    _ => unreachable!("other ops were handled above"),
+                }
+            }
+        }
+    }
+
+    fn switch_window(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        filter: &WindowFilter,
+        timeout: Duration,
+    ) -> Result<(), Flow> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut windows = self.find_windows(filter).map_err(tool_flow)?;
+            if windows.len() == 1 {
+                let (id, win) = windows.pop().expect("one window");
+                if safety::forbidden_reason(&win.app).is_some() {
+                    return Err(fail(
+                        "forbidden_app",
+                        format!("{}: {}", win.app.name, safety::FORBIDDEN_REASON),
+                    ));
+                }
+                self.check_stop(ctx)?;
+                if ctx.current.window_id() != Some(id) {
+                    ctx.end_sessions();
+                    if let (Some(old), Some(tree)) = (ctx.current.window_id(), ctx.tracked.take()) {
+                        self.put_tracked(old, tree);
+                    }
+                    self.backend.prepare_app(&win.app);
+                    ctx.guard = self.backend.input_guard(Some(&win.app));
+                    ctx.warnings.extend(ctx.guard.warnings());
+                    ctx.current = Current::Window(id, win);
+                    ctx.live = None;
+                    ctx.read_live = false;
+                }
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                if windows.is_empty() {
+                    return Err(fail(
+                        "no_window",
+                        "no window matches; check app and title with desktop_windows",
+                    ));
+                }
+                let candidates = windows
+                    .iter()
+                    .take(6)
+                    .map(|(id, w)| format!("w{id} {} {:?}", w.app.name, w.title))
+                    .collect::<Vec<_>>();
+                return Err(fail(
+                    "ambiguous_window",
+                    format!(
+                        "{} windows match: {}; narrow app or title",
+                        windows.len(),
+                        candidates.join(", ")
+                    ),
+                ));
+            }
+            self.sleep_checked(ctx, self.cfg.poll_interval.min(deadline - now))?;
+        }
+    }
+
+    /// Replay input only if the background route guaranteed it sent nothing.
+    fn deliver(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        delivery: Delivery,
+        mut action: impl FnMut(&mut RunCtx<'_, B::Element>, Route) -> Result<(), Flow>,
+    ) -> Result<Route, Flow> {
+        if delivery.background {
+            match self
+                .begin_session(ctx, Route::Background)
+                .and_then(|()| action(ctx, Route::Background))
+            {
+                Ok(()) => return Ok(Route::Background),
+                Err(Flow::Fail(f))
+                    if delivery.takeover
+                        && f.reason == TakeoverErrorKind::BackgroundUnavailable.reason() =>
+                {
+                    self.check_stop(ctx)?;
+                    self.begin_session(ctx, Route::Takeover)?;
+                    if !ctx.used_fallback {
+                        ctx.warnings.push(
+                            "Background input was unavailable; used takeover instead.".into(),
+                        );
+                        ctx.used_fallback = true;
+                    }
+                    action(ctx, Route::Takeover)?;
+                    return Ok(Route::Takeover);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        self.begin_session(ctx, Route::Takeover)?;
+        action(ctx, Route::Takeover)?;
+        Ok(Route::Takeover)
+    }
+
+    fn prepare_input<'a>(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        step: &'a Step,
+    ) -> Result<PreparedInput<'a, B::Element>, Flow> {
+        let mut prepare_point = |point: &'a Point| match point {
+            Point::Pixel(pixel) => Ok(PreparedPoint::Pixel(pixel)),
+            Point::Element(target) => {
+                let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
+                check_enabled(&resolved, &info)?;
+                Ok(PreparedPoint::Element(resolved))
+            }
+        };
+        match &step.op {
+            Op::Click { point, .. } | Op::Move(point) | Op::Scroll { point, .. } => {
+                prepare_point(point).map(PreparedInput::Point)
+            }
+            Op::Drag { path, .. } => path
+                .iter()
+                .map(prepare_point)
+                .collect::<Result<_, _>>()
+                .map(PreparedInput::Path),
+            Op::Key { .. } | Op::Type(_) => {
+                if let Some(target) = &step.target {
+                    let (resolved, info) =
+                        self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
+                    check_not_secure(&resolved, &info)?;
+                    check_enabled(&resolved, &info)?;
+                    Ok(PreparedInput::Focus(resolved))
+                } else {
+                    Ok(PreparedInput::None)
+                }
+            }
+            _ => unreachable!("not a synthetic step"),
+        }
+    }
+
+    fn synthetic_step(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        step: &Step,
+        input: &PreparedInput<'_, B::Element>,
+        route: Route,
+    ) -> Result<(), Flow> {
+        let mut frame = None;
+        match (&step.op, input) {
+            (Op::Click { opts, .. }, PreparedInput::Point(point)) => {
+                let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, stop| s.click(x, y, opts, stop))
+            }
+            (Op::Move(_), PreparedInput::Point(point)) => {
+                let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, _| s.move_to(x, y))
+            }
+            (Op::Drag { opts, .. }, PreparedInput::Path(path)) => {
+                let points = path
+                    .iter()
+                    .map(|point| self.resolve_point(ctx, point, &mut frame))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, stop| s.drag(&points, opts, stop))
+            }
+            (
+                Op::Scroll {
+                    dx, dy, modifiers, ..
+                },
+                PreparedInput::Point(point),
+            ) => {
+                let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, _| s.scroll(x, y, *dx, *dy, *modifiers))
+            }
+            (Op::Key { combo, hold }, input) => {
+                self.focus_for_input(ctx, input)?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, stop| s.key(combo, *hold, stop))
+            }
+            (Op::Type(text), input) => {
+                self.focus_for_input(ctx, input)?;
+                self.check_cancel(ctx)?;
+                ctx.with_input(route, |s, _| s.check_text(text))?;
+                let mut remaining = text.as_str();
+                let mut sent = false;
+                while !remaining.is_empty() {
+                    if sent {
+                        self.check_stop(ctx)?;
+                    }
+                    let end = remaining
+                        .char_indices()
+                        .nth(TYPE_CHUNK_CHARS)
+                        .map_or(remaining.len(), |(i, _)| i);
+                    let (piece, rest) = remaining.split_at(end);
+                    match ctx.with_input(route, |s, _| s.type_text(piece)) {
+                        Err(Flow::Fail(f))
+                            if sent
+                                && f.reason
+                                    == TakeoverErrorKind::BackgroundUnavailable.reason() =>
+                        {
+                            return Err(fail("input_failed", "background delivery became unavailable after typing began; the step was not replayed"));
+                        }
+                        result => result?,
+                    }
+                    remaining = rest;
+                    sent = true;
+                }
+                Ok(())
+            }
+            _ => unreachable!("not a synthetic step"),
+        }
+    }
+
+    fn check_cancel(&self, ctx: &RunCtx<'_, B::Element>) -> Result<(), Flow> {
+        if ctx.cancel.is_cancelled() {
+            return Err(Flow::Stop(StopReason::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn resolve_point(
+        &self,
+        ctx: &RunCtx<'_, B::Element>,
+        point: &PreparedPoint<'_, B::Element>,
+        frame: &mut Option<(FrameTarget, Option<Rect>)>,
+    ) -> Result<(f64, f64), Flow> {
+        match point {
+            PreparedPoint::Element(resolved) => {
+                let (_, win) = ctx.current.window()?;
+                self.backend
+                    .frame(win, &resolved.element)
+                    .map_err(|e| backend_flow(e, &resolved.label))?
+                    .filter(Rect::is_usable)
+                    .map(|frame| frame.center())
+                    .ok_or_else(|| {
+                        fail(
+                            "offscreen",
+                            format!(
+                                "{} has no frame on the screen; nothing was sent",
+                                resolved.label
+                            ),
+                        )
+                    })
+            }
+            PreparedPoint::Pixel(pixel) => {
+                let (target, window) = frame.get_or_insert_with(|| match &ctx.current {
+                    Current::Window(id, win) => {
+                        let state = self.backend.window_states(&[win]);
+                        (
+                            FrameTarget::Window(*id),
+                            state.first().and_then(|s| s.frame),
+                        )
+                    }
+                    Current::Display(id) => (FrameTarget::Display(id.clone()), None),
+                });
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .resolve(pixel.frame, target, *window, pixel.x, pixel.y)
+                    .map_err(|(reason, detail)| fail(reason, detail))
+            }
+        }
+    }
+
+    fn focus_for_input(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        input: &PreparedInput<'_, B::Element>,
+    ) -> Result<(), Flow> {
+        let PreparedInput::Focus(resolved) = input else {
+            return Ok(());
+        };
+        let info = verify_read(
+            resolved,
+            self.read_node(&resolved.element, ReadOpts::IDENTITY),
+        )?;
+        check_not_secure(resolved, &info)?;
+        check_enabled(resolved, &info)?;
+        if info.states.focused {
+            return Ok(());
+        }
+        self.check_cancel(ctx)?;
+        let focus_error = |e: BackendError| {
+            fail(
+                "focus_failed",
+                format!("{}: {}; nothing was sent", resolved.label, e.message),
+            )
+        };
+        self.backend.focus(&resolved.element).map_err(focus_error)?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            self.check_stop(ctx)?;
+            let info = verify_read(
+                resolved,
+                self.read_node(&resolved.element, ReadOpts::IDENTITY),
+            )
+            .map_err(|_| {
+                fail(
+                    "focus_failed",
+                    format!(
+                        "{} could not be verified after focusing; nothing was sent",
+                        resolved.label
+                    ),
+                )
+            })?;
+            check_not_secure(resolved, &info)?;
+            if info.states.focused {
+                check_enabled(resolved, &info)?;
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(fail(
+                    "focus_failed",
+                    format!(
+                        "{} did not report keyboard focus; nothing was sent",
+                        resolved.label
+                    ),
+                ));
+            }
+            thread::sleep(self.cfg.poll_interval.min(deadline - now));
+        }
+    }
+
+    fn open_menus(&self, ctx: &RunCtx<'_, B::Element>) -> Result<Vec<B::Element>, Flow> {
+        let (_, win) = ctx.current.window()?;
+        self.backend
+            .open_menus(win)
+            .map_err(|e| backend_flow(e, "open menus"))
+    }
+
+    fn press_menu_item(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        roots: &[B::Element],
+        path: &[String],
+    ) -> Result<(), Flow> {
+        let item = self
+            .find_menu_item(roots, path)
+            .map_err(|(reason, detail)| fail(reason, detail))?;
+        self.check_stop(ctx)?;
+        self.backend
+            .perform(&item, ActionKind::Press)
+            .map_err(|e| press_flow(e, "menu item"))
+    }
+
+    fn finish_menu(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        path: &[String],
+        before: &[B::Element],
+        route: Option<Route>,
+        cleanup_delivery: Delivery,
+    ) -> Result<(), Flow> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut roots = Vec::new();
+        let result = loop {
+            if let Err(stop) = self.check_stop(ctx) {
+                break Err(stop);
+            }
+            roots = match self.open_menus(ctx) {
+                Ok(roots) => roots,
+                Err(e) => break Err(e),
+            };
+            let fresh: Vec<_> = roots
+                .iter()
+                .filter(|el| !before.contains(el))
+                .cloned()
+                .collect();
+            if !fresh.is_empty() {
+                roots = fresh;
+                break self.press_menu_item(ctx, &roots, path);
+            }
+            if Instant::now() >= deadline {
+                // Some toolkits reuse the same menu object for several popups.
+                // Only accept an existing root if it now holds the requested item.
+                if !roots.is_empty() {
+                    if let Ok(item) = self.find_menu_item(&roots, path) {
+                        break self.check_stop(ctx).and_then(|()| {
+                            self.backend
+                                .perform(&item, ActionKind::Press)
+                                .map_err(|e| press_flow(e, "menu item"))
+                        });
+                    }
+                }
+                roots.clear();
+                break Err(fail(
+                    "no_menu",
+                    "the action did not open an accessible menu within 2 seconds",
+                ));
+            }
+            thread::sleep(self.cfg.poll_interval);
+        };
+        if matches!(result, Err(Flow::Fail(_))) && !roots.is_empty() {
+            let closed = roots.iter().any(|menu| {
+                self.read_node(
+                    menu,
+                    ReadOpts {
+                        actions: true,
+                        ..ReadOpts::IDENTITY
+                    },
+                )
+                .is_ok_and(|info| {
+                    info.actions
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case("cancel"))
+                }) && self
+                    .backend
+                    .perform(menu, ActionKind::Named("cancel"))
+                    .is_ok()
+            });
+            if !closed {
+                let escape = KeyCombo {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                };
+                let send = |ctx: &mut RunCtx<'_, B::Element>, route| {
+                    self.check_stop(ctx)?;
+                    ctx.with_input(route, |s, stop| s.key(&escape, Duration::ZERO, stop))
+                };
+                let cleanup = match route {
+                    Some(route) => send(ctx, route),
+                    None if cleanup_delivery != Delivery::default() => {
+                        self.deliver(ctx, cleanup_delivery, send).map(|_| ())
+                    }
+                    None => Err(fail(
+                        "menu_cleanup",
+                        "no cancel action or authorized keyboard delivery",
+                    )),
+                };
+                if let Err(error) = cleanup {
+                    if let Flow::Stop(_) = error {
+                        return Err(error);
+                    }
+                    if let Flow::Fail(f) = error {
+                        ctx.warnings.push(format!(
+                            "Could not close the opened menu: {}.",
+                            f.detail.unwrap_or_else(|| f.reason.into())
+                        ));
                     }
                 }
             }
         }
+        result
     }
 
     /// Polls `expect` until it holds or `timeout` passes. `timeout_reason` names
@@ -645,7 +1269,32 @@ impl<B: Backend> Engine<B> {
     }
 
     fn eval_expect(&self, ctx: &mut RunCtx<'_, B::Element>, expect: &Expect) -> Result<Eval, Flow> {
-        let wants_value = matches!(expect.cond, Condition::Equals(_) | Condition::Pattern(_));
+        let (target, condition) = match expect {
+            Expect::Window { filter, exists } => {
+                let windows = self.find_windows(filter).map_err(tool_flow)?;
+                return Ok(present(!windows.is_empty(), *exists));
+            }
+            Expect::Element { target, condition } => (target, condition),
+        };
+        if let Condition::Present(exists) = condition {
+            // Absence must be established against the live window, not a
+            // cached walk that might still contain a removed element.
+            return match self.resolve_target(ctx, target, ReadOpts::IDENTITY, true) {
+                Ok(_) => Ok(present(true, *exists)),
+                Err(Flow::Fail(f))
+                    if f.reason == "not_found"
+                        || (matches!(target, Target::Ref(_)) && f.reason == "stale_ref") =>
+                {
+                    if *exists {
+                        Err(Flow::Fail(f))
+                    } else {
+                        Ok(Eval::Match)
+                    }
+                }
+                Err(other) => Err(other),
+            };
+        }
+        let wants_value = matches!(condition, Condition::Equals(_) | Condition::Pattern(_));
         let opts = ReadOpts {
             value: if wants_value {
                 ValueRead::Always
@@ -654,33 +1303,78 @@ impl<B: Backend> Engine<B> {
             },
             actions: false,
             checked: matches!(
-                expect.cond,
+                condition,
                 Condition::State(StateCheck::Checked | StateCheck::Unchecked)
             ),
         };
-        let (resolved, info) = self.resolve_verified(ctx, &expect.target, opts)?;
-        if wants_value && info.secure {
-            return Err(fail(
-                "secure_field",
-                format!(
-                    "{} is a password field; its value is never read",
-                    resolved.label
-                ),
-            ));
+        let (resolved, info) = self.resolve_verified(ctx, target, opts)?;
+        if wants_value {
+            check_not_secure(&resolved, &info)?;
         }
-        let matched = match &expect.cond {
-            Condition::Equals(want) => info.value.as_deref().unwrap_or("") == want,
-            Condition::Pattern(re) => re.is_match(info.value.as_deref().unwrap_or("")),
+        let value = info.value.as_deref().unwrap_or("");
+        let matched = match condition {
+            Condition::Equals(want) => value == want,
+            Condition::Pattern(re) => re.is_match(value),
             Condition::State(check) => state_holds(*check, &info.states),
+            Condition::Present(_) => unreachable!("handled above"),
         };
         if matched {
             return Ok(Eval::Match);
         }
-        let actual = match &expect.cond {
+        Ok(Eval::Mismatch(match condition {
             Condition::State(_) => state_summary(&info.states),
-            _ => info.value.clone().unwrap_or_default(),
+            _ => info.value.unwrap_or_default(),
+        }))
+    }
+
+    fn resolve_live_query(
+        &self,
+        ctx: &RunCtx<'_, B::Element>,
+        query: &Query<'_>,
+        opts: ReadOpts,
+    ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
+        let (id, win) = ctx.current.window()?;
+        let opts_for_match = if query.value.is_some() {
+            VALUE_OPTS
+        } else {
+            ReadOpts::IDENTITY
         };
-        Ok(Eval::Mismatch(actual))
+        let collected = self
+            .collect_tree(
+                &win.element,
+                usize::MAX,
+                self.cfg.snapshot_max_nodes,
+                opts_for_match,
+                &|| ctx.cancel.is_cancelled(),
+            )
+            .map_err(|e| backend_flow(e, "window"))?;
+        if collected.tree.stopped || ctx.cancel.is_cancelled() {
+            return Err(Flow::Stop(StopReason::Cancelled));
+        }
+        if collected.tree.truncated {
+            return Err(fail(
+                "tree_truncated",
+                "could not read the complete window; use a known reference",
+            ));
+        }
+        if !collected.reliable {
+            return Err(fail("backend_error", "the window changed or could not be read completely; try again or use a known reference"));
+        }
+        self.intern_tree(id, &collected.tree);
+        let resolved = self.find_query(&collected.tree, query)?;
+        let read_opts = if query.value.is_some() {
+            ReadOpts {
+                value: ValueRead::Always,
+                ..opts
+            }
+        } else {
+            opts
+        };
+        let info = verify_read(&resolved, self.read_node(&resolved.element, read_opts))?;
+        if !query.matches(&info) {
+            return Err(changed_during_lookup(query));
+        }
+        Ok((resolved, info))
     }
 
     /// No cached identity is enough to send input or evaluate an expectation.
@@ -690,6 +1384,17 @@ impl<B: Backend> Engine<B> {
         target: &Target,
         opts: ReadOpts,
     ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
+        self.resolve_target(ctx, target, opts, false)
+    }
+
+    fn resolve_target(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        target: &Target,
+        opts: ReadOpts,
+        live: bool,
+    ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
+        let (window_id, _) = ctx.current.window()?;
         match target {
             Target::Ref(id) => {
                 let entry = self.refs.lock().unwrap().get(*id).cloned();
@@ -702,12 +1407,12 @@ impl<B: Backend> Engine<B> {
                         ),
                     ));
                 };
-                if entry.window != ctx.window_id {
+                if entry.window != window_id {
                     return Err(fail(
                         "wrong_window",
                         format!(
                             "{label} belongs to window w{}, not w{}",
-                            entry.window, ctx.window_id
+                            entry.window, window_id
                         ),
                     ));
                 }
@@ -720,14 +1425,29 @@ impl<B: Backend> Engine<B> {
                 let info = verify_read(&resolved, self.read_node(&resolved.element, opts))?;
                 Ok((resolved, info))
             }
-            Target::Query { role, name } => {
+            Target::Query {
+                role,
+                name,
+                contains,
+                value,
+                nth,
+            } => {
                 let role = role.as_deref().map(normalize_role);
                 let query = Query {
                     role: role.as_deref(),
                     name: name.as_deref(),
+                    contains_lower: contains.as_ref().map(|s| s.to_lowercase()),
+                    value: value.as_deref(),
+                    nth: *nth,
                     label: target.describe(),
                 };
-                self.resolve_query(ctx, &query, opts)
+                // Values can change without an identity notification. Indexes
+                // depend on order even when the set of matches is unchanged.
+                if live || value.is_some() || nth.is_some() {
+                    self.resolve_live_query(ctx, &query, opts)
+                } else {
+                    self.resolve_query(ctx, &query, opts)
+                }
             }
         }
     }
@@ -740,9 +1460,10 @@ impl<B: Backend> Engine<B> {
     ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
         let mut built_here = false;
         if ctx.tracked.is_none() && ctx.live.is_none() {
-            if let Some(mut tree) = self.take_tracked(ctx.window_id) {
+            let (id, win) = ctx.current.window()?;
+            if let Some(mut tree) = self.take_tracked(id) {
                 let deadline = Instant::now() + self.cfg.walk_budget;
-                let checked = tree.sync(&self.backend, &ctx.window).is_some()
+                let checked = tree.sync(&self.backend, &win.element).is_some()
                     && tree
                         .check_structure(&self.backend, &|| {
                             ctx.cancel.is_cancelled() || Instant::now() >= deadline
@@ -830,14 +1551,15 @@ impl<B: Backend> Engine<B> {
         if ctx.cancel.is_cancelled() {
             return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
         }
-        tree.sync(&self.backend, &ctx.window).ok_or_else(invalid)?;
+        let (window_id, win) = ctx.current.window().map_err(Lookup::Fail)?;
+        tree.sync(&self.backend, &win.element).ok_or_else(invalid)?;
         if !tree.children.is_empty() {
             let deadline = Instant::now() + self.cfg.walk_budget;
             tree.apply_children(self, self.cfg.snapshot_max_nodes, &|| {
                 ctx.cancel.is_cancelled() || Instant::now() >= deadline
             })
             .ok_or_else(invalid)?;
-            self.intern_tree(ctx.window_id, &tree.tree);
+            self.intern_tree(window_id, &tree.tree);
         }
         if ctx.cancel.is_cancelled() {
             return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
@@ -891,7 +1613,7 @@ impl<B: Backend> Engine<B> {
                 Ok(info) if announced => {
                     let unchanged = info.role == r.role && info.name == r.name;
                     if !unchanged {
-                        self.intern_node(ctx.window_id, &r.element, &info);
+                        self.intern_node(window_id, &r.element, &info);
                     }
                     tree.update_identity(i, &info).ok_or_else(invalid)?;
                     if unchanged {
@@ -923,7 +1645,7 @@ impl<B: Backend> Engine<B> {
                     let changed = before.role != info.role || before.name != info.name;
                     retry |= changed && (query.matches(before) || query.matches(&info));
                     if changed {
-                        self.intern_node(ctx.window_id, &el, &info);
+                        self.intern_node(window_id, &el, &info);
                     }
                     tree.update_identity(i, &info).ok_or_else(invalid)?;
                 }
@@ -935,7 +1657,7 @@ impl<B: Backend> Engine<B> {
             }
         }
         tree.remove_stale(&stale).ok_or_else(invalid)?;
-        let changed = tree.sync(&self.backend, &ctx.window).ok_or_else(invalid)?;
+        let changed = tree.sync(&self.backend, &win.element).ok_or_else(invalid)?;
         if ctx.cancel.is_cancelled() {
             return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
         }
@@ -968,11 +1690,13 @@ impl<B: Backend> Engine<B> {
         let label = &query.label;
         let matches = || tree.nodes.iter().filter(|n| query.matches(&n.info));
         let count = matches().count();
-        if count == 0 {
-            return fail(
-                "not_found",
-                format!("no element matches {label}; run desktop_observe to see what is there"),
-            );
+        if count == 0 || query.nth.is_some() {
+            let detail = if count == 0 {
+                format!("no element matches {label}; run desktop_observe to see what is there")
+            } else {
+                format!("no element matches {label}: only {count} candidates before nth")
+            };
+            return fail("not_found", detail);
         }
         let refs = self.refs.lock().unwrap();
         let shown: Vec<_> = matches()
@@ -990,7 +1714,7 @@ impl<B: Backend> Engine<B> {
         fail(
             "ambiguous",
             format!(
-                "{count} elements match {label}: {}; use a ref or a more specific name",
+                "{count} elements match {label}: {}; use a ref, nth, or a more specific query",
                 shown.join(", ")
             ),
         )
@@ -1019,10 +1743,11 @@ impl<B: Backend> Engine<B> {
         if ctx.cancel.is_cancelled() {
             return Err(Flow::Stop(StopReason::Cancelled));
         }
-        let position = self.backend.follow(&ctx.window);
+        let (window_id, win) = ctx.current.window()?;
+        let position = self.backend.follow(&win.element);
         let collected = self
             .collect_tree(
-                &ctx.window,
+                &win.element,
                 usize::MAX,
                 self.cfg.snapshot_max_nodes,
                 ReadOpts::IDENTITY,
@@ -1032,7 +1757,7 @@ impl<B: Backend> Engine<B> {
         if collected.tree.stopped || ctx.cancel.is_cancelled() {
             return Err(Flow::Stop(StopReason::Cancelled));
         }
-        self.intern_tree(ctx.window_id, &collected.tree);
+        self.intern_tree(window_id, &collected.tree);
         ctx.read_live = true;
         ctx.tracked = None;
         ctx.live = None;
@@ -1051,6 +1776,20 @@ impl<B: Backend> Engine<B> {
 }
 
 fn unique_match<E>(tree: &Tree<E>, query: &Query<'_>) -> Option<usize> {
+    if let Some(mut nth) = query.nth {
+        let mut stack = vec![0];
+        while let Some(i) = stack.pop() {
+            let node = tree.nodes.get(i)?;
+            if query.matches(&node.info) {
+                if nth == 0 {
+                    return Some(i);
+                }
+                nth -= 1;
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        return None;
+    }
     let mut hits = tree
         .nodes
         .iter()
@@ -1084,6 +1823,128 @@ fn changed_during_lookup(query: &Query<'_>) -> Flow {
     )
 }
 
+const VALUE_OPTS: ReadOpts = ReadOpts {
+    value: ValueRead::Always,
+    ..ReadOpts::IDENTITY
+};
+
+fn read_key(reads: &BTreeMap<String, String>, id: &Value, step: usize) -> String {
+    let id = id
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| id.to_string());
+    if !reads.contains_key(&id) {
+        return id;
+    }
+    let base = format!("{id}.{step}");
+    if !reads.contains_key(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}.{n}"))
+        .find(|key| !reads.contains_key(key))
+        .expect("a finite map cannot occupy every key")
+}
+
+fn present(found: bool, expected: bool) -> Eval {
+    if found == expected {
+        Eval::Match
+    } else {
+        Eval::Mismatch(if found { "exists" } else { "gone" }.into())
+    }
+}
+
+fn check_enabled<E>(resolved: &Resolved<E>, info: &NodeInfo) -> Result<(), Flow> {
+    if info.states.disabled {
+        return Err(fail(
+            "disabled",
+            format!("{} is disabled; nothing was sent", resolved.label),
+        ));
+    }
+    Ok(())
+}
+
+fn check_not_secure<E>(resolved: &Resolved<E>, info: &NodeInfo) -> Result<(), Flow> {
+    if info.secure {
+        return Err(fail(
+            "secure_field",
+            format!(
+                "{} is a password field; its value is never read or written",
+                resolved.label
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Locates a range in the exact text returned by the backend. Character
+/// offsets are Unicode scalar indices, which may differ from both UTF-8 bytes
+/// and the platform's native character indices.
+fn selection_range(
+    text: &str,
+    selection: &TextMatch,
+    place: Place,
+) -> Result<Range<usize>, (&'static str, &'static str)> {
+    let range = match selection {
+        TextMatch::All => 0..text.len(),
+        TextMatch::Chars { start, end } => {
+            let out_of_range = (
+                "invalid_range",
+                "start and end must be ordered character offsets within the field's text",
+            );
+            if start > end {
+                return Err(out_of_range);
+            }
+            let mut indices = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()));
+            let start_byte = indices.nth(*start).ok_or(out_of_range)?;
+            let end_byte = if start == end {
+                start_byte
+            } else {
+                indices.nth(end - start - 1).ok_or(out_of_range)?
+            };
+            start_byte..end_byte
+        }
+        TextMatch::Text {
+            text: needle,
+            prefix,
+            suffix,
+        } => {
+            let mut offset = 0;
+            let mut found = None;
+            while let Some(delta) = text[offset..].find(needle) {
+                let start = offset + delta;
+                let end = start + needle.len();
+                if prefix.as_ref().is_none_or(|p| text[..start].ends_with(p))
+                    && suffix.as_ref().is_none_or(|s| text[end..].starts_with(s))
+                {
+                    if found.is_some() {
+                        return Err(("ambiguous", "more than one occurrence matches; give a prefix, suffix, or character range"));
+                    }
+                    found = Some(start..end);
+                }
+                // Advance by one character from the start, not the end: a
+                // match can overlap another one.
+                let Some(c) = text[start..].chars().next() else {
+                    break;
+                };
+                offset = start + c.len_utf8();
+            }
+            found.ok_or((
+                "not_found",
+                "no occurrence matches the requested text and context",
+            ))?
+        }
+    };
+    Ok(match place {
+        Place::Select => range,
+        Place::Before => range.start..range.start,
+        Place::After => range.end..range.end,
+    })
+}
+
 fn verify_read<E>(
     r: &Resolved<E>,
     result: Result<NodeInfo, BackendError>,
@@ -1104,5 +1965,74 @@ fn verify_read<E>(
             format!("{} no longer exists; nothing was sent", r.label),
         )),
         Err(e) => Err(backend_flow(e, &r.label)),
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn needle(text: &str, prefix: Option<&str>, suffix: Option<&str>) -> TextMatch {
+        TextMatch::Text {
+            text: text.into(),
+            prefix: prefix.map(str::to_owned),
+            suffix: suffix.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn selection_finds_overlaps_and_applies_adjacent_context() {
+        let repeated = needle("aba", None, None);
+        assert_eq!(
+            selection_range("ababa", &repeated, Place::Select)
+                .unwrap_err()
+                .0,
+            "ambiguous"
+        );
+        let second = needle("aba", Some("ab"), Some("猫"));
+        assert_eq!(selection_range("ababa猫", &second, Place::Select), Ok(2..5));
+        assert_eq!(selection_range("ababa猫", &second, Place::After), Ok(5..5));
+        assert_eq!(selection_range("ababa猫", &second, Place::Before), Ok(2..2));
+        assert_eq!(
+            selection_range("aba猫aba", &second, Place::Select)
+                .unwrap_err()
+                .0,
+            "not_found"
+        );
+        assert_eq!(
+            selection_range(
+                "猫한猫 | 猫한猫 | 猫한猫",
+                &needle("한", None, None),
+                Place::Select
+            )
+            .unwrap_err()
+            .0,
+            "ambiguous"
+        );
+    }
+
+    #[test]
+    fn character_positions_and_context_map_to_utf8_ranges() {
+        let text = "Aé猫🙂z";
+        let chars = TextMatch::Chars { start: 1, end: 4 };
+        assert_eq!(selection_range(text, &chars, Place::Select), Ok(1..10));
+        let matched = needle("猫🙂", Some("é"), Some("z"));
+        assert_eq!(selection_range(text, &matched, Place::Select), Ok(3..10));
+        assert_eq!(
+            selection_range(text, &TextMatch::All, Place::Select),
+            Ok(0..11)
+        );
+        let caret = TextMatch::Chars { start: 5, end: 5 };
+        assert_eq!(selection_range(text, &caret, Place::Select), Ok(11..11));
+        for wrong in [
+            TextMatch::Chars { start: 4, end: 6 },
+            TextMatch::Chars { start: 8, end: 9 },
+            TextMatch::Chars { start: 4, end: 3 },
+        ] {
+            assert_eq!(
+                selection_range(text, &wrong, Place::Select).unwrap_err().0,
+                "invalid_range"
+            );
+        }
     }
 }

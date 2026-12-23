@@ -33,8 +33,8 @@ pub enum Command {
 
 /// Runs a setup command and returns the process exit status: success when the
 /// command finished and nothing it checks is missing.
-pub fn run(command: Command) -> ExitCode {
-    let desktop = run_desktop(command);
+pub fn run(command: Command, allow_input: bool) -> ExitCode {
+    let desktop = run_desktop(command, allow_input);
     println!();
     println!("Browser relay (Chrome extension):");
     let relay = browser::run(command);
@@ -49,10 +49,10 @@ pub fn run(command: Command) -> ExitCode {
     }
 }
 
-fn run_desktop(command: Command) -> ExitCode {
+fn run_desktop(command: Command, _allow_input: bool) -> ExitCode {
     #[cfg(target_os = "linux")]
     {
-        linux::run(command)
+        linux::run(command, _allow_input)
     }
     #[cfg(target_os = "macos")]
     {

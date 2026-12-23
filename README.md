@@ -543,21 +543,21 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 | 체크박스 20개 중 홀수 10개 켜기(AppKit) | macOS | 10/10 | 0 | 1003 ms (992~1102 ms) |
 | 체크박스 20개 중 홀수 10개 켜기(GTK3, KDE Wayland) | Linux | 10/10 | 0 | 21 ms (20~21 ms) |
 
-요소가 630개인 GTK 3 창(목록 600행)에서 `8a62e46`과 비교한 결과입니다. 격리한 KDE Wayland 세션에서 10회씩 번갈아 실행했고, 값은 MCP 왕복 시간의 중앙값입니다. 다른 작업이 함께 돌던 장비(1분 평균 부하 9~14)에서 쟀으므로 절대값보다 배율을 참고합니다.
+요소가 630개인 GTK 3 창(목록 600행)에서 `8a62e46`과 비교한 결과입니다. 격리한 KDE Wayland 세션에서 10회씩 번갈아 실행했고, 값은 MCP 왕복 시간의 중앙값입니다. 다른 작업이 함께 돌던 장비(1분 평균 부하 3~5)에서 쟀으므로 절대값보다 배율을 참고합니다.
 
 | 호출 | 이전 | 이후 | 배율 |
 | --- | ---: | ---: | ---: |
-| `desktop_run` 이름으로 `press`(창 id, 두 번째 호출부터) | 307.3 ms | 1.8 ms | 173배 |
-| `desktop_run` 이름으로 `press`(앱 이름, 두 번째 호출부터) | 315.4 ms | 1.8 ms | 174배 |
-| `desktop_run` `expect`만 확인 | 299.3 ms | 1.2 ms | 259배 |
-| `desktop_run` 서로 다른 이름 20개 `press` | 324.2 ms | 11.9 ms | 27배 |
-| `desktop_run` 이름으로 `press`(서버를 켠 뒤 첫 호출) | 320.5 ms | 20.0 ms | 16배 |
-| `desktop_run` 없는 이름(`not_found`) | 348.8 ms | 19.3 ms | 18배 |
-| `desktop_observe` | 403.6 ms | 19.3 ms | 21배 |
-| `desktop_observe`(`diff`) | 480.0 ms | 19.1 ms | 25배 |
-| `desktop_run` ref로 `press` | 2.2 ms | 1.3 ms | 1.6배 |
+| `desktop_run` 이름으로 `press`(창 id, 두 번째 호출부터) | 226.5 ms | 1.3 ms | 171배 |
+| `desktop_run` 이름으로 `press`(앱 이름, 두 번째 호출부터) | 223.4 ms | 2.0 ms | 113배 |
+| `desktop_run` `expect`만 확인 | 231.7 ms | 1.2 ms | 201배 |
+| `desktop_run` 서로 다른 이름 20개 `press` | 242.3 ms | 7.8 ms | 31배 |
+| `desktop_run` 이름으로 `press`(서버를 켠 뒤 첫 호출) | 228.9 ms | 16.8 ms | 14배 |
+| `desktop_run` 없는 이름(`not_found`) | 229.8 ms | 16.0 ms | 14배 |
+| `desktop_observe` | 324.1 ms | 16.2 ms | 20배 |
+| `desktop_observe`(`diff`) | 307.7 ms | 16.5 ms | 19배 |
+| `desktop_run` ref로 `press` | 1.8 ms | 1.2 ms | 1.6배 |
 
-- 창 전체를 읽는 호출의 시간은 대부분 GTK가 요소 630개의 상태를 계산하는 시간입니다. 이름으로 여러 번 누르는 호출은 누를 때마다 확인과 동작에 왕복이 한 번씩 필요합니다.
+- 창 전체를 읽는 호출의 시간은 대부분 GTK가 요소 630개의 상태를 계산하는 시간입니다. 이름으로 여러 번 누르는 호출은 누를 때마다 대상 확인, 동작 유무 확인, 동작에 왕복이 따로 필요합니다.
 - macOS 체크박스 시간은 서버 오버헤드가 아니라 앱의 처리 시간입니다. Swift로 `AXUIElementPerformAction`을 직접 호출해도 체크박스 한 번에 약 100 ms가 걸렸습니다.
 - 사용자의 맨 앞 앱은 모든 macOS 실행에서 바뀌지 않았습니다.
 - 비교용 참고 수치입니다(이 서버가 아니라 과제 배경에서 따로 측정한 값입니다). omp `computer`로 같은 계산기 작업을 하면 41.7초이고, macOS AX를 직접 호출하면 0.46~0.53초입니다.

@@ -295,7 +295,7 @@ impl<E: Clone + Eq + Hash> Tracked<E> {
                         let mut remap = Vec::with_capacity(nodes.len());
                         let mut children = Vec::with_capacity(nodes.len());
                         for mut node in nodes {
-                            if !followable(&engine.backend, &window, &node.element, &node.info) {
+                            if !followable(engine.backend(), &window, &node.element, &node.info) {
                                 return None;
                             }
                             children.push(std::mem::take(&mut node.children));

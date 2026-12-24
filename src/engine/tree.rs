@@ -67,18 +67,38 @@ impl<B: Backend> Engine<B> {
         opts: ReadOpts,
         should_stop: &dyn Fn() -> bool,
     ) -> BackendResult<Collected<B::Element>> {
-        let deadline = Instant::now() + self.cfg.walk_budget;
+        self.collect_tree_with_fallback(root, max_depth, max_nodes, opts, None, should_stop)
+            .map(|(collected, _)| collected)
+    }
+
+    /// Let a search defer details only when the backend cannot supply them
+    /// in bulk. The flag distinguishes rows that still need detailed reads.
+    pub(super) fn collect_tree_with_fallback(
+        &self,
+        root: &B::Element,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+        fallback: Option<ReadOpts>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> BackendResult<(Collected<B::Element>, bool)> {
+        let deadline = Instant::now() + self.cfg.walk_budget.min(B::WALK_BUDGET);
         if should_stop() {
-            return Ok(Collected {
-                tree: Tree {
-                    nodes: Vec::new(),
-                    truncated: false,
-                    stopped: true,
+            return Ok((
+                Collected {
+                    tree: Tree {
+                        nodes: Vec::new(),
+                        truncated: false,
+                        stopped: true,
+                    },
+                    reliable: false,
                 },
-                reliable: false,
-            });
+                false,
+            ));
         }
-        let bulk = self.backend.bulk_tree(root, max_depth, max_nodes, opts);
+        let bulk = self
+            .backend
+            .bulk_tree_before(root, max_depth, max_nodes, opts, deadline);
         if let Some(mut tree) =
             bulk.filter(|tree| !tree.nodes.is_empty() && tree.nodes.len() <= max_nodes.max(1))
         {
@@ -89,12 +109,23 @@ impl<B: Backend> Engine<B> {
                     node.info.value = None;
                 }
             }
-            return Ok(Collected {
-                tree,
-                reliable: true,
-            });
+            return Ok((
+                Collected {
+                    tree,
+                    reliable: true,
+                },
+                false,
+            ));
         }
-        self.walk_tree(root, max_depth, max_nodes, opts, deadline, should_stop)
+        self.walk_tree(
+            root,
+            max_depth,
+            max_nodes,
+            fallback.unwrap_or(opts),
+            deadline,
+            should_stop,
+        )
+        .map(|collected| (collected, fallback.is_some()))
     }
 
     /// `collect_tree` without the bulk path, which reads the whole window even
@@ -118,11 +149,18 @@ impl<B: Backend> Engine<B> {
                 reliable: false,
             });
         }
-        let root_info = self.read_node(root, opts)?;
+        let root_info = self
+            .backend
+            .read_many_before(&[(root.clone(), opts)], deadline)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                crate::backend::BackendError::failed("the root of the tree could not be read")
+            })??;
         let mut tree = Tree {
             nodes: vec![TreeNode {
                 element: root.clone(),
-                info: root_info,
+                info: redacted(root_info),
                 depth: 0,
                 children: Vec::new(),
                 hidden_children: 0,
@@ -162,7 +200,7 @@ impl<B: Backend> Engine<B> {
                 parents.push(tree.nodes[next].element.clone());
                 next += 1;
             }
-            let lists = self.backend.children_many(&parents, limit);
+            let lists = self.backend.children_many_before(&parents, limit, deadline);
             reliable &= lists.len() == parents.len();
             parents.clear();
             for (parent, result) in (start..next).zip(lists) {
@@ -186,7 +224,8 @@ impl<B: Backend> Engine<B> {
                     if walk_stopped(&mut tree, deadline, should_stop) {
                         break 'walk;
                     }
-                    reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
+                    reliable &=
+                        self.finish_reads(&mut tree, &mut reads, &mut read_parents, deadline);
                     remaining = max_nodes.saturating_sub(tree.nodes.len());
                 }
                 if remaining == 0 {
@@ -212,7 +251,8 @@ impl<B: Backend> Engine<B> {
                     reads.push((child, opts));
                     read_parents.push(parent);
                     if reads.len() == B::BATCH {
-                        reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
+                        reliable &=
+                            self.finish_reads(&mut tree, &mut reads, &mut read_parents, deadline);
                     }
                 }
             }
@@ -220,9 +260,10 @@ impl<B: Backend> Engine<B> {
                 if walk_stopped(&mut tree, deadline, should_stop) {
                     break;
                 }
-                reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents);
+                reliable &= self.finish_reads(&mut tree, &mut reads, &mut read_parents, deadline);
             }
         }
+        tree.truncated |= Instant::now() >= deadline;
         Ok(Collected { tree, reliable })
     }
 
@@ -231,8 +272,9 @@ impl<B: Backend> Engine<B> {
         tree: &mut Tree<B::Element>,
         reads: &mut Vec<(B::Element, ReadOpts)>,
         parents: &mut Vec<usize>,
+        deadline: Instant,
     ) -> bool {
-        let results = self.backend.read_many(reads);
+        let results = self.backend.read_many_before(reads, deadline);
         let mut reliable = results.len() == reads.len();
         for (((element, _), parent), result) in reads.drain(..).zip(parents.drain(..)).zip(results)
         {

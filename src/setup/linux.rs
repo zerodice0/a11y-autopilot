@@ -178,6 +178,13 @@ fn desktop_entry(exe: &str) -> Result<String, String> {
     ))
 }
 
+pub(crate) fn private_portal_entry(data: &Path) -> Result<(), String> {
+    let path = data.join("applications").join(format!("{APP_ID}.desktop"));
+    write_desktop_entry(&path, &desktop_entry(&current_exe()?)?)
+        .map(|_| ())
+        .map_err(|e| format!("cannot write the private portal desktop entry: {e}"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
     Created,

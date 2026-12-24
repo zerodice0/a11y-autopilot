@@ -4,8 +4,9 @@ use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use futures_lite::future::{block_on, zip};
 use futures_lite::stream::Stream;
@@ -105,6 +106,49 @@ impl Bus {
             .unwrap()
             .get(&window.bus)?
             .changes(since)
+    }
+
+    pub fn event_cursor(&self, window: &AtspiRef) -> Option<u64> {
+        self.check_target(window).ok()?;
+        let drain = self
+            .events
+            .apps
+            .lock()
+            .unwrap()
+            .get(&window.bus)?
+            .drain
+            .clone();
+        let data = drain.lock().unwrap();
+        data.stream.as_ref()?;
+        Some(data.sequence)
+    }
+
+    pub fn wait_for_event(&self, window: &AtspiRef, cursor: u64, limit: Duration) -> bool {
+        if self.check_target(window).is_err() {
+            return false;
+        }
+        let Some((drain, ready)) = self
+            .events
+            .apps
+            .lock()
+            .unwrap()
+            .get(&window.bus)
+            .map(|app| (app.drain.clone(), app.ready.clone()))
+        else {
+            return false;
+        };
+        let data = drain.lock().unwrap();
+        if data.stream.is_none() {
+            return false;
+        }
+        drop(
+            ready
+                .wait_timeout_while(data, limit, |data| {
+                    data.stream.is_some() && data.sequence == cursor
+                })
+                .unwrap(),
+        );
+        true
     }
 
     fn subscribe_to_events(&self, bus: &str) -> Option<MessageStream> {
@@ -208,6 +252,7 @@ struct Followed {
     bus: Arc<str>,
     counter: Arc<AtomicU64>,
     drain: Arc<Mutex<Drain>>,
+    ready: Arc<Condvar>,
     _task: Task<()>,
 }
 
@@ -224,7 +269,10 @@ impl Followed {
             epoch,
             waiter: None,
             log: Log::new(next_position(&counter)),
+            sequence: 0,
         }));
+        let ready = Arc::new(Condvar::new());
+        let task_ready = Arc::clone(&ready);
         let task_drain = Arc::downgrade(&drain);
         let task_bus = Arc::clone(&bus);
         let task_counter = Arc::clone(&counter);
@@ -246,7 +294,12 @@ impl Followed {
                     Some(waker) => waker.clone_from(cx.waker()),
                     None => drain.waiter = Some(cx.waker().clone()),
                 }
-                drain.poll(&task_bus, &task_counter, DRAIN_BATCH)
+                let sequence = drain.sequence;
+                let result = drain.poll(&task_bus, &task_counter, DRAIN_BATCH);
+                if drain.sequence != sequence || result.is_ready() {
+                    task_ready.notify_all();
+                }
+                result
             }),
             "AT-SPI object events",
         );
@@ -254,6 +307,7 @@ impl Followed {
             bus,
             counter,
             drain,
+            ready,
             _task: task,
         }
     }
@@ -263,7 +317,11 @@ impl Followed {
         // The socket reader has already queued signals sent before any reply
         // the caller has received. Poll the queue here rather than waiting for
         // the background task to catch up.
-        let _ = drain.poll(&self.bus, &self.counter, usize::MAX);
+        let sequence = drain.sequence;
+        let result = drain.poll(&self.bus, &self.counter, usize::MAX);
+        if drain.sequence != sequence || result.is_ready() {
+            self.ready.notify_all();
+        }
         drain.stream.as_ref()?;
         read(&drain.log)
     }
@@ -284,6 +342,7 @@ struct Drain {
     // its own. Before the task first polls it has already been scheduled.
     waiter: Option<Waker>,
     log: Log,
+    sequence: u64,
 }
 
 impl Drain {
@@ -296,6 +355,7 @@ impl Drain {
             match Pin::new(&mut *stream).poll_next(&mut cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(message))) => {
+                    self.sequence = self.sequence.wrapping_add(1);
                     if let Some(mut event) = parse_event(bus, &message) {
                         if let Event::Change(Change::Identity(el) | Change::Children(el)) =
                             &mut event
@@ -522,6 +582,8 @@ mod tests {
                 epoch: 0,
                 events: Events::default(),
                 action_cache: Default::default(),
+                snapshot_cache: Default::default(),
+                indexed_children_toolkit: Default::default(),
             };
             let window = AtspiRef::new(TEST_BUS, ROOT_PATH);
             assert_eq!(bus.changes(&window, Position(0)), None);

@@ -48,6 +48,7 @@ type TapCallback = extern "C" fn(TapProxy, u32, EventRef, *mut c_void) -> EventR
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGEventGetTimestamp(event: EventRef) -> u64;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -66,6 +67,7 @@ const HEAD_INSERT: u32 = 0;
 const LISTEN_ONLY: u32 = 1;
 
 const LEFT_MOUSE_DOWN: u32 = 1;
+const LEFT_MOUSE_UP: u32 = 2;
 const RIGHT_MOUSE_DOWN: u32 = 3;
 const MOUSE_MOVED: u32 = 5;
 const LEFT_MOUSE_DRAGGED: u32 = 6;
@@ -85,6 +87,15 @@ const CONTROL_OR_COMMAND: u64 = 0x0014_0000;
 
 static MONITORS: AtomicUsize = AtomicUsize::new(0);
 static USER_CHOICES: AtomicU64 = AtomicU64::new(0);
+static SYNTHETIC_RELEASE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn watches_release() -> bool {
+    MONITORS.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn saw_release(timestamp: u64) -> bool {
+    SYNTHETIC_RELEASE.load(Ordering::Acquire) == timestamp
+}
 
 /// Window/app switches can follow a real click or shortcut, but input posted
 /// by the server must not make restoration look like it would undo a choice.
@@ -233,6 +244,20 @@ extern "C" fn tap_callback(
                 shared.human_event(shared.native_front());
             }
         }
+        LEFT_MOUSE_UP => {
+            // SAFETY: the event stays valid for the tap callback. Match both
+            // the marker and PID so another process cannot acknowledge it.
+            let ours = unsafe {
+                CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_USER_DATA)
+                    == synth::SYNTHETIC_MARK
+                    && CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_PID)
+                        == i64::from(std::process::id())
+            };
+            if ours {
+                // SAFETY: the event is still borrowed by the tap.
+                SYNTHETIC_RELEASE.store(unsafe { CGEventGetTimestamp(event) }, Ordering::Release);
+            }
+        }
         FLAGS_CHANGED => {
             // SAFETY: `event` is valid for the duration of the callback.
             if !unsafe { posted_by_this_server(event) } {
@@ -332,6 +357,7 @@ fn run_tap_thread(shared: Arc<Shared>, ready: mpsc::Sender<Result<usize, String>
     let mask: u64 = (1 << KEY_DOWN)
         | (1 << FLAGS_CHANGED)
         | (1 << LEFT_MOUSE_DOWN)
+        | (1 << LEFT_MOUSE_UP)
         | (1 << RIGHT_MOUSE_DOWN)
         | (1 << OTHER_MOUSE_DOWN)
         | (1 << MOUSE_MOVED)

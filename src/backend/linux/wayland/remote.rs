@@ -2,10 +2,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use super::*;
+use crate::backend::linux::wayland::ei;
 use crate::backend::{Rect, TakeoverError};
 
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
@@ -87,12 +89,54 @@ pub fn input_support() -> Result<(), TakeoverError> {
     })
 }
 
+pub fn eis_support() -> Result<(), String> {
+    if !ei::available() {
+        return Err("Wayland seat activity monitoring on KWin needs libei 1.6".into());
+    }
+    block_on(async {
+        let conn = checked(
+            CALL_WAIT,
+            "the session bus connection",
+            Connection::session(),
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let reply = checked(
+            CALL_WAIT,
+            "the RemoteDesktop API version",
+            conn.call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(REMOTE, "version"),
+            ),
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let version: OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        if version
+            .downcast_ref::<u32>()
+            .is_ok_and(|version| version >= 2)
+        {
+            Ok(())
+        } else {
+            Err("the RemoteDesktop portal does not support synchronized EIS input".into())
+        }
+    })
+}
+
 fn token_path() -> Result<PathBuf, String> {
     let absolute = |var| {
         std::env::var_os(var)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
+    if crate::private::in_worker() {
+        return absolute("XDG_RUNTIME_DIR")
+            .map(|dir| dir.join("state/a11y-autopilot/remote-desktop-token"))
+            .ok_or_else(|| "the private desktop runtime directory is missing".into());
+    }
     absolute("XDG_STATE_HOME")
         .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
         .map(|state| state.join("a11y-autopilot/remote-desktop-token"))
@@ -300,6 +344,7 @@ pub struct RemoteDesktop {
     conn: Connection,
     owner: String,
     session: Option<OwnedObjectPath>,
+    ei: Option<ei::Sender>,
     /// PipeWire node identifiers are used for coordinates; no video is read.
     pub streams: Vec<(u32, Rect)>,
 }
@@ -341,6 +386,7 @@ impl RemoteDesktop {
                 conn,
                 owner,
                 session: Some(session),
+                ei: None,
                 streams: Vec::new(),
             };
             match remote.configure(&session_token).await {
@@ -463,7 +509,64 @@ impl RemoteDesktop {
         Ok(())
     }
 
+    /// Enable acknowledged input for the idle guard when the portal supports EIS.
+    pub fn connect_eis(&mut self) -> Result<bool, TakeoverError> {
+        if self.ei.is_none() && ei::available() {
+            let reply = block_on(timed(
+                CALL_WAIT,
+                self.conn.call_method(
+                    Some(self.owner.as_str()),
+                    PORTAL_PATH,
+                    Some(REMOTE),
+                    "ConnectToEIS",
+                    &(self.path()?, Options::new()),
+                ),
+            ));
+            match reply {
+                Some(Ok(reply)) => {
+                    let sender = reply
+                        .body()
+                        .deserialize::<zbus::zvariant::OwnedFd>()
+                        .map_err(|e| format!("the portal returned no EIS socket: {e}"))
+                        .and_then(|fd| ei::Sender::new(OwnedFd::from(fd)));
+                    match sender {
+                        Ok(sender) => self.ei = Some(sender),
+                        Err(error) => {
+                            self.close();
+                            return Err(TakeoverError::failed(error));
+                        }
+                    }
+                }
+                Some(Err(_)) => return Ok(false),
+                None => {
+                    self.close();
+                    return Err(TakeoverError::failed(
+                        "the Wayland portal did not answer ConnectToEIS",
+                    ));
+                }
+            }
+        }
+        Ok(self.ei.is_some())
+    }
+
+    pub fn has_committed_text(&mut self) -> Result<bool, TakeoverError> {
+        self.connect_eis()?;
+        match &mut self.ei {
+            Some(ei) => ei.has_text().map_err(TakeoverError::failed),
+            None => Ok(false),
+        }
+    }
+
+    pub fn commit_text(&mut self, text: &str) -> Result<(), TakeoverError> {
+        self.ei
+            .as_mut()
+            .ok_or_else(|| TakeoverError::failed("the Wayland EIS text device is unavailable"))?
+            .text(text)
+            .map_err(TakeoverError::failed)
+    }
+
     async fn close_async(&mut self) -> bool {
+        self.ei.take();
         match self.session.take() {
             Some(session) => close(&self.conn, &self.owner, &session, SESSION_IFACE).await,
             None => true,
@@ -502,7 +605,10 @@ impl RemoteDesktop {
             .ok_or_else(|| TakeoverError::failed("the Wayland input session has ended"))
     }
 
-    pub fn motion(&self, x: f64, y: f64) -> Result<(), TakeoverError> {
+    pub fn motion(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        if let Some(ei) = &mut self.ei {
+            return ei.motion(x, y).map_err(TakeoverError::failed);
+        }
         let (node, bounds) = self
             .streams
             .iter()
@@ -525,28 +631,30 @@ impl RemoteDesktop {
         )
     }
 
-    pub fn button(&self, code: i32, down: bool) -> Result<(), TakeoverError> {
+    pub fn button(&mut self, code: i32, down: bool) -> Result<(), TakeoverError> {
+        if let Some(ei) = &mut self.ei {
+            return ei.button(code, down).map_err(TakeoverError::failed);
+        }
         self.notify(
             "NotifyPointerButton",
             (self.path()?, Options::new(), code, u32::from(down)),
         )
     }
 
-    pub fn keycode(&self, code: i32, down: bool) -> Result<(), TakeoverError> {
+    pub fn keycode(&mut self, code: i32, down: bool) -> Result<(), TakeoverError> {
+        if let Some(ei) = &mut self.ei {
+            return ei.key(code, down).map_err(TakeoverError::failed);
+        }
         self.notify(
             "NotifyKeyboardKeycode",
             (self.path()?, Options::new(), code, u32::from(down)),
         )
     }
 
-    pub fn keysym(&self, symbol: i32, down: bool) -> Result<(), TakeoverError> {
-        self.notify(
-            "NotifyKeyboardKeysym",
-            (self.path()?, Options::new(), symbol, u32::from(down)),
-        )
-    }
-
-    pub fn scroll(&self, axis: u32, steps: i32) -> Result<(), TakeoverError> {
+    pub fn scroll(&mut self, axis: u32, steps: i32) -> Result<(), TakeoverError> {
+        if let Some(ei) = &mut self.ei {
+            return ei.scroll(axis, steps).map_err(TakeoverError::failed);
+        }
         self.notify(
             "NotifyPointerAxisDiscrete",
             (self.path()?, Options::new(), axis, steps),

@@ -1,3 +1,4 @@
+use std::os::fd::AsRawFd;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
-use x11rb::CURRENT_TIME;
+use x11rb::{protocol::Event, CURRENT_TIME};
 
 use super::super::{
     atspi::{AtspiRef, Bus},
@@ -49,10 +50,7 @@ pub(super) struct Xserver {
 
 impl Xserver {
     pub(super) fn connect() -> Result<Self, String> {
-        let (conn, screen) = x(
-            RustConnection::connect(None),
-            "cannot connect to the X server",
-        )?;
+        let (conn, screen) = x(super::connect(), "cannot connect to the X server")?;
         let root = conn.setup().roots[screen].root;
         let names = [
             "_NET_ACTIVE_WINDOW",
@@ -123,7 +121,7 @@ impl Xserver {
             .unwrap_or_default()
     }
 
-    fn property_one(&self, window: Window, property: Atom, kind: AtomEnum) -> Option<u32> {
+    fn property_scalar(&self, window: Window, property: Atom, kind: AtomEnum) -> Option<u32> {
         let reply = self
             .conn
             .get_property(false, window, property, kind, 0, 1)
@@ -131,7 +129,12 @@ impl Xserver {
             .reply()
             .ok()?;
         let value = reply.value32()?.next();
-        value.filter(|&v| v != 0)
+        value
+    }
+
+    fn property_one(&self, window: Window, property: Atom, kind: AtomEnum) -> Option<u32> {
+        self.property_scalar(window, property, kind)
+            .filter(|&v| v != 0)
     }
 
     fn property_text(&self, window: Window, property: Atom, kind: Atom) -> Option<String> {
@@ -155,7 +158,7 @@ impl Xserver {
         self.property_one(window, self.atoms.pid, AtomEnum::CARDINAL)
     }
 
-    fn client_pid(&self, window: Window) -> Option<u32> {
+    pub(super) fn client_pid(&self, window: Window) -> Option<u32> {
         if !self.has_res_pid {
             return None;
         }
@@ -199,9 +202,13 @@ impl Xserver {
     /// Map an input subwindow or a window-manager decoration back to its client.
     /// Override-redirect popups can instead name a transient parent or leader.
     fn identity_window(&self, window: Window) -> Window {
+        if self.stated_pid(window).is_some() || self.window_class(window).is_some() {
+            return window;
+        }
         let path = self.ancestors(window);
-        for &part in &path {
-            if self.stated_pid(part).is_some() || self.window_class(part).is_some() {
+        for (index, &part) in path.iter().enumerate() {
+            if index != 0 && (self.stated_pid(part).is_some() || self.window_class(part).is_some())
+            {
                 return part;
             }
             for property in [AtomEnum::WM_TRANSIENT_FOR.into(), self.atoms.leader] {
@@ -228,7 +235,11 @@ impl Xserver {
         let client = self.identity_window(window);
         let pid = self
             .window_pid(client)
-            .or_else(|| self.client_pid(window))
+            .or_else(|| {
+                (window != client)
+                    .then(|| self.client_pid(window))
+                    .flatten()
+            })
             .unwrap_or(0);
         let (process, mut aliases) = process_names(pid, "");
         if let Some(class) = self.window_class(client) {
@@ -297,8 +308,9 @@ impl Xserver {
         }
     }
 
-    /// Find the deepest mapped child that contains the point, following the
-    /// server's stacking and shape rules instead of the EWMH client order.
+    /// Find the deepest input window at the point. TranslateCoordinates walks
+    /// server stacking and honors both bounding and input shapes, including
+    /// the empty input regions used by our banner and annotations.
     pub(super) fn window_at(&self, px: i16, py: i16) -> Result<Option<Window>, String> {
         let mut window = self.root;
         loop {
@@ -429,7 +441,21 @@ impl Xserver {
                 }
                 let minimized = self.minimized(id);
                 if !minimized && attrs.map_state != MapState::VIEWABLE {
-                    return None;
+                    // A WM-managed client can be unmapped simply because it is on another desktop.
+                    let desktop = self
+                        .conn
+                        .intern_atom(true, b"_NET_WM_DESKTOP")
+                        .ok()?
+                        .reply()
+                        .ok()?
+                        .atom;
+                    if desktop == 0
+                        || self
+                            .property_scalar(id, desktop, AtomEnum::CARDINAL)
+                            .is_none()
+                    {
+                        return None;
+                    }
                 }
                 let app_id = self.window_class(id).and_then(|class| {
                     class
@@ -530,6 +556,21 @@ impl Xserver {
     /// when there is no window manager.
     pub(super) fn activate(&self, window: Window) -> Result<(), String> {
         if self.ewmh_active {
+            if self.active_window() == Some(window) {
+                return Ok(());
+            }
+            x(
+                x(
+                    self.conn.change_window_attributes(
+                        self.root,
+                        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::PROPERTY_CHANGE),
+                    ),
+                    "monitoring the active window",
+                )?
+                .check(),
+                "monitoring the active window",
+            )?;
             let event = ClientMessageEvent::new(
                 32,
                 window,
@@ -554,10 +595,36 @@ impl Xserver {
                 if self.active_window() == Some(window) {
                     return Ok(());
                 }
-                if Instant::now() >= deadline {
-                    return Err("the window manager did not activate the window".into());
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("the window manager did not activate the window".into());
+                    }
+                    match x(self.conn.poll_for_event(), "reading activation events")? {
+                        Some(Event::PropertyNotify(e))
+                            if e.window == self.root && e.atom == self.atoms.active =>
+                        {
+                            break
+                        }
+                        Some(_) => continue,
+                        None => {}
+                    }
+                    let mut fd = libc::pollfd {
+                        fd: self.conn.stream().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: fd is a valid descriptor owned by this connection.
+                    if unsafe {
+                        libc::poll(&mut fd, 1, remaining.as_millis().max(1) as libc::c_int)
+                    } < 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::Interrupted {
+                            return Err(format!("waiting for window activation: {error}"));
+                        }
+                    }
                 }
-                thread::sleep(Duration::from_millis(20));
             }
         }
         x(
@@ -583,6 +650,133 @@ impl Xserver {
     }
 }
 
+pub fn menu_properties(
+    bus: Option<&Bus>,
+    window: &WindowInfo<AtspiRef>,
+) -> Option<(Window, std::collections::HashMap<&'static str, String>)> {
+    let server = Xserver::connect().ok()?;
+    let id = if let Some(native) = native::window_id(&window.element) {
+        server.native_id(native).ok()?
+    } else {
+        server.match_window(bus?, &server.candidates(), window)?
+    };
+    if window.app.pid == 0 || server.window_pid(id) != Some(window.app.pid) {
+        return None;
+    }
+    let props = [
+        "_KDE_NET_WM_APPMENU_SERVICE_NAME",
+        "_KDE_NET_WM_APPMENU_OBJECT_PATH",
+        "_GTK_UNIQUE_BUS_NAME",
+        "_GTK_APPLICATION_OBJECT_PATH",
+        "_GTK_WINDOW_OBJECT_PATH",
+        "_GTK_MENUBAR_OBJECT_PATH",
+        "_GTK_APP_MENU_OBJECT_PATH",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let atom = server
+            .conn
+            .intern_atom(true, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == 0 {
+            return None;
+        }
+        Some((name, server.property_text(id, atom, AtomEnum::ANY.into())?))
+    })
+    .collect();
+    Some((id, props))
+}
+
+pub fn bring_here(bus: &Bus, window: &WindowInfo<AtspiRef>) -> BackendResult<()> {
+    let server = Xserver::connect().map_err(BackendError::unsupported)?;
+    let id = if let Some(native) = native::window_id(&window.element) {
+        server.native_id(native)?
+    } else {
+        server
+            .match_window(bus, &server.candidates(), window)
+            .ok_or_else(|| {
+                BackendError::stale("cannot identify the X11 window; list windows again")
+            })?
+    };
+    let pid = window.app.pid;
+    if pid == 0 || server.window_pid(id) != Some(pid) {
+        return Err(BackendError::stale(
+            "the X11 window's owner cannot be verified",
+        ));
+    }
+    let atom = |name: &[u8]| {
+        let unknown = |e: String| BackendError::unsupported(e);
+        let cookie = server
+            .conn
+            .intern_atom(true, name)
+            .map_err(|e| unknown(e.to_string()))?;
+        let atom = cookie.reply().map_err(|e| unknown(e.to_string()))?.atom;
+        if atom == 0 {
+            return Err(unknown(
+                "the X11 window manager has no virtual desktop protocol".into(),
+            ));
+        }
+        Ok(atom)
+    };
+    let active = server.active_window();
+    let current_atom = atom(b"_NET_CURRENT_DESKTOP")?;
+    let desktop_atom = atom(b"_NET_WM_DESKTOP")?;
+    let read_desktop =
+        |window, property| server.property_scalar(window, property, AtomEnum::CARDINAL);
+    let current = read_desktop(server.root, current_atom).ok_or_else(|| {
+        BackendError::unsupported("the X11 window manager did not report the current desktop")
+    })?;
+    let old = read_desktop(id, desktop_atom).ok_or_else(|| {
+        BackendError::unsupported("the window does not report its virtual desktop")
+    })?;
+    if old == current || old == u32::MAX {
+        return Ok(());
+    }
+
+    if server.window_pid(id) != Some(pid)
+        || server.active_window() != active
+        || read_desktop(server.root, current_atom) != Some(current)
+    {
+        return Err(BackendError::failed(
+            "window ownership, focus or desktop changed; nothing was moved",
+        ));
+    }
+    let event = ClientMessageEvent::new(32, id, desktop_atom, [current, 2, 0, 0, 0]);
+    let failed = |e: String| BackendError::failed(format!("moving the X11 window: {e}"));
+    server
+        .conn
+        .send_event(
+            false,
+            server.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .map_err(|e| failed(e.to_string()))?
+        .check()
+        .map_err(|e| failed(e.to_string()))?;
+
+    let deadline = Instant::now() + ACTIVATE_WAIT;
+    loop {
+        if server.active_window() != active
+            || read_desktop(server.root, current_atom) != Some(current)
+        {
+            return Err(BackendError::failed("the active window or current desktop changed during the move; inspect before retrying"));
+        }
+        if read_desktop(id, desktop_atom) == Some(current) && server.window_pid(id) == Some(pid) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(BackendError::failed(
+                "the window manager did not confirm the move; inspect before retrying",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn displays() -> BackendResult<Vec<DisplayInfo>> {
     Xserver::connect()
         .and_then(|server| server.displays())
@@ -593,6 +787,27 @@ pub fn native_windows() -> BackendResult<Vec<NativeWindow>> {
     Xserver::connect()
         .map(|server| server.native_windows())
         .map_err(BackendError::failed)
+}
+
+pub(in crate::backend::linux) fn screen_window_owner(
+    x: f64,
+    y: f64,
+) -> BackendResult<Option<(u32, String)>> {
+    let range = f64::from(i16::MIN)..=f64::from(i16::MAX);
+    if !range.contains(&x) || !range.contains(&y) {
+        return Ok(None);
+    }
+    let server = Xserver::connect().map_err(BackendError::failed)?;
+    let Some(hit) = server
+        .window_at(x.floor() as i16, y.floor() as i16)
+        .map_err(BackendError::failed)?
+    else {
+        return Ok(None);
+    };
+    let window = server.identity_window(hit);
+    Ok(server
+        .client_pid(hit)
+        .map(|pid| (pid, server.window_title(window).unwrap_or_default())))
 }
 
 pub fn native_frame(id: &str) -> BackendResult<Option<Rect>> {

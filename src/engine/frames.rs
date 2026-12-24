@@ -5,8 +5,8 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::backend::Rect;
 
-/// Screenshots remembered; the oldest is forgotten first.
-const MAX_FRAMES: usize = 64;
+/// Keep at least two complete recordings (each up to 120 frames).
+const MAX_FRAMES: usize = 256;
 /// How much a window's size may differ from its size in the screenshot.
 const SIZE_TOLERANCE: f64 = 1.0;
 
@@ -44,16 +44,12 @@ pub(crate) struct FrameTable {
 }
 
 pub(crate) fn format_frame(id: u32) -> String {
-    format!("f{id}")
+    super::handles::format('f', id)
 }
 
 /// Parses `f3` (also `F3` and `3`).
 pub(crate) fn parse_frame(s: &str) -> Option<u32> {
-    let t = s.trim();
-    let digits = t.strip_prefix(['f', 'F']).unwrap_or(t);
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse().ok())
-        .flatten()
+    super::handles::parse(s, 'f')
 }
 
 impl FrameTable {
@@ -74,6 +70,12 @@ impl FrameTable {
             }
         }
         id
+    }
+
+    pub fn invalidate(&mut self, target: &FrameTarget) {
+        self.latest.remove(target);
+        self.entries.retain(|_, frame| &frame.target != target);
+        self.order.retain(|id| self.entries.contains_key(id));
     }
 
     /// The screenshot `at` refers to: `id`, or the last one of `target`.

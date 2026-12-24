@@ -1,35 +1,50 @@
 //! Synthetic input, window geometry and screenshots on Wayland.
 
+mod activity;
 mod banner;
 mod capture;
+pub(super) mod ei;
+mod idle;
 mod kwin;
+mod overlay;
+mod pointer;
+pub(super) use overlay::Wayland as Overlay;
 mod umbriel;
 mod umbriel_capture;
 mod wire;
 use super::password;
-pub(super) use banner::show as show_banner;
+pub(super) use banner::{show as show_banner, worker as banner_worker};
+pub(super) use capture::{stream, stream_support};
 
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::atspi::{self, state, AtspiRef, Bus};
+use super::atspi::{self, AtspiRef, Bus};
 use super::native::{self, NativeWindow};
+use super::x11::XWaylandText;
 use super::{portal, SCREENSHOT_WAIT};
+use crate::backend::takeover::{KeyTransaction, TextTransaction};
 use crate::backend::{
     AppInfo, BackendError, BackendResult, Button, Capture, CaptureRequest, ClickOpts, DisplayInfo,
-    DragOpts, InputGuard, InputSession, NoGuard, Rect, SessionTarget, StopCheck, TakeoverError,
+    DragOpts, InputGuard, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
     TakeoverErrorKind as Kind, WindowInfo, WindowState,
 };
 use crate::banner::Banner;
 use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::safety;
+pub(super) use activity::Activity;
+use activity::Observer;
 use kwin::{Snapshot, Window};
 use password::scan_password_fields;
 use portal::RemoteDesktop;
 
 type Outcome = Result<(), TakeoverError>;
 const POLL: Duration = Duration::from_millis(12);
+// A compositor can acknowledge input before its input method returns the key
+// to the seat. Leave room for the observed ~100 ms round trip before switching.
+const IME_DRAIN: Duration = Duration::from_millis(150);
+const TEXT_WATCH_CHARS: u8 = 16;
 
 /// Whether the Wayland portal advertises synthetic keyboard and pointer input.
 pub fn support() -> Outcome {
@@ -38,6 +53,14 @@ pub fn support() -> Outcome {
     } else {
         portal::input_support()
     }
+}
+
+pub(super) fn input_watch_support() -> Result<(), String> {
+    idle::Idle::open()?;
+    if !umbriel::session() {
+        portal::eis_support()?;
+    }
+    Ok(())
 }
 
 pub fn displays() -> BackendResult<Vec<DisplayInfo>> {
@@ -81,6 +104,93 @@ pub fn native_windows() -> BackendResult<Vec<NativeWindow>> {
         .collect())
 }
 
+pub(super) fn screen_window_owners(x: f64, y: f64) -> BackendResult<Vec<(u32, String)>> {
+    let desktop = Desktop::connect().map_err(BackendError::unsupported)?;
+    let snapshot = desktop.snapshot().map_err(BackendError::unsupported)?;
+    Ok(screen_owners(
+        snapshot,
+        matches!(desktop, Desktop::Umbriel),
+        x,
+        y,
+    ))
+}
+
+fn screen_owners(snapshot: Snapshot, umbriel: bool, x: f64, y: f64) -> Vec<(u32, String)> {
+    let windows = snapshot.windows.into_iter().filter(|window| {
+        window.toplevel
+            && window.on_desktop
+            && !window.minimized
+            && window.frame().contains(x, y)
+            && !crate::overlay::owns_surface(window.pid)
+    });
+    let identity = |window: Window| {
+        let pid = u32::try_from(window.pid).ok().filter(|pid| *pid != 0)?;
+        Some((pid, window.caption))
+    };
+    if umbriel {
+        // Umbriel does not provide a definitive input stacking order.
+        windows.filter_map(identity).collect()
+    } else {
+        windows
+            .max_by_key(|window| window.stack)
+            .and_then(identity)
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(pid: i32, stack: i32, on_desktop: bool, caption: &str) -> Window {
+        Window {
+            id: pid.to_string(),
+            pid,
+            caption: caption.into(),
+            app_id: String::new(),
+            class: String::new(),
+            resource: String::new(),
+            frame: [0.0, 0.0, 200.0, 200.0],
+            buffer: [0.0, 0.0, 200.0, 200.0],
+            client: [0.0, 0.0, 200.0, 200.0],
+            minimized: false,
+            on_desktop,
+            stack,
+            xwayland: false,
+            parent: String::new(),
+            output: String::new(),
+            toplevel: true,
+        }
+    }
+
+    #[test]
+    fn pointer_action_can_revalidate_after_a_window_resize() {
+        let mut presented = Some(Rect::new(0.0, 0.0, 420.0, 560.0));
+        observe_presentation(&mut presented, Some(Rect::new(0.0, 0.0, 500.0, 560.0)));
+        assert!(presented.is_none());
+    }
+
+    #[test]
+    fn screen_hit_ignores_windows_on_other_desktops() {
+        for umbriel in [false, true] {
+            let snapshot = Snapshot {
+                windows: vec![
+                    window(10, 0, true, "visible"),
+                    window(11, 5, false, "hidden"),
+                ],
+                active: None,
+                pointer: None,
+                displays: Vec::new(),
+            };
+            assert_eq!(
+                screen_owners(snapshot, umbriel, 100.0, 100.0),
+                vec![(10, "visible".into())]
+            );
+        }
+    }
+}
+
 enum Desktop {
     KWin(kwin::KWin),
     Umbriel,
@@ -119,15 +229,18 @@ impl Input {
     fn supports_point(&self, x: f64, y: f64) -> bool {
         match self {
             Self::Portal(portal) => portal.streams.iter().any(|(_, rect)| rect.contains(x, y)),
-            Self::Umbriel(input) => input
-                .as_ref()
-                .is_some_and(|input| input.bounds.iter().any(|rect| rect.contains(x, y))),
+            Self::Umbriel(input) => input.as_ref().is_some_and(|input| {
+                input
+                    .displays
+                    .iter()
+                    .any(|display| display.bounds.contains(x, y))
+            }),
         }
     }
 
     fn deliver(
         &mut self,
-        portal: impl FnOnce(&RemoteDesktop) -> Outcome,
+        portal: impl FnOnce(&mut RemoteDesktop) -> Outcome,
         umbriel: impl FnOnce(&mut umbriel::Input) -> Result<(), String>,
     ) -> Outcome {
         match self {
@@ -159,6 +272,54 @@ impl Input {
             }
         }
     }
+}
+
+pub fn sole_app_window(window: &WindowInfo<AtspiRef>) -> bool {
+    let Ok(desktop) = snapshot() else {
+        return false;
+    };
+    let Ok(target) = desktop.pick(window) else {
+        return false;
+    };
+    desktop
+        .windows
+        .iter()
+        .filter(|w| w.toplevel && w.pid == target.pid)
+        .count()
+        == 1
+}
+
+pub fn bring_here(window: &WindowInfo<AtspiRef>) -> BackendResult<()> {
+    let Desktop::KWin(kwin) = Desktop::connect().map_err(BackendError::unsupported)? else {
+        return Err(BackendError::unsupported(
+            "this Wayland compositor does not expose a virtual desktop move",
+        ));
+    };
+    let before = kwin.snapshot().map_err(BackendError::failed)?;
+    let target = before.pick(window)?;
+    if target.pid <= 0 || u32::try_from(target.pid) != Ok(window.app.pid) {
+        return Err(BackendError::stale(
+            "the Wayland window's owner cannot be verified",
+        ));
+    }
+    if target.on_desktop {
+        return Ok(());
+    }
+    let after = kwin
+        .bring_here(target, before.active.as_deref())
+        .map_err(BackendError::failed)?;
+    if after.active != before.active {
+        return Err(BackendError::failed(
+            "the front window changed during the move; inspect before retrying",
+        ));
+    }
+    if !after
+        .window(&target.id)
+        .is_some_and(|w| w.pid == target.pid && w.on_desktop)
+    {
+        return Err(BackendError::failed("KWin did not confirm the window on the current desktop; check its activity before retrying"));
+    }
+    Ok(())
 }
 
 /// Position, focus and minimized state of windows, in input order.
@@ -223,19 +384,48 @@ pub fn window_atspi_origin(window: &WindowInfo<AtspiRef>) -> BackendResult<(f64,
     Ok((origin.x, origin.y))
 }
 
-pub fn capture(_bus: &Bus, request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture> {
-    capture::capture(request)
+pub(super) fn background_origin(
+    window: &WindowInfo<AtspiRef>,
+    point: Option<(f64, f64)>,
+) -> Result<(f64, f64), TakeoverError> {
+    let desktop = snapshot().map_err(super::background::not_sent)?;
+    let target = desktop
+        .pick(window)
+        .map_err(|e| super::background::not_sent(e.message))?;
+    if u32::try_from(target.pid) != Ok(window.app.pid) {
+        return Err(TakeoverError::new(
+            Kind::Obstructed,
+            "the target Wayland window changed owner",
+        ));
+    }
+    window_safety(target)?;
+    if target.minimized || !target.on_desktop {
+        return Err(super::background::not_sent(
+            "the target is not on the current Wayland desktop",
+        ));
+    }
+    if let Some((x, y)) = point {
+        if !target.frame().contains(x, y) {
+            return Err(super::background::not_sent(
+                "the point is outside the target Wayland window",
+            ));
+        }
+        for other in desktop.at(x, y) {
+            window_safety(other)?;
+        }
+    }
+    let origin = atspi_origin(target);
+    Ok((origin.x, origin.y))
 }
 
-/// RemoteDesktop has no passive physical-input stream. InputCapture diverts
-/// devices and cannot be used as an input watcher during a takeover.
-pub fn input_guard(_app: Option<&AppInfo>) -> Box<dyn InputGuard> {
-    Box::new(NoGuard)
+pub fn capture(_bus: &Bus, request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture> {
+    capture::capture(request)
 }
 
 pub fn begin(
     bus: Arc<Bus>,
     target: SessionTarget<'_, AtspiRef>,
+    activity: Activity,
 ) -> Result<Box<dyn InputSession>, TakeoverError> {
     let desktop = Desktop::connect().map_err(|e| TakeoverError::unavailable(match target {
         SessionTarget::Window(_) => format!("window takeover needs KWin scripting or Umbriel compositor IPC: {e}"),
@@ -258,7 +448,7 @@ pub fn begin(
             })
         }
     };
-    let input = match desktop {
+    let mut input = match desktop {
         Desktop::KWin(_) => Input::Portal(RemoteDesktop::start()?),
         Desktop::Umbriel => Input::Umbriel(Some(Box::new(
             umbriel::Input::start().map_err(TakeoverError::unavailable)?,
@@ -271,6 +461,32 @@ pub fn begin(
         )
     })?;
     let saved = desktop.snapshot().map_err(activation)?;
+    let observer = match (&desktop, &input) {
+        (Desktop::KWin(kwin), _) => Some(Observer::KWin(kwin.clone())),
+        (Desktop::Umbriel, Input::Umbriel(Some(input))) => {
+            pointer::Pointer::start(input.displays.clone())
+                .ok()
+                .map(Observer::Umbriel)
+        }
+        _ => None,
+    };
+    let idle = match idle::Idle::open() {
+        Ok(idle) => {
+            let synchronized = match &mut input {
+                Input::Portal(portal) => portal.connect_eis()?,
+                Input::Umbriel(_) => true,
+            };
+            if synchronized {
+                Ok(idle)
+            } else {
+                Err("the input portal could not synchronize its own events".into())
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let previous_pointer = activity.arm(observer, idle, saved.pointer);
+    // Keep Umbriel conservative until the first guarded keyboard operation.
+    let ime_may_grab = matches!(desktop, Desktop::Umbriel);
     let session = Takeover {
         desktop,
         bus,
@@ -278,8 +494,16 @@ pub fn begin(
         input,
         banner: Some(banner),
         previous_active: saved.active,
-        previous_pointer: saved.pointer,
+        previous_pointer,
         last_pointer: None,
+        presented: None,
+        activity,
+        xwayland_text: None,
+        ime_may_grab,
+        ime_checked: false,
+        ime_attachment_pending: true,
+        typed_keys: 0,
+        last_ime_key: None,
         keep_front: false,
     };
     if let Some(target) = &session.target {
@@ -298,6 +522,7 @@ pub fn begin(
             }
         }
     }
+    session.activity.start_idle();
     Ok(Box::new(session))
 }
 
@@ -320,6 +545,14 @@ struct Takeover {
     previous_active: Option<String>,
     previous_pointer: Option<(f64, f64)>,
     last_pointer: Option<(f64, f64)>,
+    presented: Option<Rect>,
+    activity: Activity,
+    xwayland_text: Option<(String, XWaylandText)>,
+    ime_may_grab: bool,
+    ime_checked: bool,
+    ime_attachment_pending: bool,
+    typed_keys: u8,
+    last_ime_key: Option<Instant>,
     keep_front: bool,
 }
 
@@ -351,7 +584,33 @@ fn window_safety(window: &Window) -> Outcome {
     Ok(())
 }
 
+fn observe_presentation(presented: &mut Option<Rect>, bounds: Option<Rect>) {
+    if presented.is_some_and(|before| bounds != Some(before)) {
+        *presented = None;
+    }
+}
+
 impl Takeover {
+    fn quiet_input(&mut self, send: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
+        let (clear, quiet) = self.activity.quiet();
+        if !clear {
+            return Err(TakeoverError::new(
+                Kind::FocusLost,
+                "seat activity interrupted the Wayland takeover; nothing was sent",
+            ));
+        }
+        let result = send(self);
+        if let Some(quiet) = quiet {
+            let acknowledged = result.is_ok()
+                && match &self.desktop {
+                    Desktop::KWin(kwin) => kwin.input_barrier().is_ok(),
+                    Desktop::Umbriel => true,
+                };
+            quiet.finish(acknowledged);
+        }
+        result
+    }
+
     /// A native-only window has no accessible password field to inspect. Its
     /// compositor identity is still checked against forbidden apps, and the
     /// compositor retains enforcement for its lock screen and security UI.
@@ -361,18 +620,14 @@ impl Takeover {
                 .is_none()
                 .then(|| target.element.clone()));
         }
-        let registry = AtspiRef::new(atspi::REGISTRY_BUS, atspi::ROOT_PATH);
-        let apps = self.bus.children(&registry).map_err(|e| {
-            TakeoverError::failed(format!("cannot identify the focused app in AT-SPI: {e}"))
-        })?;
-        let probes = self.bus.app_probes(&apps);
-        let roots = apps.into_iter().zip(probes).filter_map(|(root, (_, pid))| {
-            pid.ok()
-                .filter(|pid| *pid != 0 && i32::try_from(*pid) == Ok(active.pid))
-                .map(|_| root)
-        });
+        let roots = self
+            .bus
+            .app_roots(|pid| pid != 0 && i32::try_from(pid) == Ok(active.pid))
+            .map_err(|e| {
+                TakeoverError::failed(format!("cannot identify the focused app in AT-SPI: {e}"))
+            })?;
         let mut windows = Vec::new();
-        for root in roots {
+        for (root, _) in roots {
             windows.extend(self.bus.children(&root).map_err(|e| {
                 TakeoverError::failed(format!(
                     "cannot identify the focused accessible window: {e}"
@@ -399,27 +654,41 @@ impl Takeover {
 
     fn check_password(&self, active: &Window) -> Outcome {
         if let Some(root) = self.focused_root(active)? {
-            let scan = scan_password_fields(&self.bus, &root);
-            for field in &scan.fields {
-                if self
-                    .bus
-                    .role_and_state(field)
-                    .is_ok_and(|(_, words)| state::has(&words, state::FOCUSED))
-                {
-                    return Err(TakeoverError::new(
-                        Kind::SecureField,
-                        "the focused element is a password field; nothing was sent",
-                    ));
-                }
-            }
-            if !scan.complete {
-                return Err(TakeoverError::new(Kind::SecureInput, "the focused window has too many accessibility elements to check for a password field; no keyboard input was sent"));
-            }
+            scan_password_fields(&self.bus, &root).1?;
         }
         Ok(())
     }
 
     fn ready(&mut self, point: Option<(f64, f64)>, keyboard: bool) -> Outcome {
+        if let (true, Desktop::KWin(kwin)) = (keyboard, &self.desktop) {
+            self.ime_may_grab = kwin.input_method_may_grab();
+        }
+        self.ready_for(point, keyboard, false)?;
+        if keyboard && !self.ime_checked {
+            if let Input::Umbriel(Some(input)) = &mut self.input {
+                self.ime_may_grab = input.input_method_may_grab();
+                self.ime_checked = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn ready_for(
+        &mut self,
+        point: Option<(f64, f64)>,
+        keyboard: bool,
+        commit_text: bool,
+    ) -> Outcome {
+        self.ready_at(point, keyboard, commit_text, None)
+    }
+
+    fn ready_at(
+        &mut self,
+        point: Option<(f64, f64)>,
+        keyboard: bool,
+        commit_text: bool,
+        snapshot: Option<Snapshot>,
+    ) -> Outcome {
         if !self.banner.as_mut().is_some_and(Banner::is_running) {
             return Err(TakeoverError::new(
                 Kind::Banner,
@@ -429,12 +698,16 @@ impl Takeover {
         let banner_pid = self
             .banner
             .as_ref()
-            .and_then(|banner| i32::try_from(banner.pid()).ok());
-        let snapshot = self.desktop.snapshot().map_err(|e| {
-            TakeoverError::failed(format!(
-                "cannot verify safe Wayland input delivery: {e}; nothing was sent"
-            ))
-        })?;
+            .and_then(Banner::pid)
+            .and_then(|pid| i32::try_from(pid).ok());
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => self.desktop.snapshot().map_err(|e| {
+                TakeoverError::failed(format!(
+                    "cannot verify safe Wayland input delivery: {e}; nothing was sent"
+                ))
+            })?,
+        };
         let active = snapshot.active_window();
         if let Some(target) = &self.target {
             if active.is_none_or(|active| {
@@ -454,6 +727,7 @@ impl Takeover {
             window_safety(active)?;
         }
         if let Some((x, y)) = point {
+            observe_presentation(&mut self.presented, active.map(Window::frame));
             if !self.input.supports_point(x, y) {
                 return Err(TakeoverError::new(
                     Kind::Offscreen,
@@ -462,12 +736,16 @@ impl Takeover {
             }
             let candidates = snapshot
                 .at(x, y)
-                .filter(|window| Some(window.pid) != banner_pid);
+                // The only other surfaces known to be click-through are children
+                // of this server, not arbitrary apps with a matching title.
+                .filter(|window| {
+                    Some(window.pid) != banner_pid && !crate::overlay::owns_surface(window.pid)
+                });
             if matches!(self.desktop, Desktop::Umbriel) {
                 if let Some(target) = active.filter(|_| self.target.is_some()) {
                     if !target.frame().contains(x, y) {
                         return Err(TakeoverError::new(
-                            Kind::Obstructed,
+                            Kind::Occluded,
                             "the point does not land in the target window; nothing was sent",
                         ));
                     }
@@ -477,7 +755,7 @@ impl Takeover {
                         window_safety(other)?;
                         if umbriel::covers(other, target) {
                             return Err(TakeoverError::new(
-                                Kind::Obstructed,
+                                Kind::Occluded,
                                 format!(
                                     "cannot prove {:?} is above {:?} at the point; nothing was sent",
                                     target.caption, other.caption
@@ -496,7 +774,7 @@ impl Takeover {
                 window_safety(window)?;
                 if self.target.is_some() && active.is_some_and(|active| active.pid != window.pid) {
                     return Err(TakeoverError::new(
-                        Kind::Obstructed,
+                        Kind::Occluded,
                         format!(
                             "the point is covered by {:?}; nothing was sent",
                             window.caption
@@ -505,21 +783,17 @@ impl Takeover {
                 }
             } else if self.target.is_some() {
                 return Err(TakeoverError::new(
-                    Kind::Obstructed,
+                    Kind::Occluded,
                     "the point does not land in the target window; nothing was sent",
                 ));
             }
         }
-        if let Some(last) = self.last_pointer {
-            if snapshot
-                .pointer
-                .is_some_and(|pointer| !same_point(last, pointer))
-            {
-                return Err(TakeoverError::new(
-                    Kind::FocusLost,
-                    "the pointer moved outside the Wayland takeover; nothing was sent",
-                ));
-            }
+        let pointer = snapshot.pointer.or_else(|| self.activity.position());
+        if self.activity.observe(pointer) {
+            return Err(TakeoverError::new(
+                Kind::FocusLost,
+                "the pointer moved outside the Wayland takeover; nothing was sent",
+            ));
         }
         if keyboard {
             let active = active.ok_or_else(|| {
@@ -529,6 +803,11 @@ impl Takeover {
                 )
             })?;
             self.check_password(active)?;
+            if commit_text && active.xwayland {
+                return Err(text_unavailable(
+                    "the XWayland window cannot receive committed text",
+                ));
+            }
             let current = self.desktop.snapshot().map_err(TakeoverError::failed)?;
             if current.active.as_deref() != Some(active.id.as_str()) {
                 return Err(TakeoverError::new(Kind::FocusLost, "the focused window changed while checking for a password field; no key was sent"));
@@ -537,31 +816,126 @@ impl Takeover {
         Ok(())
     }
 
-    /// Moves to where something is about to be pressed or scrolled. Umbriel only
-    /// tells a window that the pointer entered it, and GTK gives a press that
-    /// follows directly to the window instead of the widget under the pointer.
-    /// Coming from beside the point makes the window see a movement as well.
-    fn approach(&mut self, point: (f64, f64)) -> Outcome {
-        if matches!(self.desktop, Desktop::Umbriel) {
-            let beside = [(point.0 - 1.0, point.1), (point.0 + 1.0, point.1)]
-                .into_iter()
-                .find(|&(x, y)| self.input.supports_point(x, y))
-                .unwrap_or(point);
-            // GTK merges the movements of one display frame.
-            for step in [beside, point] {
-                self.motion(step)?;
-                thread::sleep(Duration::from_millis(20));
-            }
+    fn ready_to_press(
+        &mut self,
+        point: (f64, f64),
+        keyboard: bool,
+        snapshot: Option<Snapshot>,
+    ) -> Outcome {
+        let had_presentation = self.presented.is_some();
+        self.ready_at(Some(point), keyboard, false, snapshot)?;
+        self.check_presentation_kept(had_presentation)
+    }
+
+    fn check_presentation_kept(&self, had_presentation: bool) -> Outcome {
+        if had_presentation && self.presented.is_none() {
+            return Err(TakeoverError::new(
+                Kind::Occluded,
+                "the target moved during pointer positioning; no button was pressed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_umbriel_presentation(
+        &mut self,
+        point: (f64, f64),
+        stop: &mut StopCheck<'_>,
+    ) -> Outcome {
+        let (Input::Umbriel(Some(input)), Some(target)) = (&self.input, &self.target) else {
+            return Ok(());
+        };
+        if self.presented.is_some() || self.previous_active.as_deref() == Some(target.id.as_str()) {
             return Ok(());
         }
-        self.motion(point)
+        let snapshot = self.desktop.snapshot().map_err(TakeoverError::failed)?;
+        let Some(window) = snapshot.active_window().filter(|w| w.id == target.id) else {
+            return self.ready_at(Some(point), false, false, Some(snapshot));
+        };
+        if !snapshot
+            .at(point.0, point.1)
+            .any(|peer| peer.id != window.id && peer.toplevel)
+        {
+            return Ok(());
+        }
+        let display = input
+            .displays
+            .iter()
+            .find(|d| d.bounds.contains(point.0, point.1))
+            .ok_or_else(|| {
+                TakeoverError::new(Kind::Occluded, "cannot verify the Wayland target's output")
+            })?;
+        let bounds = window.frame();
+        let presented =
+            umbriel_capture::wait_for_presentation(&window.id, bounds, display, point, &mut || {
+                stop() || self.activity.interruption().is_some()
+            });
+        // Poll the caller's guard so an interruption becomes a stopped run,
+        // not an occluded item, even on the final step.
+        stopped(stop)?;
+        if self.activity.interruption().is_some() {
+            return Err(TakeoverError::new(
+                Kind::Stopped,
+                "the input operation was stopped",
+            ));
+        }
+        presented.map_err(|error| {
+            TakeoverError::new(Kind::Occluded, format!("{error}; no button was pressed"))
+        })?;
+        self.presented = Some(bounds);
+        self.ready_to_press(point, false, None)
+    }
+
+    /// GTK needs a motion after first pointer entry to pick the child widget.
+    fn approach(
+        &mut self,
+        point: (f64, f64),
+        stop: &mut StopCheck<'_>,
+    ) -> Result<Option<Snapshot>, TakeoverError> {
+        stopped(stop)?;
+        if matches!(self.input, Input::Umbriel(_)) {
+            self.verify_umbriel_presentation(point, stop)?;
+            if self.target.is_some()
+                && self.last_pointer.is_some_and(|p| {
+                    self.presented
+                        .is_none_or(|bounds| bounds.contains(p.0, p.1))
+                })
+            {
+                return self.motion_verified(point);
+            }
+            let had_presentation = self.presented.is_some();
+            let beside = [(point.0 - 1.0, point.1), (point.0 + 1.0, point.1)]
+                .into_iter()
+                .find(|&point| self.ready_at(Some(point), false, false, None).is_ok());
+            let beside = match beside {
+                Some(point) => point,
+                None => {
+                    self.ready_at(Some(point), false, false, None)?;
+                    point
+                }
+            };
+            self.check_presentation_kept(had_presentation)?;
+            // GTK merges the movements of one display frame.
+            for step in [beside, point] {
+                stopped(stop)?;
+                self.motion(step)?;
+                pause(Duration::from_millis(20), stop)?;
+            }
+            return Ok(None);
+        }
+        self.motion_verified(point)
     }
 
     fn motion(&mut self, point: (f64, f64)) -> Outcome {
-        self.input.motion(point.0, point.1)?;
+        self.motion_verified(point).map(|_| ())
+    }
+
+    fn motion_verified(&mut self, point: (f64, f64)) -> Result<Option<Snapshot>, TakeoverError> {
+        self.quiet_input(|session| session.input.motion(point.0, point.1))?;
         if matches!(self.desktop, Desktop::Umbriel) {
             self.last_pointer = Some(point);
-            return Ok(());
+            self.activity.expect(point);
+            return Ok(None);
         }
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
@@ -571,7 +945,8 @@ impl Takeover {
                 .is_some_and(|pointer| same_point(pointer, point))
             {
                 self.last_pointer = snapshot.pointer;
-                return Ok(());
+                self.activity.expect(point);
+                return Ok(Some(snapshot));
             }
             if Instant::now() >= deadline {
                 return Err(TakeoverError::failed("KWin did not move the pointer to the shared screen point; no button was pressed"));
@@ -580,30 +955,72 @@ impl Takeover {
         }
     }
 
+    fn track_key_replay(
+        &mut self,
+        keyboard: bool,
+        send: impl FnOnce(&mut Self) -> Outcome,
+    ) -> Outcome {
+        let ime_may_replay = keyboard
+            && (self.ime_may_grab
+                || self
+                    .last_ime_key
+                    .is_some_and(|last| last.elapsed() < IME_DRAIN));
+        let outcome = send(self);
+        if ime_may_replay {
+            let now = Instant::now();
+            self.last_ime_key = Some(now);
+            self.activity.defer_idle_until(now + IME_DRAIN);
+        }
+        outcome
+    }
+
+    fn watch_between_text_batches(&self) -> Outcome {
+        let mut interrupted = || self.activity.interruption().is_some();
+        if let Some(last) = self.last_ime_key {
+            pause(IME_DRAIN.saturating_sub(last.elapsed()), &mut interrupted)?;
+        }
+        self.activity.start_idle();
+        // Even without an input method, back-to-back transactions can leave
+        // too little time between rearming and suppressing our own activity.
+        pause(POLL, &mut interrupted)
+    }
+
+    fn after_typed_key(&mut self) -> Outcome {
+        stopped(&mut || self.activity.interruption().is_some())?;
+        self.typed_keys += 1;
+        if self.typed_keys == TEXT_WATCH_CHARS {
+            self.typed_keys = 0;
+            self.watch_between_text_batches()?;
+        }
+        Ok(())
+    }
+
     fn send(&mut self, event: Hold, down: bool) -> Outcome {
-        self.input.deliver(
-            |portal| match event {
-                Hold::Key(key) => portal.keycode(key, down),
-                Hold::Symbol(symbol) => portal.keysym(symbol, down),
-                Hold::Button(button) => portal.button(button, down),
-            },
-            |input| match event {
-                Hold::Key(key) => input.keycode(key, down),
-                Hold::Symbol(symbol) => input.keysym(symbol, down),
-                Hold::Button(button) => input.button(button, down),
-            },
-        )
+        self.track_key_replay(matches!(event, Hold::Key(_)), |session| {
+            session.input.deliver(
+                |portal| match event {
+                    Hold::Key(key) => portal.keycode(key, down),
+                    Hold::Button(button) => portal.button(button, down),
+                },
+                |input| match event {
+                    Hold::Key(key) => input.keycode(key, down),
+                    Hold::Button(button) => input.button(button, down),
+                },
+            )
+        })
     }
 
     /// Always attempts release, including a timed-out press that may have reached the portal.
     fn held(&mut self, event: Hold, f: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
-        let outcome = self.send(event, true).and_then(|()| f(self));
-        let released = self.send(event, false);
-        if released.is_err() {
-            // Closing the portal session drops all emulated devices and their keys.
-            self.input.close();
-        }
-        outcome.and(released)
+        self.quiet_input(|session| {
+            let outcome = session.send(event, true).and_then(|()| f(session));
+            let released = session.send(event, false);
+            if released.is_err() {
+                // Closing the portal session drops all emulated devices and their keys.
+                session.input.close();
+            }
+            outcome.and(released)
+        })
     }
 
     fn with_keys(&mut self, keys: &[i32], action: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
@@ -618,7 +1035,6 @@ impl Takeover {
 #[derive(Clone, Copy)]
 enum Hold {
     Key(i32),
-    Symbol(i32),
     Button(i32),
 }
 
@@ -717,28 +1133,38 @@ fn keys_for(modifiers: Modifiers, extra: &[Key]) -> Result<Vec<i32>, TakeoverErr
     Ok(keys)
 }
 
-fn text_event(c: char, virtual_keyboard: bool) -> Result<(Hold, bool), TakeoverError> {
-    // KWin's RemoteDesktop keysym channel cannot guarantee a client receives a
-    // temporary Unicode keymap. Preflight instead of accepting silently lost characters.
+fn text_unavailable(reason: &str) -> TakeoverError {
+    TakeoverError::failed(format!(
+        "{reason}; no text was sent. Use insertText or setValue on the accessible field, or explicitly write with desktop_clipboard and paste with ctrl+v (ctrl+shift+v in terminals)"
+    ))
+}
+
+enum TextKey {
+    Physical(i32, bool),
+    Symbol(char),
+}
+
+fn text_event(c: char) -> Result<TextKey, TakeoverError> {
     let event = match c {
-        '\n' | '\r' => (Hold::Key(28), false),
-        '\t' => (Hold::Key(15), false),
-        'A'..='Z' => (Hold::Key(key_code(Key::Char(c.to_ascii_lowercase()))?), true),
-        'a'..='z' | '0'..='9' => (Hold::Key(key_code(Key::Char(c))?), false),
-        ' ' if !virtual_keyboard => (Hold::Symbol(' ' as i32), false),
-        ' ' => (Hold::Key(57), false),
+        '\n' | '\r' => TextKey::Physical(28, false),
+        '\t' => TextKey::Physical(15, false),
+        'A'..='Z' => TextKey::Physical(key_code(Key::Char(c.to_ascii_lowercase()))?, true),
+        'a'..='z' | '0'..='9' => TextKey::Physical(key_code(Key::Char(c))?, false),
+        ' ' => TextKey::Physical(57, false),
         _ if r#"~!@#$%^&*()_+{}|:"<>?"#.contains(c) => {
             const SHIFTED: &str = r#"~!@#$%^&*()_+{}|:"<>?"#;
             const UNSHIFTED: &[u8] = b"`1234567890-=[]\\;',./";
             let index = SHIFTED.find(c).expect("shifted punctuation");
-            (Hold::Key(key_code(Key::Char(char::from(UNSHIFTED[index])))?), true)
+            TextKey::Physical(key_code(Key::Char(char::from(UNSHIFTED[index])))?, true)
         }
-        '\u{21}'..='\u{7e}' => (Hold::Key(key_code(Key::Char(c))?), false),
-        c if virtual_keyboard && !c.is_control() => (Hold::Symbol(c as i32), false),
-        _ => return Err(TakeoverError::failed(format!(
-            "cannot reliably type U+{:04X} through this Wayland input path; no text was sent. Use insertText or setValue on the accessible field, or explicitly write with desktop_clipboard and paste with ctrl+v (ctrl+shift+v in terminals)",
-            u32::from(c)
-        ))),
+        '\u{21}'..='\u{7e}' => TextKey::Physical(key_code(Key::Char(c))?, false),
+        c if !c.is_control() => TextKey::Symbol(c),
+        _ => {
+            return Err(text_unavailable(&format!(
+                "cannot reliably type control character U+{:04X}",
+                u32::from(c)
+            )))
+        }
     };
     Ok(event)
 }
@@ -749,13 +1175,13 @@ impl InputSession for Takeover {
         let point = Some((x, y));
         stopped(stop)?;
         self.ready(point, !keys.is_empty())?;
-        self.approach((x, y))?;
-        self.ready(point, !keys.is_empty())?;
+        let positioned = self.approach((x, y), stop)?;
+        self.ready_to_press((x, y), !keys.is_empty(), positioned)?;
         self.with_keys(&keys, |session| {
             for i in 0..opts.count {
                 if i != 0 {
                     pause(Duration::from_millis(35), stop)?;
-                    session.ready(point, !keys.is_empty())?;
+                    session.ready_to_press((x, y), !keys.is_empty(), None)?;
                 }
                 stopped(stop)?;
                 session.held(Hold::Button(button_code(opts.button)), |_| {
@@ -766,9 +1192,11 @@ impl InputSession for Takeover {
         })
     }
 
-    fn move_to(&mut self, x: f64, y: f64) -> Outcome {
+    fn move_to(&mut self, x: f64, y: f64, stop: &mut StopCheck<'_>) -> Outcome {
+        stopped(stop)?;
         self.ready(Some((x, y)), false)?;
-        self.approach((x, y))
+        self.approach((x, y), stop)?;
+        stopped(stop)
     }
 
     fn drag(&mut self, path: &[(f64, f64)], opts: &DragOpts, stop: &mut StopCheck<'_>) -> Outcome {
@@ -782,8 +1210,8 @@ impl InputSession for Takeover {
         for &point in path {
             self.ready(Some(point), !keys.is_empty())?;
         }
-        self.approach(first)?;
-        self.ready(Some(first), !keys.is_empty())?;
+        let positioned = self.approach(first, stop)?;
+        self.ready_to_press(first, !keys.is_empty(), positioned)?;
         let duration = if opts.duration.is_zero() {
             Duration::from_millis(300)
         } else {
@@ -812,17 +1240,28 @@ impl InputSession for Takeover {
         })
     }
 
-    fn scroll(&mut self, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers) -> Outcome {
+    fn scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        modifiers: Modifiers,
+        stop: &mut StopCheck<'_>,
+    ) -> Outcome {
         let keys = keys_for(modifiers, &[])?;
         let point = Some((x, y));
+        stopped(stop)?;
         self.ready(point, !keys.is_empty())?;
-        self.approach((x, y))?;
-        self.ready(point, !keys.is_empty())?;
+        let positioned = self.approach((x, y), stop)?;
+        self.ready_to_press((x, y), !keys.is_empty(), positioned)?;
+        stopped(stop)?;
         self.with_keys(&keys, |session| {
             for (axis, delta) in [(0, dy), (1, dx)] {
                 if delta != 0.0 {
+                    stopped(stop)?;
                     let ticks = (delta / 100.0).abs().round().max(1.0).copysign(delta) as i32;
-                    session.input.scroll(axis, ticks)?;
+                    session.quiet_input(|session| session.input.scroll(axis, ticks))?;
                 }
             }
             Ok(())
@@ -839,24 +1278,203 @@ impl InputSession for Takeover {
         })
     }
 
+    fn key_transaction(
+        &mut self,
+        combo: &KeyCombo,
+        hold: Duration,
+        run: &mut KeyTransaction<'_>,
+    ) -> Outcome {
+        self.ready(None, false)?;
+        run(&mut |stop| self.key(combo, hold, stop))
+    }
+
     fn check_text(&mut self, text: &str) -> Outcome {
-        let virtual_keyboard = matches!(self.input, Input::Umbriel(_));
-        text.chars()
-            .try_for_each(|c| text_event(c, virtual_keyboard).map(|_| ()))
+        self.xwayland_text = None;
+        let mut printable = false;
+        for c in text.chars() {
+            match c {
+                '\r' | '\n' | '\t' => (),
+                c if !c.is_control() => printable = true,
+                c => {
+                    return Err(text_unavailable(&format!(
+                        "cannot reliably type control character U+{:04X}",
+                        u32::from(c)
+                    )))
+                }
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        if let Desktop::KWin(kwin) = &self.desktop {
+            let snapshot = kwin.snapshot().map_err(TakeoverError::failed)?;
+            if let Some(window) = snapshot.active_window().filter(|window| window.xwayland) {
+                let compositor = kwin.pid().map_err(TakeoverError::failed)?;
+                self.ready(None, true)?;
+                let app = u32::try_from(window.pid)
+                    .ok()
+                    .filter(|&pid| pid != 0)
+                    .ok_or_else(|| {
+                        text_unavailable("KWin did not identify the focused XWayland process")
+                    })?;
+                let route = XWaylandText::open(compositor, app, &window.caption, text)
+                    .map_err(|e| text_unavailable(&e))?;
+                self.xwayland_text = Some((window.id.clone(), route));
+            } else if printable {
+                self.ready_for(None, true, true)?;
+                if let Input::Portal(portal) = &mut self.input {
+                    if !portal.has_committed_text()? {
+                        return Err(text_unavailable(
+                            "KWin and libei do not offer an EIS text device",
+                        ));
+                    }
+                }
+            }
+        } else {
+            // A different active window is focus loss, not an unknown field.
+            self.ready(None, false)?;
+        }
+        Ok(())
+    }
+
+    fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Outcome {
+        if let Some((id, route)) = self.xwayland_text.take() {
+            return route.type_transaction(run, |send| {
+                self.ready(None, true)?;
+                let Some(send) = send else {
+                    return Ok(());
+                };
+                self.quiet_input(|session| {
+                    session.track_key_replay(true, |session| {
+                        let current = session.desktop.snapshot().map_err(TakeoverError::failed)?;
+                        if current.active.as_deref() != Some(id.as_str()) {
+                            return Err(TakeoverError::failed(
+                                "KWin's focused XWayland window changed during text entry",
+                            ));
+                        }
+                        let result = send();
+                        if result.is_ok() {
+                            // KWin can report XWayland's seat activity after the XTest reply.
+                            // Keep the same per-key idle grace as the previous XWayland path.
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        result
+                    })
+                })?;
+                self.after_typed_key()
+            });
+        }
+        run(&mut |text| self.type_text(text))
     }
 
     fn type_text(&mut self, text: &str) -> Outcome {
-        let virtual_keyboard = matches!(self.input, Input::Umbriel(_));
-        for c in text.chars() {
-            let (event, shifted) = text_event(c, virtual_keyboard)?;
+        if self.xwayland_text.is_some() {
+            return self.type_transaction(&mut |send| send(text));
+        }
+        if matches!(self.input, Input::Portal(_)) {
+            let mut remaining = text;
+            while !remaining.is_empty() {
+                let end = remaining
+                    .find(['\r', '\n', '\t'])
+                    .unwrap_or(remaining.len());
+                let (span, rest) = remaining.split_at(end);
+                if !span.is_empty() {
+                    self.ready_for(None, true, true)?;
+                    self.quiet_input(|session| match &mut session.input {
+                        Input::Portal(portal) => portal.commit_text(span),
+                        _ => unreachable!(),
+                    })?;
+                    if span
+                        .chars()
+                        .nth(usize::from(TEXT_WATCH_CHARS - 1))
+                        .is_some()
+                    {
+                        self.watch_between_text_batches()?;
+                    }
+                }
+                if let Some(c) = rest.chars().next() {
+                    self.key(
+                        &KeyCombo {
+                            key: if c == '\t' { Key::Tab } else { Key::Return },
+                            modifiers: Modifiers::default(),
+                        },
+                        Duration::ZERO,
+                        &mut || false,
+                    )?;
+                    remaining = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if self.ime_attachment_pending && !text.is_empty() {
             self.ready(None, true)?;
-            let keys: &[i32] = if shifted { &[42] } else { &[] };
-            self.with_keys(keys, |session| {
-                session.held(event, |_| {
-                    thread::sleep(POLL);
-                    Ok(())
+            self.ime_attachment_pending = false;
+            if self.ime_may_grab
+                && self.target.as_ref().is_some_and(|target| {
+                    self.previous_active.as_deref() != Some(target.id.as_str())
                 })
-            })?;
+            {
+                // Let the input method follow the newly focused text-input client.
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let mut symbols = ['\0'; umbriel::TEXT_SLOTS];
+            let mut count = 0;
+            let mut end = remaining.len();
+            for (offset, c) in remaining.char_indices() {
+                if c.is_ascii() || c.is_control() || symbols[..count].contains(&c) {
+                    continue;
+                }
+                if count == symbols.len() {
+                    end = offset;
+                    break;
+                }
+                symbols[count] = c;
+                count += 1;
+            }
+            let (batch, rest) = remaining.split_at(end);
+            let mut prepare_map = count != 0;
+            for c in batch.chars() {
+                let key = match text_event(c)? {
+                    TextKey::Physical(code, shifted) => Ok((code, shifted)),
+                    TextKey::Symbol(symbol) => Err(symbol),
+                };
+                if prepare_map {
+                    self.input.deliver(
+                        |_| unreachable!("Umbriel text is not portal input"),
+                        |input| input.text_map(&symbols[..count]),
+                    )?;
+                    prepare_map = false;
+                }
+                self.ready(None, true)?;
+                if let Ok((code @ (15 | 28), _)) = key {
+                    // Tab and Return can change the keyboard target.
+                    self.held(Hold::Key(code), |_| {
+                        thread::sleep(POLL);
+                        Ok(())
+                    })?;
+                    self.after_typed_key()?;
+                    continue;
+                }
+                let outcome = self.quiet_input(|session| {
+                    session.track_key_replay(true, |session| match &mut session.input {
+                        Input::Umbriel(Some(input)) => {
+                            input.tap_text(key).map_err(TakeoverError::failed)
+                        }
+                        _ => Err(TakeoverError::failed("the Umbriel input session has ended")),
+                    })
+                });
+                if outcome.is_err() {
+                    self.input.close();
+                }
+                outcome?;
+                self.after_typed_key()?;
+            }
+            remaining = rest;
         }
         Ok(())
     }
@@ -869,25 +1487,36 @@ impl InputSession for Takeover {
         if self.banner.is_none() {
             return Vec::new();
         }
-        let mut warnings = Vec::new();
+        let mut warnings = self.activity.warnings();
+        if let Some(last) = self.last_ime_key.take() {
+            let remaining = IME_DRAIN.saturating_sub(last.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
+            if matches!(self.desktop, Desktop::KWin(_)) {
+                warnings.push("An active KWin input method can consume physical keys. Use an app-state expectation to confirm their effect.".into());
+            }
+        }
         if !self.banner.as_mut().is_some_and(Banner::is_running) {
             warnings
                 .push("the Wayland takeover banner closed before input could be restored".into());
         } else {
             match self.desktop.snapshot() {
                 Ok(snapshot) => {
+                    let pointer = snapshot.pointer.or_else(|| self.activity.position());
+                    let intervened = self.activity.observe(pointer);
                     if let (Some(last), Some(current), Some(previous)) =
-                        (self.last_pointer, snapshot.pointer, self.previous_pointer)
+                        (self.last_pointer, pointer, self.previous_pointer)
                     {
-                        if same_point(last, current) {
-                            if let Err(e) = self.motion(previous) {
+                        if !intervened && same_point(last, current) {
+                            if let Err(e) = self.input.motion(previous.0, previous.1) {
                                 warnings.push(format!("could not restore the pointer: {e}"));
                             }
                         }
                     } else if self.last_pointer.is_some()
                         && matches!(self.desktop, Desktop::Umbriel)
                     {
-                        warnings.push("Umbriel does not report the cursor position; the pointer was not restored".into());
+                        warnings.push("could not read Umbriel's cursor metadata; the pointer was not restored".into());
                     }
                     if let (false, Some(target), Some(previous)) =
                         (self.keep_front, &self.target, &self.previous_active)
@@ -919,6 +1548,7 @@ impl InputSession for Takeover {
             warnings
                 .push("the Wayland portal did not acknowledge closing the input session".into());
         }
+        self.activity.disarm();
         self.banner.take();
         warnings
     }

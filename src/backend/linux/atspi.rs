@@ -5,6 +5,8 @@
 //! (`org.a11y.Bus.GetAddress`), which works the same on Wayland and X11.
 
 mod events;
+mod secure;
+mod selection;
 mod snapshot;
 mod tools;
 
@@ -13,12 +15,12 @@ use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_lite::future::block_on;
 use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
-use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{DynamicType, OwnedValue, Value};
 
 use crate::backend::{BackendError, ErrorKind};
 
@@ -38,6 +40,7 @@ const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// How long one D-Bus call may wait for an answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const ENUM_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// `AtspiStateType` bit numbers (see at-spi2-core `atspi-constants.h`).
 pub mod state {
@@ -52,6 +55,7 @@ pub mod state {
     pub const SHOWING: u32 = 25;
     pub const STALE: u32 = 27;
     pub const TRANSIENT: u32 = 28;
+    pub const VISIBLE: u32 = 30;
     pub const MANAGES_DESCENDANTS: u32 = 31;
     pub const INDETERMINATE: u32 = 32;
     pub const CHECKABLE: u32 = 41;
@@ -137,19 +141,42 @@ pub struct Bus {
     epoch: u64,
     events: events::Events,
     action_cache: snapshot::ActionCache,
+    snapshot_cache: snapshot::SnapshotCache,
+    indexed_children_toolkit: Mutex<Option<(Arc<str>, bool)>>,
+}
+
+pub(super) fn popup_trigger(role: &str) -> bool {
+    matches!(role, "toggle button" | "push button")
 }
 
 pub type BusResult<T> = Result<T, zbus::Error>;
 
+type PasswordNode = (BusResult<String>, BusResult<Vec<AtspiRef>>);
+
+fn enumeration_timeout() -> zbus::Error {
+    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+}
+
+async fn before<T>(deadline: Instant, future: impl Future<Output = T>) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    futures_lite::future::or(async { Some(future.await) }, async {
+        async_io::Timer::at(deadline).await;
+        None
+    })
+    .await
+}
+
 /// What `Accessible` says about an element on its own: enough to verify its
 /// identity (name, role) and to derive its states.
-pub struct Core {
+struct Core {
     /// `None` when the object has no string `Name` property.
-    pub name: Option<String>,
-    pub role_name: String,
-    pub words: Vec<u32>,
+    name: Option<String>,
+    role_name: String,
+    words: Vec<u32>,
     /// Only fetched when asked for.
-    pub interfaces: Option<Vec<String>>,
+    interfaces: Option<zbus::Message>,
 }
 
 /// Actions of an element: the localized triples from `GetActions` and the
@@ -212,6 +239,23 @@ impl Wake for BatchWake {
 
 /// Runs all futures concurrently on the calling thread; results keep their order.
 async fn join_all<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    join_batch(futs, None, || unreachable!("completed batch result")).await
+}
+
+async fn join_all_before<F: Future>(
+    futs: impl IntoIterator<Item = F>,
+    deadline: Instant,
+    expired: impl FnMut() -> F::Output,
+) -> Vec<F::Output> {
+    join_batch(futs, Some(async_io::Timer::at(deadline)), expired).await
+}
+
+async fn join_batch<F: Future>(
+    futs: impl IntoIterator<Item = F>,
+    mut timer: Option<async_io::Timer>,
+    mut expired: impl FnMut() -> F::Output,
+) -> Vec<F::Output> {
+    // One timer for the batch; on expiry the already collected slots survive.
     let batch = BatchQueue::default();
     let mut entries: Vec<_> = futs
         .into_iter()
@@ -231,6 +275,12 @@ async fn join_all<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output
         ready.queued.resize(remaining, true);
     }
     poll_fn(|cx| {
+        if timer
+            .as_mut()
+            .is_some_and(|timer| std::pin::Pin::new(timer).poll(cx).is_ready())
+        {
+            return Poll::Ready(());
+        }
         let mut ready = batch.0.lock().unwrap();
         match ready.outer.as_mut() {
             Some(waker) => waker.clone_from(cx.waker()),
@@ -268,8 +318,25 @@ async fn join_all<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output
     .await;
     entries
         .into_iter()
-        .map(|(_, _, result)| result.expect("completed batch result"))
+        .map(|(_, _, result)| result.unwrap_or_else(&mut expired))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_reply_does_not_discard_the_other_results() {
+    let replies = block_on(join_all_before(
+        (0..3).map(|n| async move {
+            if n == 1 {
+                std::future::pending().await
+            } else {
+                Some(n)
+            }
+        }),
+        Instant::now() + Duration::from_millis(150),
+        || None,
+    ));
+    assert_eq!(replies, [Some(0), None, Some(2)]);
 }
 
 impl Bus {
@@ -313,6 +380,8 @@ impl Bus {
             epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             events: Default::default(),
             action_cache: Default::default(),
+            snapshot_cache: Default::default(),
+            indexed_children_toolkit: Default::default(),
         })
     }
 
@@ -401,6 +470,10 @@ impl Bus {
         }
     }
 
+    pub(super) fn name(&self, target: &AtspiRef) -> BusResult<Option<String>> {
+        block_on(self.name_async(target))
+    }
+
     /// Names of several objects, all asked at once. A failing object has an `Err`.
     pub fn names(&self, targets: &[AtspiRef]) -> Vec<BusResult<Option<String>>> {
         block_on(join_all(targets.iter().map(|t| self.name_async(t))))
@@ -412,9 +485,39 @@ impl Bus {
         &self,
         roots: &[AtspiRef],
     ) -> Vec<(BusResult<Option<String>>, BusResult<u32>)> {
-        block_on(join_all(roots.iter().map(|root| async move {
-            futures_lite::future::zip(self.name_async(root), self.process_id_async(&root.bus)).await
-        })))
+        let deadline = Instant::now() + ENUM_TIMEOUT;
+        block_on(join_all_before(
+            roots.iter().map(|root| {
+                futures_lite::future::zip(self.name_async(root), self.process_id_async(&root.bus))
+            }),
+            deadline,
+            || (Err(enumeration_timeout()), Err(enumeration_timeout())),
+        ))
+    }
+
+    /// Resolve owners through the bus daemon without waiting for other apps.
+    pub(super) fn app_roots(
+        &self,
+        wanted: impl Fn(u32) -> bool,
+    ) -> BusResult<Vec<(AtspiRef, u32)>> {
+        let registry = AtspiRef::new(REGISTRY_BUS, ROOT_PATH);
+        let roots = self.children(&registry)?;
+        let owners = block_on(join_all_before(
+            roots.iter().map(|root| self.process_id_async(&root.bus)),
+            Instant::now() + ENUM_TIMEOUT,
+            || Err(enumeration_timeout()),
+        ));
+        let mut matched = Vec::new();
+        for (root, owner) in roots.into_iter().zip(owners) {
+            match owner {
+                Ok(pid) if wanted(pid) => matched.push((root, pid)),
+                Ok(_) => {}
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(matched)
     }
 
     async fn core_async(&self, target: &AtspiRef, interfaces: bool) -> BusResult<Core> {
@@ -423,7 +526,7 @@ impl Bus {
             zip(self.name_async(target), self.role_name_async(target)),
             zip(self.state_words_async(target), async {
                 if interfaces {
-                    Some(self.interfaces_async(target).await)
+                    Some(self.interface_reply(target).await)
                 } else {
                     None
                 }
@@ -440,12 +543,40 @@ impl Bus {
         })
     }
 
+    pub(super) fn password_scan_batch(
+        &self,
+        elements: &[AtspiRef],
+        deadline: Instant,
+    ) -> Vec<Option<PasswordNode>> {
+        block_on(join_all_before(
+            elements.iter().map(|element| async move {
+                Some(
+                    futures_lite::future::zip(
+                        self.role_name_async(element),
+                        self.children_async(element),
+                    )
+                    .await,
+                )
+            }),
+            deadline,
+            || None,
+        ))
+    }
+
+    pub(super) fn state_before(&self, target: &AtspiRef, deadline: Instant) -> BusResult<Vec<u32>> {
+        block_on(before(deadline, self.state_words_async(target)))
+            .ok_or_else(enumeration_timeout)?
+    }
+
     /// Role name and state words only, requested together.
     pub fn role_and_state(&self, target: &AtspiRef) -> BusResult<(String, Vec<u32>)> {
-        let (role_name, words) = block_on(futures_lite::future::zip(
-            self.role_name_async(target),
-            self.state_words_async(target),
-        ));
+        block_on(self.role_and_state_async(target))
+    }
+
+    async fn role_and_state_async(&self, target: &AtspiRef) -> BusResult<(String, Vec<u32>)> {
+        let (role_name, words) =
+            futures_lite::future::zip(self.role_name_async(target), self.state_words_async(target))
+                .await;
         Ok((role_name?, words?))
     }
 
@@ -469,19 +600,26 @@ impl Bus {
         let reply = self
             .call_async(target, IFACE_ACCESSIBLE, "GetChildren", &())
             .await?;
-        let list: Vec<(String, OwnedObjectPath)> = reply.body().deserialize()?;
+        let body = reply.body();
+        let list: Vec<(&str, zbus::zvariant::ObjectPath<'_>)> = body.deserialize()?;
         Ok(list
             .into_iter()
             .filter(|(bus, path)| !bus.is_empty() && path.as_str() != "/org/a11y/atspi/null")
-            .map(|(bus, path)| AtspiRef::new(&bus, path.as_str()).on_bus(self.epoch))
+            .map(|(bus, path)| AtspiRef::new(bus, path.as_str()).on_bus(self.epoch))
             .collect())
     }
 
     async fn role_name_async(&self, target: &AtspiRef) -> BusResult<String> {
-        self.call_async(target, IFACE_ACCESSIBLE, "GetRoleName", &())
+        let mut role: String = self
+            .call_async(target, IFACE_ACCESSIBLE, "GetRoleName", &())
             .await?
             .body()
-            .deserialize()
+            .deserialize()?;
+        if role != secure::PASSWORD_ROLE && self.secure_role(target, &role).await? {
+            role.clear();
+            role.push_str(secure::PASSWORD_ROLE);
+        }
+        Ok(role)
     }
 
     async fn state_words_async(&self, target: &AtspiRef) -> BusResult<Vec<u32>> {
@@ -492,11 +630,18 @@ impl Bus {
     }
 
     pub fn interfaces(&self, target: &AtspiRef) -> BusResult<Vec<String>> {
-        block_on(self.interfaces_async(target))
+        self.call(target, IFACE_ACCESSIBLE, "GetInterfaces", &())?
+            .body()
+            .deserialize()
     }
 
-    async fn interfaces_async(&self, target: &AtspiRef) -> BusResult<Vec<String>> {
+    async fn interface_reply(&self, target: &AtspiRef) -> BusResult<zbus::Message> {
         self.call_async(target, IFACE_ACCESSIBLE, "GetInterfaces", &())
+            .await
+    }
+
+    async fn action_triples(&self, target: &AtspiRef) -> BusResult<Vec<(String, String, String)>> {
+        self.call_async(target, IFACE_ACTION, "GetActions", &())
             .await?
             .body()
             .deserialize()
@@ -506,29 +651,44 @@ impl Bus {
     /// name asked at once. A name the toolkit does not give falls back to the
     /// localized one.
     pub async fn actions_async(&self, target: &AtspiRef) -> BusResult<Actions> {
-        let localized: Vec<(String, String, String)> = self
-            .call_async(target, IFACE_ACTION, "GetActions", &())
-            .await?
-            .body()
-            .deserialize()?;
-        let plain = join_all((0..localized.len()).map(|i| async move {
-            self.call_async(target, IFACE_ACTION, "GetName", &(i as i32,))
+        let localized = self.action_triples(target).await?;
+        Ok(self.named_actions(target, localized).await)
+    }
+
+    async fn named_actions(
+        &self,
+        target: &AtspiRef,
+        localized: Vec<(String, String, String)>,
+    ) -> Actions {
+        let plain = |i: i32| async move {
+            self.call_async(target, IFACE_ACTION, "GetName", &(i,))
                 .await
                 .and_then(|m| m.body().deserialize::<String>())
-        }))
-        .await;
-        let names = plain
-            .into_iter()
-            .zip(&localized)
-            .map(|(plain, (localized, _, _))| {
-                plain
-                    .ok()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| localized.clone())
-                    .to_lowercase()
-            })
-            .collect();
-        Ok(Actions { localized, names })
+        };
+        let name = |i: usize, plain: BusResult<String>| {
+            let mut name = plain
+                .ok()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| localized[i].0.clone());
+            if name.is_ascii() {
+                name.make_ascii_lowercase();
+                name
+            } else {
+                name.to_lowercase()
+            }
+        };
+        // Toolkit controls usually have just one or two actions. Avoid
+        // creating a nested wake queue for each control in a large tree.
+        let names = match localized.len() {
+            0 => Vec::new(),
+            1 => vec![name(0, plain(0).await)],
+            2 => {
+                let (first, second) = futures_lite::future::zip(plain(0), plain(1)).await;
+                vec![name(0, first), name(1, second)]
+            }
+            len => join_all((0..len).map(|i| async move { name(i, plain(i as i32).await) })).await,
+        };
+        Actions { localized, names }
     }
 
     pub fn do_action(&self, target: &AtspiRef, index: i32) -> BusResult<bool> {
@@ -597,10 +757,10 @@ impl Bus {
     /// registration. Only then is the request repeated once on this same
     /// connection; the address itself is neither used nor kept. Any other
     /// error, and a failed registration, leave the first error as it was.
-    pub(crate) fn cache_items(&self, root: &AtspiRef) -> BusResult<zbus::Message> {
+    pub(crate) async fn cache_items_async(&self, root: &AtspiRef) -> BusResult<zbus::Message> {
         self.check_target(root)?;
         let items = || {
-            self.conn.call_method(
+            self.conn.inner().call_method(
                 Some(&*root.bus),
                 CACHE_PATH,
                 Some(IFACE_CACHE),
@@ -608,7 +768,7 @@ impl Bus {
                 &(),
             )
         };
-        let err = match items() {
+        let err = match items().await {
             Ok(reply) => return Ok(reply),
             Err(e) => e,
         };
@@ -625,17 +785,21 @@ impl Bus {
         if !unregistered {
             return Err(err);
         }
-        let registered = self.conn.call_method(
-            Some(&*root.bus),
-            ROOT_PATH,
-            Some(IFACE_APPLICATION),
-            "GetApplicationBusAddress",
-            &(),
-        );
+        let registered = self
+            .conn
+            .inner()
+            .call_method(
+                Some(&*root.bus),
+                ROOT_PATH,
+                Some(IFACE_APPLICATION),
+                "GetApplicationBusAddress",
+                &(),
+            )
+            .await;
         if registered.is_err() {
             return Err(err);
         }
-        items()
+        items().await
     }
 
     /// Process id of the owner of a bus name.

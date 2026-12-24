@@ -6,7 +6,9 @@
 //! (`takeover.rs`), which a plan asks for explicitly: it posts real input, with
 //! a banner on screen for as long as it lasts.
 
+mod action_safety;
 mod apps;
+mod audio;
 mod ax;
 mod background;
 pub mod banner;
@@ -14,26 +16,33 @@ mod capture;
 mod clipboard;
 mod input;
 mod launch;
+mod power;
+#[doc(hidden)]
+pub mod release_guard;
+mod remote_screen;
+mod spaces;
+mod stream;
 mod synth;
 mod takeover;
+mod value;
 mod wake;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
-use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 
-use ax::{backend_error, scalar, text, AxElement, Scalar};
+use ax::{backend_error, events, scalar, text, AxElement, Scalar};
 
 use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession, InsertAt,
     InstalledApp, NodeInfo, OpenRequest, Opened, ReadOpts, Rect, SessionTarget, States,
-    TakeoverError, ValueArg, ValueRead, WindowInfo, WindowState,
+    TakeoverError, TextUnit, ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::roles::{normalize_ax_role, role_carries_value, role_is_checkable};
 
@@ -53,6 +62,10 @@ const IDENTITY_ATTRIBUTES: [&str; 7] = [
     "AXFocused",
     "AXSelected",
 ];
+
+thread_local! {
+    static IDENTITY_KEYS: CFArray<CFString> = ax::attribute_keys(&IDENTITY_ATTRIBUTES);
+}
 
 /// A privacy permission that macOS grants to the app that launched this process.
 pub struct Permission {
@@ -95,6 +108,64 @@ impl MacBackend {
     }
 }
 
+fn action_name<'a>(action: ActionKind<'_>, available: &'a [String]) -> BackendResult<&'a str> {
+    match action {
+        ActionKind::Press => {
+            // Some elements accept an unlisted AXPress but do nothing.
+            if !available.iter().any(|name| name == "AXPress") {
+                return Err(BackendError::unsupported(format!(
+                    "AXPress is not supported by this element; available: {}",
+                    display_actions(available)
+                )));
+            }
+            Ok("AXPress")
+        }
+        ActionKind::Named(wanted) => {
+            let wanted = wanted.trim();
+            let normalized = display_action(wanted);
+            available
+                .iter()
+                .find(|name| {
+                    name.eq_ignore_ascii_case(wanted) || display_action(name) == normalized
+                })
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    BackendError::unsupported(format!(
+                        "no action '{wanted}'; available: {}",
+                        display_actions(available)
+                    ))
+                })
+        }
+    }
+}
+
+fn perform_action(el: &AxElement, name: &str) -> BackendResult<()> {
+    el.perform(name).map_err(|code| {
+        let mut e = backend_error(code, &format!("performing {name}"));
+        if e.kind == ErrorKind::Unsupported {
+            if let Ok(available) = el.action_names() {
+                e.message = format!(
+                    "{name} is not supported by this element; available: {}",
+                    display_actions(&available)
+                );
+            }
+        }
+        e
+    })
+}
+
+fn display_actions(actions: &[String]) -> String {
+    if actions.is_empty() {
+        "none".to_owned()
+    } else {
+        actions
+            .iter()
+            .map(|name| display_action(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 impl Default for MacBackend {
     fn default() -> Self {
         Self::new()
@@ -129,14 +200,6 @@ fn display_action(raw: &str) -> String {
     raw.strip_prefix("AX").unwrap_or(raw).to_lowercase()
 }
 
-fn number_to_cf(n: f64) -> CFType {
-    if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        CFNumber::from(n as i64).as_CFType()
-    } else {
-        CFNumber::from(n).as_CFType()
-    }
-}
-
 fn control_with_linked_title(role: &str) -> bool {
     matches!(
         role,
@@ -158,6 +221,17 @@ fn control_with_linked_title(role: &str) -> bool {
             | "tab"
             | "colorwell"
     )
+}
+
+/// AppKit gives the buttons of a window's title bar no title or description.
+fn title_button_name(subrole: &str) -> Option<&'static str> {
+    Some(match subrole {
+        "AXCloseButton" => "close",
+        "AXMinimizeButton" => "minimize",
+        "AXZoomButton" => "zoom",
+        "AXFullScreenButton" => "full screen",
+        _ => return None,
+    })
 }
 
 fn linked_title(el: &AxElement) -> Option<String> {
@@ -188,15 +262,29 @@ fn require_nonsecure(el: &AxElement) -> BackendResult<()> {
     let attrs = el
         .attributes(&["AXRole", "AXSubrole"])
         .map_err(|e| backend_error(e, "checking whether the field is secure"))?;
-    if attrs
-        .iter()
-        .any(|a| text(a).as_deref() == Some("AXSecureTextField"))
-    {
+    verified_nonsecure_role(el, &attrs[0], &attrs[1]).map(|_| ())
+}
+
+fn verified_nonsecure_role(
+    el: &AxElement,
+    role: &Option<CFType>,
+    subrole: &Option<CFType>,
+) -> BackendResult<String> {
+    let role = if let Some(role) = text(role) {
+        role
+    } else {
+        let value = el
+            .attribute("AXRole")
+            .map_err(|e| backend_error(e, "checking whether the field is secure"))?;
+        text(&value)
+            .ok_or_else(|| BackendError::unsupported("the element's role cannot be verified"))?
+    };
+    if role == "AXSecureTextField" || text(subrole).as_deref() == Some("AXSecureTextField") {
         return Err(BackendError::unsupported(
             "secure text fields cannot be read or written",
         ));
     }
-    Ok(())
+    Ok(role)
 }
 
 fn utf16_range(text: &str, range: Range<usize>) -> Option<(isize, isize)> {
@@ -297,8 +385,59 @@ fn allowed_element(
     }
 }
 
+fn checked_window_element(
+    window: &WindowInfo<AxElement>,
+    element: Option<AxElement>,
+) -> BackendResult<Option<AxElement>> {
+    let present = element.is_some();
+    match allowed_element(window, element)? {
+        None if present => Err(BackendError::failed(
+            "cannot verify the element belongs to the target window",
+        )),
+        hit => Ok(hit),
+    }
+}
+
 fn open_menu(el: &AxElement) -> bool {
     matches!(el.frame(), Ok(Some((_, _, width, height))) if width > 0.0 && height > 0.0)
+}
+
+fn tracked_menus(pid: u32) -> Vec<AxElement> {
+    let Some(windows) = background::onscreen_windows() else {
+        return Vec::new();
+    };
+    let mut system = None;
+    let mut menus = Vec::new();
+    // AppKit's tracking loop can expose a context menu at its onscreen
+    // location without linking it to the application or window AX tree.
+    for window in windows
+        .into_iter()
+        .filter(|window| {
+            window.pid == pid && window.layer == objc2_app_kit::NSPopUpMenuWindowLevel as i32
+        })
+        .take(8)
+    {
+        let rect = window.rect;
+        let mut item = system
+            .get_or_insert_with(AxElement::system_wide)
+            .element_at(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+            .ok()
+            .flatten();
+        for _ in 0..8 {
+            let Some(el) = item.filter(|el| el.pid() == Some(pid)) else {
+                break;
+            };
+            let role = text(&el.attribute("AXRole").ok().flatten());
+            if role.as_deref() == Some("AXMenu") {
+                if open_menu(&el) && !menus.contains(&el) {
+                    menus.push(el);
+                }
+                break;
+            }
+            item = el.element_attribute("AXParent").ok().flatten();
+        }
+    }
+    menus
 }
 
 fn woken_content_ready(window: AxElement, wait_for_web_area: bool, deadline: Instant) -> bool {
@@ -329,12 +468,74 @@ fn woken_content_ready(window: AxElement, wait_for_web_area: bool, deadline: Ins
     false
 }
 
+/// Use a bounded number of AX clients and preserve caller order. AX replies
+/// can overlap even when one application's handler runs on its main thread.
+fn ordered_queries<I: Sync, O: Send>(
+    input: &[I],
+    workers: usize,
+    query: impl Fn(&I) -> O + Sync,
+) -> Vec<O> {
+    let workers = workers.min(input.len());
+    if workers < 2 {
+        return input.iter().map(query).collect();
+    }
+    let next = AtomicUsize::new(0);
+    // Use dynamically claimed indices: one app can be much slower than its
+    // neighbors. Keep the index with its result, not an AX result lock.
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = input.get(i) else {
+                return done;
+            };
+            done.push((i, query(item)));
+        }
+    };
+    let mut results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+        let mut results = work();
+        for handle in handles {
+            results.extend(handle.join().expect("AX query panicked"));
+        }
+        results
+    });
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, item)| item).collect()
+}
+
 impl Backend for MacBackend {
     type Element = AxElement;
+
+    const BATCH: usize = 64;
+
+    fn read_many(&self, reads: &[(AxElement, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
+        ordered_queries(reads, reads.len() / 12, |(el, opts)| self.read(el, *opts))
+    }
+
+    fn children_many(
+        &self,
+        elements: &[AxElement],
+        limit: usize,
+    ) -> Vec<BackendResult<Children<AxElement>>> {
+        ordered_queries(elements, elements.len() / 12, |el| self.children(el, limit))
+    }
 
     fn apps(&self) -> BackendResult<Vec<AppInfo>> {
         require_trust()?;
         Ok(apps::running_apps())
+    }
+
+    fn quick_apps(&self, query: &str) -> Option<BackendResult<Vec<AppInfo>>> {
+        if !query.contains('.') {
+            return None;
+        }
+        if let Err(error) = require_trust() {
+            return Some(Err(error));
+        }
+        // Keep the global stacking order if more than one instance matches.
+        let apps = apps::apps_with_bundle_id(query);
+        (apps.len() == 1).then_some(Ok(apps))
     }
 
     fn prepare_app(&self, app: &AppInfo) {
@@ -370,32 +571,7 @@ impl Backend for MacBackend {
     /// Every answer is a message to another process, and some apps are slow to
     /// answer or never do.
     fn windows_many(&self, apps: &[AppInfo]) -> Vec<BackendResult<Vec<WindowInfo<AxElement>>>> {
-        const WORKERS: usize = 8;
-        if apps.len() < 2 {
-            return apps.iter().map(|app| self.windows(app)).collect();
-        }
-        let next = AtomicUsize::new(0);
-        let work = || {
-            let mut done = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(app) = apps.get(i) else {
-                    return done;
-                };
-                done.push((i, self.windows(app)));
-            }
-        };
-        let mut results: Vec<_> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..WORKERS.min(apps.len()))
-                .map(|_| scope.spawn(work))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().expect("window listing panicked"))
-                .collect()
-        });
-        results.sort_unstable_by_key(|(i, _)| *i);
-        results.into_iter().map(|(_, windows)| windows).collect()
+        ordered_queries(apps, 8, |app| self.windows(app))
     }
 
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<AxElement>>> {
@@ -443,10 +619,17 @@ impl Backend for MacBackend {
     }
 
     fn read(&self, el: &AxElement, opts: ReadOpts) -> BackendResult<NodeInfo> {
-        let v = el
-            .attributes(&IDENTITY_ATTRIBUTES)
+        let v = IDENTITY_KEYS
+            .with(|keys| el.attributes_prepared(keys))
             .map_err(|e| backend_error(e, "reading an element"))?;
-        let raw_role = text(&v[0]).unwrap_or_default();
+        let raw_role = match text(&v[0]) {
+            Some(role) => role,
+            None => text(
+                &el.attribute("AXRole")
+                    .map_err(|e| backend_error(e, "reading the element's role"))?,
+            )
+            .unwrap_or_default(),
+        };
         let subrole = text(&v[1]);
         let role = normalize_ax_role(&raw_role, subrole.as_deref());
         let secure = role == "securetextfield";
@@ -456,6 +639,12 @@ impl Backend for MacBackend {
                 control_with_linked_title(&role)
                     .then(|| linked_title(el))
                     .flatten()
+            })
+            .or_else(|| {
+                subrole
+                    .as_deref()
+                    .and_then(title_button_name)
+                    .map(str::to_owned)
             });
         let mut states = States {
             checked: None,
@@ -489,14 +678,7 @@ impl Backend for MacBackend {
                         states.checked = Some(if b { Check::On } else { Check::Off });
                     }
                     Some(Scalar::Text(s)) if wants_text => value = Some(s),
-                    Some(Scalar::Number(n)) if wants_text => {
-                        value = Some(if n.fract() == 0.0 {
-                            format!("{}", n as i64)
-                        } else {
-                            n.to_string()
-                        });
-                    }
-                    Some(Scalar::Bool(b)) if wants_text => value = Some(b.to_string()),
+                    _ if wants_text => value = value::display(&cf),
                     _ => {}
                 }
             }
@@ -522,6 +704,9 @@ impl Backend for MacBackend {
         } else {
             Vec::new()
         };
+        if !opts.actions {
+            events::did_read(el);
+        }
         Ok(NodeInfo {
             role,
             name,
@@ -543,78 +728,86 @@ impl Backend for MacBackend {
         Ok(Children { items, total })
     }
 
+    fn event_cursor(&self, window: &AxElement) -> Option<u64> {
+        Some(events::cursor(window))
+    }
+
+    fn wait_for_event(&self, window: &AxElement, cursor: u64, limit: Duration) -> bool {
+        events::wait(window, cursor, limit)
+    }
+
     fn perform(&self, el: &AxElement, action: ActionKind<'_>) -> BackendResult<()> {
-        let name = match action {
-            ActionKind::Press => {
-                // Some elements accept `AXPress` without listing it and do nothing
-                // (web content in Chrome): only a listed action counts.
-                let available = el
-                    .action_names()
-                    .map_err(|e| backend_error(e, "reading actions"))?;
-                if !available.iter().any(|a| a == "AXPress") {
-                    return Err(BackendError::unsupported(format!(
-                        "AXPress is not supported by this element; available: {}",
-                        if available.is_empty() {
-                            "none".to_string()
-                        } else {
-                            available
-                                .iter()
-                                .map(|a| display_action(a))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        }
+        let available = el
+            .action_names()
+            .map_err(|e| backend_error(e, "reading actions"))?;
+        let name = action_name(action, &available)?;
+        action_safety::preflight(el, name, &available)?;
+        perform_action(el, name)
+    }
+
+    fn perform_with_menu(
+        &self,
+        el: &AxElement,
+        action: ActionKind<'_>,
+        expects_menu: bool,
+    ) -> BackendResult<()> {
+        if expects_menu {
+            return self.perform(el, action);
+        }
+        let available = el
+            .action_names()
+            .map_err(|e| backend_error(e, "reading actions"))?;
+        let name = action_name(action, &available)?;
+        if name == "AXPress" {
+            let attrs = action_safety::attributes(el)?;
+            let role = verified_nonsecure_role(el, &attrs[0], &attrs[1])?;
+            if !matches!(role.as_str(), "AXPopUpButton" | "AXMenuButton") {
+                action_safety::preflight_prepared(el, name, &available, &attrs, &role)?;
+                return perform_action(el, name);
+            }
+        } else if name != "AXShowMenu" {
+            action_safety::preflight(el, name, &available)?;
+            return perform_action(el, name);
+        }
+        let element = el
+            .element_attribute("AXWindow")
+            .map_err(|e| backend_error(e, "finding the popup window"))?
+            .ok_or_else(|| {
+                BackendError::unsupported(
+                    "the menu opener has no exact window; provide a menu path",
+                )
+            })?;
+        let pid = element
+            .pid()
+            .ok_or_else(|| BackendError::unsupported("the menu owner is unknown"))?;
+        let app = apps::app_info(pid, String::new())
+            .ok_or_else(|| BackendError::new(ErrorKind::Stale, "the menu owner closed"))?;
+        let window = WindowInfo {
+            element,
+            app,
+            title: String::new(),
+        };
+        background::in_key_window(&window, true, || {
+            self.perform(el, action)?;
+            let deadline = Instant::now() + Duration::from_millis(180);
+            loop {
+                let menus = self.open_menus(&window)?;
+                if !menus.is_empty() {
+                    let items = background::menu_titles(&menus);
+                    return Err(BackendError::failed(format!(
+                        "the action opened a menu; cancellation will be attempted; pass menu: [...] to choose from: {items}"
                     )));
                 }
-                "AXPress".to_string()
-            }
-            ActionKind::Named(wanted) => {
-                let available = el
-                    .action_names()
-                    .map_err(|e| backend_error(e, "reading actions"))?;
-                let want = display_action(wanted.trim());
-                available
-                    .iter()
-                    .find(|a| a.eq_ignore_ascii_case(wanted.trim()) || display_action(a) == want)
-                    .cloned()
-                    .ok_or_else(|| {
-                        BackendError::unsupported(format!(
-                            "no action '{wanted}'; available: {}",
-                            available
-                                .iter()
-                                .map(|a| display_action(a))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ))
-                    })?
-            }
-        };
-        el.perform(&name).map_err(|code| {
-            let mut e = backend_error(code, &format!("performing {name}"));
-            if e.kind == ErrorKind::Unsupported {
-                if let Ok(available) = el.action_names() {
-                    e.message = format!(
-                        "{name} is not supported by this element; available: {}",
-                        available
-                            .iter()
-                            .map(|a| display_action(a))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                if Instant::now() >= deadline {
+                    return Ok(());
                 }
+                std::thread::sleep(Duration::from_millis(12));
             }
-            e
         })
     }
 
     fn set_value(&self, el: &AxElement, value: &ValueArg) -> BackendResult<()> {
-        require_nonsecure(el)?;
-        let cf = match value {
-            ValueArg::Text(s) => CFString::new(s).as_CFType(),
-            ValueArg::Number(n) => number_to_cf(*n),
-            ValueArg::Bool(b) => CFNumber::from(i32::from(*b)).as_CFType(),
-        };
-        el.set_attribute("AXValue", &cf)
-            .map_err(|e| backend_error(e, "setting the value"))
+        value::set(el, value)
     }
 
     fn insert_text(&self, el: &AxElement, text_to_insert: &str, at: InsertAt) -> BackendResult<()> {
@@ -656,6 +849,25 @@ impl Backend for MacBackend {
             .map_err(|e| backend_error(e, "focusing the element"))
     }
 
+    fn focused_text_length(&self, el: &AxElement) -> BackendResult<Option<usize>> {
+        let attrs = el
+            .attributes(&["AXRole", "AXSubrole", "AXFocused", "AXNumberOfCharacters"])
+            .map_err(|e| backend_error(e, "reading the focused editor length"))?;
+        if flag(&attrs[2]) != Some(true)
+            || verified_nonsecure_role(el, &attrs[0], &attrs[1])? != "AXTextArea"
+        {
+            return Ok(None);
+        }
+        Ok(match attrs[3].as_ref().and_then(scalar) {
+            Some(Scalar::Number(n)) if n >= 0.0 && n.fract() == 0.0 => Some(n as usize),
+            _ => None,
+        })
+    }
+
+    fn text_unit(&self, _el: &AxElement) -> TextUnit {
+        TextUnit::Utf16
+    }
+
     fn full_text(&self, el: &AxElement) -> BackendResult<String> {
         require_nonsecure(el)?;
         let value = el
@@ -671,7 +883,16 @@ impl Backend for MacBackend {
         let (start, length) = utf16_range(text, range).ok_or_else(|| {
             BackendError::failed("the selection range does not fall on text boundaries")
         })?;
-        set_range(el, start, length)
+        set_range(el, start, length)?;
+        let actual = el
+            .attribute("AXSelectedTextRange")
+            .map_err(|e| backend_error(e, "reading selection after the write"))?;
+        if actual.as_ref().and_then(ax::value_range) != Some((start, length)) {
+            return Err(BackendError::failed(
+                "the selection was sent but did not read back",
+            ));
+        }
+        Ok(())
     }
 
     fn parent(&self, el: &AxElement) -> BackendResult<Option<AxElement>> {
@@ -753,14 +974,54 @@ impl Backend for MacBackend {
         let hit = application(&window.app)
             .element_at(x, y)
             .map_err(|e| backend_error(e, "finding an element at the point"))?;
-        allowed_element(window, hit)
+        checked_window_element(window, hit)
+    }
+
+    fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<AxElement>> {
+        let hit = AxElement::system_wide()
+            .element_at(x, y)
+            .map_err(|e| backend_error(e, "finding an element at the point"))?;
+        let Some(hit) = hit else { return Ok(None) };
+        let app = hit
+            .pid()
+            .and_then(|pid| apps::app_info(pid, String::new()))
+            .ok_or_else(|| BackendError::failed("cannot identify the app under the pointer"))?;
+        if crate::safety::forbidden_reason(&app).is_some() {
+            return Err(BackendError::new(
+                ErrorKind::Permission,
+                crate::safety::FORBIDDEN_REASON,
+            ));
+        }
+        Ok(self.read(&hit, ReadOpts::IDENTITY)?.secure.then_some(hit))
     }
 
     fn focused_element(&self, window: &WindowInfo<AxElement>) -> BackendResult<Option<AxElement>> {
         let focused = application(&window.app)
             .element_attribute("AXFocusedUIElement")
             .map_err(|e| backend_error(e, "reading the focused element"))?;
-        allowed_element(window, focused)
+        checked_window_element(window, focused)
+    }
+
+    fn keyboard_window(&self) -> BackendResult<Option<WindowInfo<AxElement>>> {
+        let pid = background::keyboard_pid()
+            .or_else(input::frontmost_pid)
+            .ok_or_else(|| BackendError::failed("cannot identify the app with keyboard focus"))?;
+        let app = apps::app_info(pid, String::new())
+            .ok_or_else(|| BackendError::failed("cannot identify the app with keyboard focus"))?;
+        if crate::safety::forbidden_reason(&app).is_some() {
+            return Err(BackendError::new(
+                ErrorKind::Permission,
+                crate::safety::FORBIDDEN_REASON,
+            ));
+        }
+        let window = application(&app)
+            .element_attribute("AXFocusedWindow")
+            .map_err(|e| backend_error(e, "reading the focused window"))?;
+        Ok(window.map(|element| WindowInfo {
+            element,
+            app,
+            title: String::new(),
+        }))
     }
 
     fn menu_bar(&self, window: &WindowInfo<AxElement>) -> BackendResult<Option<AxElement>> {
@@ -769,12 +1030,119 @@ impl Backend for MacBackend {
             .map_err(|e| backend_error(e, "reading the menu bar"))
     }
 
+    fn with_menu_window<T>(
+        &self,
+        window: &WindowInfo<AxElement>,
+        work: impl FnOnce() -> BackendResult<T>,
+    ) -> BackendResult<T> {
+        if flag(
+            &window
+                .element
+                .attribute("AXMinimized")
+                .map_err(|e| backend_error(e, "reading window state"))?,
+        ) == Some(true)
+        {
+            return Err(BackendError::unsupported(
+                "menus of minimized windows cannot be read or operated; restore the exact window first",
+            ));
+        }
+        let pid = window.app.pid;
+        if background::native_front_pid() == Some(pid)
+            && background::keyboard_pid().is_none_or(|owner| owner == pid)
+            && remote_screen::RemoteScreen::for_app(&window.app)
+                == remote_screen::RemoteScreen::None
+            && window
+                .element
+                .window_number()
+                .is_some_and(apps::window_on_screen)
+        {
+            let app = application(&window.app);
+            let roots = app
+                .attributes(&["AXFocusedWindow", "AXFocusedUIElement"])
+                .ok();
+            let key = roots
+                .as_ref()
+                .and_then(|v| v[0].as_ref())
+                .and_then(AxElement::from_cf);
+            if key
+                .as_ref()
+                .is_some_and(|key| same_window(key, &window.element))
+            {
+                if synth::secure_input_enabled() {
+                    return Err(BackendError::failed(takeover::secure_input_error().message));
+                }
+                let focus = roots
+                    .as_ref()
+                    .and_then(|v| v[1].as_ref())
+                    .and_then(AxElement::from_cf);
+                if let Some(focus) = focus {
+                    takeover::check_focus(&focus)
+                } else {
+                    // The batch API collapses unset attributes and AX errors.
+                    takeover::check_focused_element(&app)
+                }
+                .map_err(|e| BackendError::failed(e.message))?;
+                if background::native_front_pid() == Some(pid)
+                    && background::keyboard_pid().is_none_or(|owner| owner == pid)
+                {
+                    return work();
+                }
+            }
+        }
+        background::in_key_window(window, false, work)
+    }
+
+    fn menu_shortcut(&self, item: &AxElement) -> Option<String> {
+        let fields = item
+            .attributes(&[
+                "AXMenuItemCmdChar",
+                "AXMenuItemCmdModifiers",
+                "AXMenuItemCmdGlyph",
+            ])
+            .ok()?;
+        let key =
+            non_empty(text(&fields[0])).or_else(|| match fields[2].as_ref().and_then(scalar) {
+                Some(Scalar::Number(n)) => Some(
+                    match n as u32 {
+                        0x02 => "Tab",
+                        0x03 => "⇤",
+                        0x04 => "⏎",
+                        0x05 => "⌥⏎",
+                        0x07 => "⌤",
+                        0x09 => "␣",
+                        0x0a => "⌦",
+                        0x0b => "Esc",
+                        0x17 => "⌫",
+                        0x1b => "←",
+                        0x1c => "→",
+                        0x1d => "↑",
+                        0x1e => "↓",
+                        _ => return None,
+                    }
+                    .into(),
+                ),
+                _ => None,
+            })?;
+        let mods = match fields[1].as_ref().and_then(scalar) {
+            Some(Scalar::Number(n)) => n as u32,
+            _ => 0,
+        };
+        let mut shortcut = String::new();
+        for (bit, name) in [(4, "⌃"), (2, "⌥"), (1, "⇧"), (8, "⌘")] {
+            if (mods & bit != 0) != (bit == 8) {
+                shortcut.push_str(name);
+            }
+        }
+        shortcut.push_str(&key.to_uppercase());
+        Some(shortcut)
+    }
+
     fn open_menus(&self, window: &WindowInfo<AxElement>) -> BackendResult<Vec<AxElement>> {
         let app = application(&window.app);
         let focused = app.element_attribute("AXFocusedUIElement").ok().flatten();
         let mut queue = VecDeque::from([(app, 0), (window.element.clone(), 0)]);
         queue.extend(focused.into_iter().map(|focused| (focused, 0)));
-        let mut result = Vec::new();
+        let mut result = tracked_menus(window.app.pid);
         let mut seen = HashSet::new();
         for _ in 0..256 {
             let Some((el, depth)) = queue.pop_front() else {
@@ -840,47 +1208,105 @@ impl Backend for MacBackend {
         capture::displays()
     }
 
+    fn window_minimized(&self, window: &WindowInfo<AxElement>) -> bool {
+        window
+            .element
+            .attribute("AXMinimized")
+            .is_ok_and(|value| flag(&value) == Some(true))
+    }
+
     fn window_states(&self, windows: &[&WindowInfo<AxElement>]) -> Vec<WindowState> {
-        let focused = if windows.is_empty() {
-            None
-        } else {
-            AxElement::system_wide()
-                .element_attribute("AXFocusedApplication")
-                .ok()
-                .flatten()
-                .and_then(|app| app.element_attribute("AXFocusedWindow").ok().flatten())
-                .and_then(|window| Some((window.pid()?, window.window_number(), window)))
-        };
-        windows
-            .iter()
-            .map(|window| {
-                let attrs = window
-                    .element
-                    .attributes(&["AXPosition", "AXSize", "AXMinimized"])
-                    .ok();
-                WindowState {
-                    frame: attrs
-                        .as_deref()
-                        .and_then(ax::frame_from_attributes)
-                        .map(|(x, y, width, height)| Rect::new(x, y, width, height)),
-                    focused: focused.as_ref().is_some_and(|(pid, number, el)| {
-                        *pid == window.app.pid
-                            && (&window.element == el
-                                || number
-                                    .is_some_and(|id| window.element.window_number() == Some(id)))
-                    }),
-                    minimized: attrs.as_ref().is_some_and(|v| flag(&v[2]) == Some(true)),
-                }
+        // A filtered listing or screenshot of a background window does not
+        // need to ask the unrelated front app for its key window.
+        let server_frames: HashMap<_, _> = (windows.len() > 1)
+            .then(background::onscreen_windows)
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter(|window| window.layer == 0 && window.rect.is_usable())
+            .map(|window| ((window.pid, window.number), window.rect))
+            .collect();
+        let focused = (!windows.is_empty())
+            .then(input::frontmost_pid)
+            .flatten()
+            .filter(|pid| windows.iter().any(|window| window.app.pid == *pid))
+            .and_then(|pid| {
+                AxElement::application(pid)
+                    .element_attribute("AXFocusedWindow")
+                    .ok()
+                    .flatten()
             })
-            .collect()
+            .and_then(|window| Some((window.pid()?, window.window_number(), window)));
+        ordered_queries(windows, 8, |window| {
+            let pid = window.app.pid;
+            let same_app = focused.as_ref().filter(|(p, _, _)| *p == pid);
+            let number = (!server_frames.is_empty() || same_app.is_some())
+                .then(|| window.element.window_number())
+                .flatten();
+            let focused = same_app.is_some_and(|(_, id, el)| {
+                &window.element == el || number.is_some_and(|number| *id == Some(number))
+            });
+            if let Some(frame) = number.and_then(|id| server_frames.get(&(pid, id)).copied()) {
+                return WindowState {
+                    frame: Some(frame),
+                    focused,
+                    minimized: false,
+                };
+            }
+            let attrs = window
+                .element
+                .attributes(&["AXPosition", "AXSize", "AXMinimized"])
+                .ok();
+            WindowState {
+                frame: attrs
+                    .as_deref()
+                    .and_then(ax::frame_from_attributes)
+                    .map(|(x, y, width, height)| Rect::new(x, y, width, height)),
+                focused,
+                minimized: attrs.as_ref().is_some_and(|v| flag(&v[2]) == Some(true)),
+            }
+        })
+    }
+
+    fn bring_here(&self, window: &WindowInfo<AxElement>) -> BackendResult<()> {
+        spaces::bring_here(window)
     }
 
     fn capture(&self, request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture> {
         capture::capture(request)
     }
 
+    fn capture_stream<'a>(
+        &'a self,
+        request: CaptureRequest<'a, AxElement>,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> BackendResult<crate::backend::CaptureStream<'a>> {
+        stream::open(request, cancelled)
+    }
+
+    fn frames_support(&self) -> Result<(), String> {
+        capture::support()
+    }
+
+    fn audio_support(&self) -> BackendResult<()> {
+        audio::support()
+    }
+
+    fn record_audio(
+        &self,
+        frames: u32,
+        output: &mut dyn std::io::Write,
+        cancelled: &dyn Fn() -> bool,
+    ) -> BackendResult<()> {
+        audio::record(frames, output, cancelled)
+    }
+
     fn installed_apps(&self) -> BackendResult<Vec<InstalledApp>> {
         launch::installed_apps()
+    }
+
+    fn installed_app_at_path(&self, path: &str) -> BackendResult<Option<InstalledApp>> {
+        Ok(launch::installed_app_at_path(path))
     }
 
     fn open(&self, request: &OpenRequest) -> BackendResult<Opened> {
@@ -896,6 +1322,36 @@ impl Backend for MacBackend {
 
     fn clipboard_write(&self, text: &str) -> BackendResult<()> {
         clipboard::write(text)
+    }
+
+    fn clipboard_read_html(&self) -> BackendResult<Option<String>> {
+        clipboard::read_html()
+    }
+
+    fn clipboard_write_rich(&self, text: &str, html: &str) -> BackendResult<()> {
+        clipboard::write_rich(text, html)
+    }
+
+    fn display_asleep(&self) -> Option<bool> {
+        power::display_asleep()
+    }
+
+    fn operation_state_notes(&self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if capture::screen_locked() == Some(true) {
+            notes.push("screen locked");
+        }
+        if power::display_asleep() == Some(true) {
+            notes.push("display asleep");
+        }
+        if synth::secure_input_enabled() {
+            notes.push("secure input active");
+        }
+        notes
+    }
+
+    fn operation_power_hold(&self) -> Option<Box<dyn Send>> {
+        power::DisplayHold::acquire().map(|hold| Box::new(hold) as Box<dyn Send>)
     }
 
     fn capabilities(&self) -> Capabilities {

@@ -20,12 +20,14 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wl-clipboard-rs",
  "x11rb",
+ "x11rb-protocol",
  "zbus",
 ]
 

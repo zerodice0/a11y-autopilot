@@ -37,11 +37,7 @@ fn installed(url: &NSURL, running: Option<&NSRunningApplication>) -> Option<Inst
         .or_else(|| bundle.as_ref()?.bundleIdentifier())?
         .to_string();
     let file_name = Path::new(&path).file_stem()?.to_string_lossy();
-    let localized = NSFileManager::defaultManager().displayNameAtPath(&NSString::from_str(&path));
-    let localized = localized.to_string();
-    let localized = localized.strip_suffix(".app").unwrap_or(&localized);
-    let mut aliases = Vec::new();
-    aliases.push(file_name.into_owned());
+    let mut aliases = vec![file_name.into_owned()];
     if let Some(bundle) = &bundle {
         aliases.extend(
             ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"]
@@ -58,7 +54,7 @@ fn installed(url: &NSURL, running: Option<&NSRunningApplication>) -> Option<Inst
                 .and_then(|bundle| bundle_text(bundle, "CFBundleDisplayName"))
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| localized.to_string());
+        .unwrap_or_else(|| aliases[0].clone());
     aliases.retain(|alias| alias != &name);
     aliases.sort_unstable();
     aliases.dedup();
@@ -122,6 +118,15 @@ pub fn installed_apps() -> BackendResult<Vec<InstalledApp>> {
         }
         apps.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         Ok(apps)
+    })
+}
+
+pub(super) fn installed_app_at_path(path: &str) -> Option<InstalledApp> {
+    autoreleasepool(|_| {
+        let url = path_url(path);
+        let mut result = None;
+        add_if_installed(&url, None, &mut |app| result = Some(app));
+        result
     })
 }
 

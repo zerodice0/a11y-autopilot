@@ -54,12 +54,12 @@ impl<B: Backend> Engine<B> {
         roots: &[B::Element],
         path: &[String],
     ) -> Result<Vec<MenuEntry<B::Element>>, FrameError> {
-        let level = self.root_level(roots)?;
+        let level = self.root_level(roots, true)?;
         let (level, mut prefix) = if path.is_empty() {
             (level, Vec::new())
         } else {
-            let (item, actual, _) = self.menu_path(level, path)?;
-            (self.item_level(&item)?.0, actual)
+            let (item, actual, _) = self.menu_path(level, path, true)?;
+            (self.item_level(&item, true)?.0, actual)
         };
         let mut pending: Vec<_> = level
             .into_iter()
@@ -72,7 +72,7 @@ impl<B: Backend> Engine<B> {
             if !visited.insert(item.entry.element.clone()) {
                 continue;
             }
-            let (children, submenu) = self.item_level(&item)?;
+            let (children, submenu) = self.item_level(&item, true)?;
             prefix.truncate(depth);
             prefix.push(item.label);
             if !path.is_empty() {
@@ -95,9 +95,9 @@ impl<B: Backend> Engine<B> {
         roots: &[B::Element],
         path: &[String],
     ) -> Result<B::Element, FrameError> {
-        let level = self.root_level(roots)?;
-        let (item, actual, siblings) = self.menu_path(level, path)?;
-        if item.entry.has_submenu || self.item_level(&item)?.1 {
+        let level = self.root_level(roots, false)?;
+        let (item, actual, siblings) = self.menu_path(level, path, false)?;
+        if item.entry.has_submenu || self.item_level(&item, false)?.1 {
             return Err((
                 "not_a_command",
                 format!(
@@ -109,21 +109,30 @@ impl<B: Backend> Engine<B> {
         Ok(item.entry.element)
     }
 
-    fn root_level(&self, roots: &[B::Element]) -> Result<Vec<Item<B::Element>>, FrameError> {
+    fn root_level(
+        &self,
+        roots: &[B::Element],
+        checked: bool,
+    ) -> Result<Vec<Item<B::Element>>, FrameError> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for root in roots {
-            self.read_level(root, false, &mut seen, &mut out)?;
+            self.read_level(root, false, checked, &mut seen, &mut out)?;
         }
         Ok(out)
     }
 
-    fn item_level(&self, item: &Item<B::Element>) -> Result<Level<B::Element>, FrameError> {
+    fn item_level(
+        &self,
+        item: &Item<B::Element>,
+        checked: bool,
+    ) -> Result<Level<B::Element>, FrameError> {
         let mut out = Vec::new();
         let unwrap_menu = matches!(item.role.as_str(), "menuitem" | "menubaritem");
         let wrapper = self.read_level(
             &item.entry.element,
             unwrap_menu,
+            checked,
             &mut HashSet::new(),
             &mut out,
         )?;
@@ -135,6 +144,7 @@ impl<B: Backend> Engine<B> {
         &self,
         root: &B::Element,
         unwrap_menu: bool,
+        checked: bool,
         seen: &mut HashSet<B::Element>,
         out: &mut Vec<Item<B::Element>>,
     ) -> Result<bool, FrameError> {
@@ -149,7 +159,7 @@ impl<B: Backend> Engine<B> {
             return Err(("backend_error", format!("the menu has more than {MAX_LEVEL_NODES} elements at one level; use a more specific menu or accessibility target")));
         }
         let opts = ReadOpts {
-            checked: true,
+            checked,
             ..ReadOpts::IDENTITY
         };
         let reads: Vec<_> = children.items.into_iter().map(|e| (e, opts)).collect();
@@ -168,7 +178,7 @@ impl<B: Backend> Engine<B> {
             {
                 found_menu |= role == "menu";
                 found_menu |=
-                    self.read_level(&element, unwrap_menu && role != "menu", seen, out)?;
+                    self.read_level(&element, unwrap_menu && role != "menu", checked, seen, out)?;
             } else if !label.trim().is_empty()
                 && matches!(role.as_str(), "menu" | "menuitem" | "menubaritem")
                 && seen.insert(element.clone())
@@ -189,6 +199,7 @@ impl<B: Backend> Engine<B> {
         &self,
         mut level: Vec<Item<B::Element>>,
         path: &[String],
+        checked: bool,
     ) -> Result<PathEnd<B::Element>, FrameError> {
         let mut actual = Vec::with_capacity(path.len());
         for (i, label) in path.iter().enumerate() {
@@ -224,7 +235,7 @@ impl<B: Backend> Engine<B> {
             if let Some(siblings) = siblings {
                 return Ok((item, actual, siblings));
             }
-            level = self.item_level(&item)?.0;
+            level = self.item_level(&item, checked)?.0;
         }
         Err((
             "not_found",
@@ -261,6 +272,11 @@ fn normalized_label(label: &str) -> &str {
 }
 
 fn match_label<E>(level: &[Item<E>], label: &str) -> Result<usize, &'static str> {
+    let labels: Vec<_> = level.iter().map(|item| item.label.as_str()).collect();
+    match_menu_label(&labels, label)
+}
+
+pub(crate) fn match_menu_label(level: &[&str], label: &str) -> Result<usize, &'static str> {
     fn unique(mut matches: impl Iterator<Item = usize>) -> Result<Option<usize>, &'static str> {
         let first = matches.next();
         if matches.next().is_some() {
@@ -270,12 +286,7 @@ fn match_label<E>(level: &[Item<E>], label: &str) -> Result<usize, &'static str>
         }
     }
     let label = normalized_label(label);
-    let labels = || {
-        level
-            .iter()
-            .map(|item| normalized_label(&item.label))
-            .enumerate()
-    };
+    let labels = || level.iter().map(|item| normalized_label(item)).enumerate();
     if let Some(index) = unique(labels().filter_map(|(i, s)| (s == label).then_some(i)))? {
         return Ok(index);
     }

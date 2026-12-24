@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_callback;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
@@ -23,10 +24,50 @@ pub fn roundtrip<S: Dispatch<wl_callback::WlCallback, Sync> + 'static>(
     queue: &mut EventQueue<S>,
     state: &mut S,
 ) -> Result<(), String> {
+    roundtrip_before(conn, queue, state, Instant::now() + Duration::from_secs(2))
+}
+
+pub fn roundtrip_before<S: Dispatch<wl_callback::WlCallback, Sync> + 'static>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    deadline: Instant,
+) -> Result<(), String> {
+    roundtrip_impl(conn, queue, state, deadline, None)
+}
+
+pub fn roundtrip_checked<S: Dispatch<wl_callback::WlCallback, Sync> + 'static>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    roundtrip_impl(
+        conn,
+        queue,
+        state,
+        Instant::now() + Duration::from_secs(2),
+        Some(cancelled),
+    )
+}
+
+fn roundtrip_impl<S: Dispatch<wl_callback::WlCallback, Sync> + 'static>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    deadline: Instant,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
     let signal = Sync::default();
     let qh: QueueHandle<S> = queue.handle();
     conn.display().sync(&qh, signal.clone());
-    until(queue, state, |_| signal.0.load(Ordering::Relaxed))
+    require_event(dispatch(
+        queue,
+        state,
+        |_| signal.0.load(Ordering::Relaxed),
+        deadline,
+        cancelled,
+    )?)
 }
 
 pub fn until<S>(
@@ -34,16 +75,44 @@ pub fn until<S>(
     state: &mut S,
     done: impl Fn(&S) -> bool,
 ) -> Result<(), String> {
-    queue
-        .flush()
-        .map_err(|e| format!("cannot send Wayland messages: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    require_event(dispatch(
+        queue,
+        state,
+        done,
+        Instant::now() + Duration::from_secs(2),
+        None,
+    )?)
+}
+
+fn require_event(done: bool) -> Result<(), String> {
+    if done {
+        Ok(())
+    } else {
+        Err("the Wayland compositor did not answer in time".into())
+    }
+}
+
+pub fn dispatch<S>(
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    done: impl Fn(&S) -> bool,
+    deadline: Instant,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<bool, String> {
     loop {
+        if cancelled.is_some_and(|check| check()) {
+            return Err("capture was cancelled".into());
+        }
         queue
             .dispatch_pending(state)
             .map_err(|e| format!("invalid Wayland response: {e}"))?;
+        // Dispatch handlers may queue requests needed to produce the next
+        // event (e.g. a configured surface attaches its first frame).
+        queue
+            .flush()
+            .map_err(|e| format!("cannot send Wayland messages: {e}"))?;
         if done(state) {
-            return Ok(());
+            return Ok(true);
         }
         let Some(read) = queue.prepare_read() else {
             continue;
@@ -54,11 +123,14 @@ pub fn until<S>(
             revents: 0,
         };
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err("the Wayland compositor did not answer in time".into());
-        }
+        let wait = left.as_millis().max(u128::from(!left.is_zero()));
+        let wait = if cancelled.is_some() {
+            wait.min(10)
+        } else {
+            wait
+        };
         // SAFETY: fds contains a valid live descriptor and poll writes only one pollfd.
-        let ready = unsafe { libc::poll(&mut fds, 1, left.as_millis().max(1) as libc::c_int) };
+        let ready = unsafe { libc::poll(&mut fds, 1, wait as libc::c_int) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -67,10 +139,22 @@ pub fn until<S>(
             return Err(format!("waiting for Wayland failed: {error}"));
         }
         if ready == 0 {
-            return Err("the Wayland compositor did not answer in time".into());
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            continue;
         }
-        read.read()
-            .map_err(|e| format!("cannot read the Wayland compositor response: {e}"))?;
+        match read.read() {
+            Ok(_) => (),
+            // A nonblocking read can drain a partial message batch without yet
+            // completing a Wayland event. Keep the same bounded deadline.
+            Err(WaylandError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(format!("cannot read the Wayland compositor response: {e}")),
+        }
     }
 }
 

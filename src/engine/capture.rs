@@ -2,6 +2,7 @@
 
 use super::find::WindowFilter;
 use super::frames::{format_frame, Frame, FrameError, FrameTable, FrameTarget};
+use super::refs::format_window_id;
 use super::{Engine, Screenshot, ToolError, DEFAULT_IMAGE_SIZE};
 use crate::backend::{Backend, CaptureRequest, CaptureTarget, DisplayInfo, Rect, WindowInfo};
 
@@ -76,7 +77,7 @@ impl<B: Backend> Engine<B> {
             CaptureTarget::Window(win),
             FrameTarget::Window(id),
             frame,
-            format!("window w{id} {:?}", win.title),
+            format!("window {} {:?}", format_window_id(id), win.title),
             region,
             max_size,
         )
@@ -152,11 +153,17 @@ impl<B: Backend> Engine<B> {
                     .map_err(|(reason, detail)| ToolError::new(reason, detail))
             })
             .transpose()?;
-        let shot = self.backend.capture(&CaptureRequest {
-            target,
-            region: screen_rect,
-            max_size,
-        })?;
+        let shot = {
+            let _hidden = self
+                .overlay
+                .hide()
+                .map_err(|e| ToolError::new("overlay_unavailable", e))?;
+            self.backend.capture(&CaptureRequest {
+                target,
+                region: screen_rect,
+                max_size,
+            })?
+        };
         let pixels = shot.pixels.fit(max_size.0, max_size.1);
         let png = pixels
             .to_png()

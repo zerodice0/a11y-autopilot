@@ -4,11 +4,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use wayland_client::protocol::{wl_callback, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2 as imm, zwp_input_method_v2 as im,
+};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1 as vkm, zwp_virtual_keyboard_v1 as vk,
 };
@@ -224,6 +227,7 @@ fn toplevels(windows: Vec<TopLevel>) -> impl Iterator<Item = (bool, Window)> {
                 minimized: w.minimized,
                 on_desktop: w.visible,
                 stack,
+                xwayland: false,
                 parent: w.parent,
                 output: w.output,
                 toplevel: true,
@@ -291,6 +295,7 @@ pub fn snapshot() -> Result<Snapshot, String> {
                 "top" => TOP,
                 _ => OVERLAY,
             },
+            xwayland: false,
             parent: String::new(),
             output: String::new(),
             toplevel: false,
@@ -324,6 +329,8 @@ struct Globals {
     keyboard: Option<vkm::ZwpVirtualKeyboardManagerV1>,
     pointer: Option<vpm::ZwlrVirtualPointerManagerV1>,
     seat: Option<wl_seat::WlSeat>,
+    input_method: Option<imm::ZwpInputMethodManagerV2>,
+    input_method_unavailable: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
@@ -348,6 +355,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
                 "zwlr_virtual_pointer_manager_v1" => {
                     state.pointer = Some(registry.bind(name, version.min(2), qh, ()))
                 }
+                "zwp_input_method_manager_v2" => {
+                    state.input_method = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, 1, qh, ()))
                 }
@@ -370,6 +380,22 @@ impl Dispatch<wl_callback::WlCallback, Sync> for Globals {
     }
 }
 
+impl Dispatch<im::ZwpInputMethodV2, ()> for Globals {
+    fn event(
+        state: &mut Self,
+        _: &im::ZwpInputMethodV2,
+        event: im::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, im::Event::Unavailable) {
+            state.input_method_unavailable = true;
+        }
+    }
+}
+
+delegate_noop!(Globals: ignore imm::ZwpInputMethodManagerV2);
 delegate_noop!(Globals: ignore wl_seat::WlSeat);
 delegate_noop!(Globals: ignore vkm::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(Globals: ignore vk::ZwpVirtualKeyboardV1);
@@ -395,6 +421,10 @@ pub fn support() -> Result<(), String> {
     Ok(())
 }
 
+// Evdev's I248–I255 slots are unused by the physical shortcuts we expose.
+pub(super) const TEXT_SLOTS: usize = 8;
+const TEXT_FIRST: i32 = 240;
+
 pub struct Input {
     conn: Connection,
     queue: EventQueue<Globals>,
@@ -402,33 +432,29 @@ pub struct Input {
     keyboard: vk::ZwpVirtualKeyboardV1,
     pointer: vp::ZwlrVirtualPointerV1,
     modifiers: u32,
-    symbol: Option<i32>,
+    text_symbols: [char; TEXT_SLOTS],
+    text_symbol_count: usize,
     width: u32,
     height: u32,
     x: f64,
     y: f64,
-    pub bounds: Vec<Rect>,
+    pub displays: Vec<DisplayInfo>,
 }
 
 impl Input {
     pub fn start() -> Result<Self, String> {
-        let bounds: Vec<_> = displays()?
-            .into_iter()
-            .map(|display| display.bounds)
-            .collect();
-        let left = bounds
-            .iter()
+        let displays = displays()?;
+        let bounds = || displays.iter().map(|display| display.bounds);
+        let left = bounds()
             .map(|b| b.x)
             .reduce(f64::min)
             .ok_or("Umbriel has no enabled display")?;
-        let top = bounds.iter().map(|b| b.y).reduce(f64::min).unwrap_or(0.0);
-        let right = bounds
-            .iter()
+        let top = bounds().map(|b| b.y).reduce(f64::min).unwrap_or(0.0);
+        let right = bounds()
             .map(|b| b.x + b.width)
             .reduce(f64::max)
             .unwrap_or(left);
-        let bottom = bounds
-            .iter()
+        let bottom = bounds()
             .map(|b| b.y + b.height)
             .reduce(f64::max)
             .unwrap_or(top);
@@ -452,19 +478,37 @@ impl Input {
             keyboard,
             pointer,
             modifiers: 0,
-            symbol: None,
+            text_symbols: ['\0'; TEXT_SLOTS],
+            text_symbol_count: 0,
             x: left,
             y: top,
             width: (right - left) as u32,
             height: (bottom - top) as u32,
-            bounds,
+            displays,
         };
-        input.upload_keymap(None)?;
+        input.upload_keymap(&[])?;
         Ok(input)
     }
 
     fn sync(&mut self) -> Result<(), String> {
         super::wire::roundtrip(&self.conn, &mut self.queue, &mut self.globals)
+    }
+
+    pub(super) fn input_method_may_grab(&mut self) -> bool {
+        let (Some(manager), Some(seat)) = (&self.globals.input_method, &self.globals.seat) else {
+            return false;
+        };
+        // A second method is rejected immediately and cannot affect the
+        // incumbent. On an empty seat, release the object without grabbing
+        // the keyboard, committing text, or using any text context events.
+        self.globals.input_method_unavailable = false;
+        let probe = manager.get_input_method(seat, &self.queue.handle(), ());
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let result =
+            wire::roundtrip_before(&self.conn, &mut self.queue, &mut self.globals, deadline);
+        probe.destroy();
+        let flushed = self.queue.flush().is_ok();
+        result.is_err() || !flushed || self.globals.input_method_unavailable
     }
 
     fn timestamp(&self) -> u32 {
@@ -477,16 +521,24 @@ impl Input {
         (time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000) as u32
     }
 
-    fn upload_keymap(&mut self, symbol: Option<i32>) -> Result<(), String> {
-        let override_key = symbol
-            .map(|s| format!("replace key <I248> {{ [ U{:04X} ] }};", s & 0x00ff_ffff))
-            .unwrap_or_default();
+    fn upload_keymap(&mut self, symbols: &[char]) -> Result<(), String> {
+        use std::fmt::Write as _;
+        let mut override_keys = String::new();
+        for (i, &symbol) in symbols.iter().enumerate() {
+            write!(
+                override_keys,
+                "replace key <I{}> {{ [ U{:04X} ] }};",
+                TEXT_FIRST + 8 + i as i32,
+                u32::from(symbol)
+            )
+            .expect("writing to a String");
+        }
         let mut keymap = format!(
             r#"xkb_keymap {{
             xkb_keycodes {{ include "evdev+aliases(qwerty)" }};
             xkb_types {{ include "complete" }};
             xkb_compatibility {{ include "complete" }};
-            xkb_symbols {{ include "pc+us+inet(evdev)" {override_key} }};
+            xkb_symbols {{ include "pc+us+inet(evdev)" {override_keys} }};
         }};"#
         );
         keymap.push('\0');
@@ -495,11 +547,12 @@ impl Input {
             .map_err(|e| format!("cannot write the virtual keyboard keymap: {e}"))?;
         self.keyboard.keymap(1, file.as_fd(), keymap.len() as u32);
         self.sync()?;
-        self.symbol = symbol;
+        self.text_symbols[..symbols.len()].copy_from_slice(symbols);
+        self.text_symbol_count = symbols.len();
         Ok(())
     }
 
-    pub fn keycode(&mut self, code: i32, down: bool) -> Result<(), String> {
+    fn queue_keycode(&mut self, code: i32, down: bool) {
         self.keyboard
             .key(self.timestamp(), code as u32, u32::from(down));
         let modifier = match code {
@@ -517,14 +570,43 @@ impl Input {
             }
             self.keyboard.modifiers(self.modifiers, 0, 0, 0);
         }
+    }
+
+    pub fn keycode(&mut self, code: i32, down: bool) -> Result<(), String> {
+        self.queue_keycode(code, down);
         self.sync()
     }
 
-    pub fn keysym(&mut self, symbol: i32, down: bool) -> Result<(), String> {
-        if down && self.symbol != Some(symbol) {
-            self.upload_keymap(Some(symbol))?;
+    pub(super) fn text_map(&mut self, symbols: &[char]) -> Result<(), String> {
+        if !symbols.is_empty() && self.text_symbols[..self.text_symbol_count] != *symbols {
+            self.upload_keymap(symbols)?;
         }
-        self.keycode(240, down) // <I248> is XKB code 248, evdev code 240.
+        Ok(())
+    }
+
+    pub(super) fn tap_text(&mut self, key: Result<(i32, bool), char>) -> Result<(), String> {
+        let (code, shifted) = match key {
+            Ok(physical) => physical,
+            Err(symbol) => (
+                TEXT_FIRST
+                    + self.text_symbols[..self.text_symbol_count]
+                        .iter()
+                        .position(|&c| c == symbol)
+                        .ok_or("the character is absent from the Umbriel text keymap")?
+                        as i32,
+                false,
+            ),
+        };
+        if shifted {
+            self.queue_keycode(42, true);
+        }
+        self.queue_keycode(code, true);
+        self.queue_keycode(code, false);
+        if shifted {
+            self.queue_keycode(42, false);
+        }
+        // Both transitions are queued before the server processes the barrier.
+        self.sync()
     }
 
     pub fn motion(&mut self, x: f64, y: f64) -> Result<(), String> {

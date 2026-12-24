@@ -128,7 +128,7 @@ impl<'a> Args<'a> {
                 parse_frame(s).ok_or_else(|| {
                     self.error(
                         "frame",
-                        "expected a frame id like f3 from desktop_screenshot",
+                        "expected a frame id for this desktop from desktop_screenshot",
                     )
                 })
             })

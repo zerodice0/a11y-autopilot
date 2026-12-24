@@ -20,7 +20,11 @@ use std::process::ExitCode;
 
 mod browser;
 #[cfg(target_os = "linux")]
+pub(crate) mod java;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::private_portal_entry;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -42,11 +46,21 @@ pub fn run(command: Command, allow_input: bool) -> ExitCode {
     // the exit status of `status` stays about the desktop permissions. `install` and
     // `uninstall` do fail when they cannot do their part of the work.
     let relay_ok = relay || command == Command::Status;
-    if desktop == ExitCode::SUCCESS && relay_ok {
+    #[cfg(target_os = "linux")]
+    let java_ok = command == Command::Install || java::run(command, false) == ExitCode::SUCCESS;
+    #[cfg(not(target_os = "linux"))]
+    let java_ok = true;
+    if desktop == ExitCode::SUCCESS && relay_ok && java_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Manage only Linux's optional Swing/AWT bridge, without touching desktop or Chrome setup.
+#[cfg(target_os = "linux")]
+pub fn run_java(command: Command, all_apps: bool) -> ExitCode {
+    java::run(command, all_apps)
 }
 
 fn run_desktop(command: Command, _allow_input: bool) -> ExitCode {

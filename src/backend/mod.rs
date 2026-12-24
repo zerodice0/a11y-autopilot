@@ -11,6 +11,7 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use crate::image::Pixels;
+use std::io::Write;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -21,6 +22,22 @@ pub mod x11_logic;
 
 #[cfg(test)]
 pub mod fake;
+
+#[derive(Clone, Copy, Default)]
+pub enum TextUnit {
+    #[default]
+    Scalars,
+    Utf16,
+}
+
+impl TextUnit {
+    pub fn of(self, text: &str) -> usize {
+        match self {
+            Self::Scalars => text.chars().count(),
+            Self::Utf16 => text.encode_utf16().count(),
+        }
+    }
+}
 
 pub use takeover::{
     Button, ClickOpts, DragOpts, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
@@ -130,6 +147,10 @@ pub struct NodeInfo {
     pub actions: Vec<String>,
     /// Password-style field: its value is never read and it is never written.
     pub secure: bool,
+    /// True when the backend's live state report says the control is hidden.
+    pub hidden: bool,
+    /// The native role may be a popup trigger below another control.
+    pub popup_trigger: bool,
     pub reports: Reports,
 }
 
@@ -318,6 +339,24 @@ pub struct Capture {
     pub note: Option<String>,
 }
 
+/// One sample and the full window geometry at the time of capture.
+pub type CaptureSample = (Capture, Option<Rect>);
+pub type CaptureStream<'a> = Box<dyn FnMut() -> BackendResult<CaptureSample> + 'a>;
+
+pub(crate) const AUDIO_RATE: u32 = 48_000;
+pub(crate) const AUDIO_FRAME_BYTES: usize = 4; // stereo signed 16-bit little-endian PCM
+
+pub(crate) fn allow_system_audio() -> BackendResult<()> {
+    if std::env::var("A11Y_AUTOPILOT_ALLOW_AUDIO").as_deref() == Ok("1") {
+        Ok(())
+    } else {
+        Err(BackendError::new(
+            ErrorKind::Permission,
+            "system audio recording is off; set A11Y_AUTOPILOT_ALLOW_AUDIO=1 in the MCP server's environment and restart it",
+        ))
+    }
+}
+
 /// Where `insertText` puts the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InsertAt {
@@ -366,6 +405,13 @@ pub enum OpenRequest {
         reveal: bool,
         activate: bool,
     },
+}
+
+pub struct MenuCommand {
+    pub path: Vec<String>,
+    pub enabled: bool,
+    pub checked: Option<bool>,
+    pub submenu: bool,
 }
 
 /// What this desktop session allows. `Err` says why not and what to do about it.
@@ -434,7 +480,7 @@ pub trait Backend: Send + Sync + 'static {
     /// where that differs. Their [`Self::windows`] are the ones known without
     /// the expensive part, so an app without any has to be looked up again in
     /// the complete list.
-    fn quick_apps(&self) -> Option<BackendResult<Vec<AppInfo>>> {
+    fn quick_apps(&self, _query: &str) -> Option<BackendResult<Vec<AppInfo>>> {
         None
     }
 
@@ -456,6 +502,26 @@ pub trait Backend: Send + Sync + 'static {
     /// `children_many` call. Between two batches the engine checks cancellation
     /// and its time limit, so 1 (the default) keeps those checks per element.
     const BATCH: usize = 1;
+
+    /// Upper bound for platforms with a large live IPC tree.
+    const WALK_BUDGET: std::time::Duration = std::time::Duration::MAX;
+
+    fn read_many_before(
+        &self,
+        reads: &[(Self::Element, ReadOpts)],
+        _deadline: std::time::Instant,
+    ) -> Vec<BackendResult<NodeInfo>> {
+        self.read_many(reads)
+    }
+
+    fn children_many_before(
+        &self,
+        els: &[Self::Element],
+        limit: usize,
+        _deadline: std::time::Instant,
+    ) -> Vec<BackendResult<Children<Self::Element>>> {
+        self.children_many(els, limit)
+    }
 
     /// Reads several elements, each with its own options; results keep the order.
     fn read_many(&self, reads: &[(Self::Element, ReadOpts)]) -> Vec<BackendResult<NodeInfo>> {
@@ -488,6 +554,17 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Option<Tree<Self::Element>> {
         let _ = (root, max_depth, max_nodes, opts);
         None
+    }
+
+    fn bulk_tree_before(
+        &self,
+        root: &Self::Element,
+        max_depth: usize,
+        max_nodes: usize,
+        opts: ReadOpts,
+        _deadline: std::time::Instant,
+    ) -> Option<Tree<Self::Element>> {
+        self.bulk_tree(root, max_depth, max_nodes, opts)
     }
 
     /// Starts or continues following changes from the app that owns `window`
@@ -523,14 +600,79 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// Cursor for wakeups only, not proof that unreported changes did not happen.
+    fn event_cursor(&self, _window: &Self::Element) -> Option<u64> {
+        None
+    }
+
+    /// Wait up to `limit` for an event after `cursor`. Returns false only if the
+    /// backend could not wait; callers must still reread the relevant state.
+    fn wait_for_event(
+        &self,
+        _window: &Self::Element,
+        _cursor: u64,
+        _limit: std::time::Duration,
+    ) -> bool {
+        false
+    }
+
     fn perform(&self, el: &Self::Element, action: ActionKind<'_>) -> BackendResult<()>;
 
+    fn perform_with_menu(
+        &self,
+        el: &Self::Element,
+        action: ActionKind<'_>,
+        _expects_menu: bool,
+    ) -> BackendResult<()> {
+        self.perform(el, action)
+    }
+    /// Sends an action using the live identity read immediately before delivery.
+    fn perform_verified(
+        &self,
+        el: &Self::Element,
+        action: ActionKind<'_>,
+        expects_menu: bool,
+        _info: &NodeInfo,
+    ) -> BackendResult<()> {
+        self.perform_with_menu(el, action, expects_menu)
+    }
+
+    /// Selects a combo-box option without opening a popup, when supported.
+    fn press_choice(&self, el: &Self::Element, path: &[String]) -> BackendResult<bool> {
+        let _ = (el, path);
+        Ok(false)
+    }
+
+    fn activate_menu_item(&self, el: &Self::Element) -> BackendResult<()> {
+        self.perform(el, ActionKind::Press)
+    }
+
     fn set_value(&self, el: &Self::Element, value: &ValueArg) -> BackendResult<()>;
+
+    fn set_value_verified(
+        &self,
+        el: &Self::Element,
+        value: &ValueArg,
+        _info: &NodeInfo,
+    ) -> BackendResult<()> {
+        self.set_value(el, value)
+    }
 
     /// Inserts text into an editable text element without the keyboard.
     fn insert_text(&self, el: &Self::Element, text: &str, at: InsertAt) -> BackendResult<()>;
 
     fn focus(&self, el: &Self::Element) -> BackendResult<()>;
+
+    /// Count the characters without reading the contents. Only a verified,
+    /// focused, nonsecure multiline editor can return a length.
+    fn focused_text_length(&self, _el: &Self::Element) -> BackendResult<Option<usize>> {
+        Ok(None)
+    }
+
+    /// Native units used in `focused_text_length`.
+    fn text_unit(&self, _el: &Self::Element) -> TextUnit {
+        TextUnit::Scalars
+    }
 
     /// The whole text of a text element, without the length limit of [`Backend::read`].
     fn full_text(&self, el: &Self::Element) -> BackendResult<String> {
@@ -578,6 +720,11 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    /// A password field that could receive a click at a visible desktop point.
+    fn secure_screen_element_at(&self, _x: f64, _y: f64) -> BackendResult<Option<Self::Element>> {
+        Ok(None)
+    }
+
     /// The element of `window` that has the keyboard focus.
     fn focused_element(
         &self,
@@ -589,10 +736,57 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    /// The window was registered without an accessibility provider.
+    fn no_keyboard_accessibility(&self, _window: &WindowInfo<Self::Element>) -> bool {
+        false
+    }
+
+    /// The focused window when input is addressed to the screen, not a window.
+    fn keyboard_window(&self) -> BackendResult<Option<WindowInfo<Self::Element>>> {
+        for app in self.apps()? {
+            if crate::safety::forbidden_reason(&app).is_some() {
+                continue;
+            }
+            let windows = self.windows(&app)?;
+            let refs = windows.iter().collect::<Vec<_>>();
+            let index = self
+                .window_states(&refs)
+                .iter()
+                .position(|state| state.focused);
+            if let Some(index) = index {
+                return Ok(windows.into_iter().nth(index));
+            }
+        }
+        Ok(None)
+    }
+
     /// The menu bar the window's commands are in. Its descendants are read with
     /// `children` and `read`; no menu is opened for that.
     fn menu_bar(&self, window: &WindowInfo<Self::Element>) -> BackendResult<Option<Self::Element>> {
         let _ = window;
+        Ok(None)
+    }
+
+    /// Runs a menu read or command under the target window's local focus.
+    fn with_menu_window<T>(
+        &self,
+        _window: &WindowInfo<Self::Element>,
+        work: impl FnOnce() -> BackendResult<T>,
+    ) -> BackendResult<T> {
+        work()
+    }
+
+    fn menu_shortcut(&self, _item: &Self::Element) -> Option<String> {
+        None
+    }
+    /// Native application menu export when there is no accessible menubar.
+    fn exported_menu(
+        &self,
+        window: &WindowInfo<Self::Element>,
+        path: &[String],
+        invoke: bool,
+    ) -> BackendResult<Option<Vec<MenuCommand>>> {
+        let _ = (window, path, invoke);
         Ok(None)
     }
 
@@ -608,17 +802,64 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    fn window_minimized(&self, _window: &WindowInfo<Self::Element>) -> bool {
+        false
+    }
+
     /// Position, focus and minimized state of windows; results keep the order.
     fn window_states(&self, windows: &[&WindowInfo<Self::Element>]) -> Vec<WindowState> {
         vec![WindowState::default(); windows.len()]
     }
 
+    fn bring_here(&self, window: &WindowInfo<Self::Element>) -> BackendResult<()> {
+        let _ = window;
+        Err(BackendError::unsupported(
+            "moving a window to the current desktop is not supported on this platform",
+        ))
+    }
+
     fn capture(&self, request: &CaptureRequest<'_, Self::Element>) -> BackendResult<Capture>;
+
+    fn capture_stream<'a>(
+        &'a self,
+        _request: CaptureRequest<'a, Self::Element>,
+        _cancelled: &'a dyn Fn() -> bool,
+    ) -> BackendResult<CaptureStream<'a>> {
+        Err(BackendError::unsupported(
+            "frame recording is not supported",
+        ))
+    }
+
+    fn frames_support(&self) -> Result<(), String> {
+        Err("frame recording is not supported".into())
+    }
+
+    fn audio_support(&self) -> BackendResult<()> {
+        Err(BackendError::unsupported(
+            "system audio recording is not supported",
+        ))
+    }
+
+    /// Writes exactly `frames` of stereo signed 16-bit PCM at `AUDIO_RATE`.
+    fn record_audio(
+        &self,
+        _frames: u32,
+        _output: &mut dyn Write,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> BackendResult<()> {
+        self.audio_support()
+    }
 
     fn installed_apps(&self) -> BackendResult<Vec<InstalledApp>> {
         Err(BackendError::unsupported(
             "listing installed apps is not supported",
         ))
+    }
+
+    /// Resolve an explicit application bundle path without an installed-app scan.
+    /// Backends whose app paths are inventory identities can leave this unset.
+    fn installed_app_at_path(&self, _path: &str) -> BackendResult<Option<InstalledApp>> {
+        Ok(None)
     }
 
     /// Starts an app or opens an item; does not wait for a window. Returns the
@@ -636,6 +877,30 @@ pub trait Backend: Send + Sync + 'static {
     fn clipboard_write(&self, text: &str) -> BackendResult<()> {
         let _ = text;
         Err(BackendError::unsupported("the clipboard is not supported"))
+    }
+
+    fn display_asleep(&self) -> Option<bool> {
+        None
+    }
+
+    fn operation_state_notes(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn clipboard_read_html(&self) -> BackendResult<Option<String>> {
+        Err(BackendError::unsupported(
+            "HTML clipboard reads are not supported on this platform",
+        ))
+    }
+
+    fn clipboard_write_rich(&self, text: &str, html: &str) -> BackendResult<()> {
+        let _ = (text, html);
+        Err(BackendError::unsupported(
+            "HTML clipboard writes are not supported on this platform",
+        ))
+    }
+
+    fn operation_power_hold(&self) -> Option<Box<dyn Send>> {
+        None
     }
 
     fn capabilities(&self) -> Capabilities;
@@ -664,6 +929,18 @@ pub trait Backend: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Finds a reachable point for a click aimed at an accessible element.
+    fn click_point(
+        &self,
+        window: &WindowInfo<Self::Element>,
+        element: &Self::Element,
+    ) -> BackendResult<Option<(f64, f64)>> {
+        Ok(self
+            .frame(window, element)?
+            .filter(Rect::is_usable)
+            .map(|r| r.center()))
+    }
+
     /// Takes over the pointer and keyboard (see [`takeover`]). Nothing is sent
     /// and nothing stays changed when it fails.
     fn begin_takeover(
@@ -674,6 +951,16 @@ pub trait Backend: Send + Sync + 'static {
         Err(TakeoverError::unavailable(
             "this backend cannot send synthetic input",
         ))
+    }
+
+    /// Selects the recipient of the next background key or type without
+    /// changing desktop focus. `false` keeps the backend's normal focus path.
+    fn background_target(
+        &self,
+        _window: &WindowInfo<Self::Element>,
+        _element: Option<&Self::Element>,
+    ) -> Result<bool, TakeoverError> {
+        Ok(false)
     }
 
     /// Starts sending input to `window` in the background (see [`takeover`]).

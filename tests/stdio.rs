@@ -87,6 +87,8 @@ fn the_binary_speaks_mcp_over_stdio() {
             "desktop_menu",
             "desktop_run",
             "desktop_screenshot",
+            "desktop_record",
+            "desktop_annotate",
             "desktop_apps",
             "desktop_open",
             "desktop_clipboard",

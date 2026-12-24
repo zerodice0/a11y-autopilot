@@ -100,7 +100,7 @@ pub struct KeyStroke {
 }
 
 impl KeyMap {
-    fn rows(&self) -> impl Iterator<Item = (u8, &[u32])> {
+    fn rows(&self) -> impl DoubleEndedIterator<Item = (u8, &[u32])> {
         self.keysyms
             .chunks(self.keysyms_per_keycode.max(1))
             .enumerate()
@@ -132,10 +132,13 @@ impl KeyMap {
     /// A key code that has no symbol at all, to borrow for a character the layout
     /// cannot type. The highest one, as it is the least likely to matter.
     pub fn unused_keycode(&self) -> Option<u8> {
+        self.unused_keycodes().next_back()
+    }
+
+    pub(crate) fn unused_keycodes(&self) -> impl DoubleEndedIterator<Item = u8> + '_ {
         self.rows()
             .filter(|(_, row)| row.iter().all(|&s| s == 0))
             .map(|(keycode, _)| keycode)
-            .last()
     }
 }
 

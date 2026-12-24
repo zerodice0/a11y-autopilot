@@ -1,5 +1,6 @@
 //! KWin scripting bridge for Wayland window metadata and guarded activation.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -46,6 +47,7 @@ const SNAPSHOT: &str = r#"
                 w.desktops.includes(workspace.currentDesktopForScreen(w.output))) &&
                 (!w.activities || !w.activities.length || w.activities.includes(currentActivity)),
             stack: w.stackingOrder,
+            xwayland: String(w).includes("X11Window("),
             toplevel: !!(w.normalWindow || w.dialog)
         }))
     };
@@ -80,6 +82,7 @@ pub struct Window {
     pub minimized: bool,
     pub(super) on_desktop: bool,
     pub(super) stack: i32,
+    pub(super) xwayland: bool,
     #[serde(default)]
     pub(super) parent: String,
     #[serde(default)]
@@ -216,6 +219,7 @@ impl Drop for ScriptFile {
     }
 }
 
+#[derive(Clone)]
 pub struct KWin {
     conn: Connection,
     owner: String,
@@ -244,8 +248,67 @@ impl KWin {
         })
     }
 
+    pub(super) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         self.run("")
+    }
+
+    pub(super) fn input_method_may_grab(&self) -> bool {
+        let properties = block_on(bounded(
+            "input method state",
+            self.conn.call_method(
+                Some(self.owner.as_str()),
+                "/VirtualKeyboard",
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("org.kde.kwin.VirtualKeyboard",),
+            ),
+        ))
+        .ok()
+        .and_then(|reply| {
+            reply
+                .body()
+                .deserialize::<HashMap<String, zbus::zvariant::OwnedValue>>()
+                .ok()
+        });
+        let flag = |name| properties.as_ref()?.get(name)?.downcast_ref::<bool>().ok();
+        // KWin can create a text context without an input method configured.
+        let available = flag("available");
+        available != Some(false) && flag("active").or(available).unwrap_or(true)
+    }
+
+    /// Runs on KWin's main thread after its EIS callback has finished dispatching.
+    pub fn input_barrier(&self) -> Result<(), String> {
+        block_on(bounded(
+            "input synchronization",
+            self.conn.call_method(
+                Some(self.owner.as_str()),
+                PATH,
+                Some(SCRIPTING),
+                "isScriptLoaded",
+                &("a11y_autopilot_input_barrier",),
+            ),
+        ))?;
+        Ok(())
+    }
+
+    pub fn pid(&self) -> Result<u32, String> {
+        block_on(bounded(
+            "process identity",
+            self.conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &(&self.owner,),
+            ),
+        ))?
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid compositor process identity: {e}"))
     }
 
     /// Activates only while the previously observed window is still in front.
@@ -265,6 +328,30 @@ impl KWin {
         "#
         );
         self.run(&activate)
+    }
+
+    pub fn bring_here(&self, target: &Window, expected: Option<&str>) -> Result<Snapshot, String> {
+        let id = serde_json::json!(target.id);
+        let pid = target.pid;
+        let expected = serde_json::json!(expected);
+        self.run(&format!(
+            r#"
+            {{
+                const old = workspace.activeWindow;
+                if ((old ? String(old.internalId) : null) === {expected}) {{
+                    const target = workspace.windowList().find((w) =>
+                        String(w.internalId) === {id} && w.pid === {pid});
+                    if (target && (!target.activities || !target.activities.length ||
+                        target.activities.includes(workspace.currentActivity))) {{
+                        const desktop = workspace.currentDesktopForScreen(target.output);
+                        if (desktop && !target.onAllDesktops && !target.desktops.includes(desktop)) {{
+                            target.desktops = [desktop];
+                        }}
+                    }}
+                }}
+            }}
+            "#,
+        ))
     }
 
     fn run(&self, action: &str) -> Result<Snapshot, String> {

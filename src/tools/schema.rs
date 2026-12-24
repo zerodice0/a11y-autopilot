@@ -17,7 +17,7 @@ fn object(properties: Value) -> Value {
 }
 
 fn select_window(mut properties: Value, display: bool) -> Value {
-    properties["window"] = property("string", "Window id (wN) from desktop_windows.");
+    properties["window"] = property("string", "Window id (wN or pNwM) from desktop_windows.");
     properties["app"] = property("string", "Select the app's only window without listing first. On ambiguity use a returned window id.");
     let mut selectors = vec![json!({"required":["window"]}), json!({"required":["app"]})];
     if display {
@@ -115,7 +115,7 @@ fn step(op: &str, description: &str, required: &[&str], rules: &[Value]) -> Valu
         ),
         "key" => (true, &["key", "holdMs", "background", "takeover"]),
         "type" => (true, &["text", "background", "takeover"]),
-        "activate" => (false, &["takeover"]),
+        "activate" | "bringHere" => (false, &["takeover"]),
         "menu" => (false, &["path"]),
         "window" => (false, &["title", "app", "timeoutMs"]),
         "read" => (true, &["as"]),
@@ -250,7 +250,8 @@ fn run_schema() -> Value {
             step("scroll", "Scroll at an element or screenshot pixel; at least one nonzero delta.", &[], &[point_or_target, at_point, pointer_or_keyboard.clone(), json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
             step("key", "Press a chord. If target is given, focus it and verify focus first; otherwise use existing focus.", &["key"], &[pointer_or_keyboard.clone(), optional_target.clone()]),
             step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard, optional_target, json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
-            step("activate", "Bring the window to the front and leave it there; requires takeover.", &[], &[activate]),
+            step("activate", "Bring the window to the front and leave it there; requires takeover.", &[], std::slice::from_ref(&activate)),
+            step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
             step("window", "Wait for exactly one matching window and continue in it, including later items.", &[], &[required_any(&["title","app"])]),
             step("read", "Read an element's value into reads; secure fields are refused.", &[], &[selector]),
@@ -273,15 +274,24 @@ fn run_schema() -> Value {
                 },
             }},
             "settleMs":range(0,MAX_WAIT_MS,1000),
-            "stopOnMismatch":{"type":"boolean","default":false},
+            "showCursor":{"type":"boolean","default":false,"description":"Show a separate click-through cursor for pointer steps and accessibility presses."},
+            "observe":{"enum":[true,"diff"],"description":"Observe the final window after the plan, even when an item fails. Use true for a full tree or \"diff\" for changes since the previous observation."},
+            "stopOnMismatch":{"type":"boolean","default":false,"description":"Stop starting items on failure. In unordered plans, items already in flight can finish."},
+            "unordered":{"type":"boolean","default":false,"description":"For independent controls, such as several checkboxes, use one item per control with its own expect and set unordered:true. Items run concurrently; steps within an item stay ordered. Keep it false when one item affects another. Requires a window or app and only accessibility press or setValue without menus or synthetic input."},
         }),
         true,
     );
     schema["required"] = json!(["items"]);
-    schema["if"] = key("display");
-    schema["then"] = json!({"properties":{"items":{"items":{"properties":{"steps":{"items":{
-        "properties":{"background":{"const":false}}
-    }}}}}}});
+    schema["allOf"] = json!([
+        {"if":key("display"), "then":{"properties":{"items":{"items":{"properties":{"steps":{"items":{
+            "properties":{"background":{"const":false}}
+        }}}}}}}},
+        {"if":{"required":["unordered"],"properties":{"unordered":{"const":true}}},
+            "then":{"not":key("display"),"properties":{"items":{"items":{"properties":{"steps":{"items":{
+                "properties":{"op":{"enum":["press","setValue"]}},
+                "not":key("menu")
+            }}}}}}}}
+    ]);
     schema["$defs"] = json!({"target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition});
     schema
 }
@@ -327,35 +337,70 @@ pub fn definitions() -> Value {
         false,
     );
     observe["not"] = json!({"required":["ref","diff"],"properties":{"diff":{"const":true}}});
-    let mut inspect = object(json!({"ref":{"type":"string"}}));
+    let mut inspect = object(
+        json!({"ref":{"type":"string"},"fullText":property("boolean", "Read the whole accessible text instead of its value preview.")}),
+    );
     inspect["required"] = json!(["ref"]);
     let mut open = object(json!({
         "app":property("string", "Exact id or native app path, then exact name, then unique substring."),
         "item":property("string", "Absolute path, ~/path, or URL including file://. Relative paths are not accepted."),
         "reveal":property("boolean", "Show the item selected in the file manager instead of opening it (local path, no app override)."),
         "activate": {"type":"boolean","default":false,"description":"Bring it to the front where the platform allows."},
+        "private": {"type":"boolean","default":false,"description":"Linux: open the named app on a virtual desktop isolated from the user's screen and input."},
         "waitMs":range(0,10000,3000),
     }));
     open["anyOf"] = json!([key("app"), key("item")]);
-    let mut clipboard =
-        object(json!({"action":{"enum":["read","write"]},"text":{"type":"string"}}));
+    open["if"] = json!({"required":["private"],"properties":{"private":{"const":true}}});
+    open["then"] = json!({"required":["app"],"not":{"required":["reveal"],"properties":{"reveal":{"const":true}}}});
+    let mut clipboard = object(json!({
+        "action":{"enum":["read","write"]},
+        "format":{"enum":["text","html"]},
+        "text":{"type":"string"},
+        "html":{"type":"string"},
+        "window":property("string", "Select the desktop of this window."),
+        "private":property("boolean", "Select the active Linux private desktop, without a window id."),
+    }));
+    clipboard["not"] =
+        json!({"required":["window","private"],"properties":{"private":{"const":true}}});
     clipboard["required"] = json!(["action"]);
     clipboard["if"] = json!({"properties":{"action":{"const":"write"}}});
-    clipboard["then"] = key("text");
-    clipboard["else"] = json!({"not":key("text")});
+    clipboard["then"] = json!({"required":["text"], "not":key("format")});
+    clipboard["else"] = json!({"not":{"anyOf":[key("text"),key("html")]}});
+
+    let mut frames = select_window(
+        json!({
+            "kind":{"const":"frames"},
+            "count":{"type":"integer","minimum":1,"maximum":120},
+            "fps":range(1,15,5),
+            "maxWidth":range(1,3840,1280), "maxHeight":range(1,2400,896),
+            "durationMs":{"type":"integer","minimum":1,"maximum":120000},
+            "saveTo":property("string", "Absolute output directory for individual PNGs; omit for one contact sheet."),
+        }),
+        true,
+    );
+    frames["required"] = json!(["kind", "count"]);
+    let mut audio = object(json!({
+        "kind":{"const":"audio"},
+        "durationMs":{"type":"integer","minimum":1,"maximum":300000},
+        "saveTo":property("string", "Absolute path to a new .wav file."),
+    }));
+    audio["required"] = json!(["kind", "durationMs", "saveTo"]);
+    let record = json!({"type":"object", "oneOf":[frames,audio]});
 
     let mut definitions = vec![
         tool("desktop_info", "Inspect the desktop session", "Check display ids and bounds, the focused window, and what this session allows. Capabilities are true or a reason; lock and secure-input status are included when known.", object(json!({})), true, false, true),
-        tool("desktop_windows", "List windows", "Find a window id, or wait for a window to appear. App name/id/process matches case-insensitively (exact before partial); title is a case-insensitive substring. Rows include bounds, focus and minimized state when known.", object(json!({"app":{"type":"string"},"title":{"type":"string"},"waitMs":range(0,10000,0)})), true, false, true),
+        tool("desktop_windows", "List windows", "Find a window id, or wait for a window to appear. Supply a known app bundle id in app to avoid scanning unrelated apps on macOS. App name/id/process matches case-insensitively (exact before partial); title is a case-insensitive substring. Rows include bounds, focus and minimized state when known.", object(json!({"app":{"type":"string"},"title":{"type":"string"},"waitMs":range(0,10000,0)})), true, false, true),
         tool("desktop_observe", "Observe a window", "Read the accessibility hierarchy when discovering controls. Each line includes role, name, ref, and available value, state and actions. diff reports additions, removals and changes since the last whole-window observation; screenshot adds pixels and their frame id.", observe, true, false, true),
         tool("desktop_find", "Find elements", "Find controls by case-insensitive parts of role, name or value (fields are ANDed), hit-test at a screenshot pixel, or read the focused element. Returns observe-style lines with refs; reports if the walk of up to 5000 nodes was incomplete.", find, true, false, true),
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
-        tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items.", select_window(json!({"path":menu_path()}),false), true, false, true),
+        tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
         tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, or both. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
         tool("desktop_screenshot", "Capture a window or display", "Use pixels when accessibility cannot see the control. Returns PNG and a frame id for coordinate input. Region takes pixels of an earlier frame and captures that area afresh; it has a new id but does not replace the default frame.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896)}),true), true, false, true),
+        tool("desktop_record", "Record frames or system audio", "Sample a window or display on an interval. Returns frame ids and either a contact sheet of changed frames or individual saved PNGs. Audio records system playback only to a new WAV and requires operator opt-in.", record, false, false, false),
+        tool("desktop_annotate", "Annotate a window", "Show or replace click-through marks without taking focus. Use screenshot pixels or element refs. Render returns only transparent marks without presenting them; clear removes them.", select_window(super::annotate::schema(), false), false, false, false),
         tool("desktop_apps", "List installed apps", "Find launchable apps, including those without windows. Query matches a case-insensitive substring; runningOnly restricts the results to apps with running processes.", object(json!({"query":{"type":"string"},"runningOnly":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"default":50}})), true, false, true),
         tool("desktop_open", "Open an app, file or URL", "Launch or reopen an app, open an item with its handler, or reveal a local file. Returns newly opened windows or the handler's existing windows after waitMs. Uses the desktop input lock.", open, false, true, false),
-        tool("desktop_clipboard", "Read or write clipboard text", "Use this for the desktop's shared text clipboard, not an accessibility field. read returns text or null. write replaces the previous clipboard contents and uses the desktop input lock.", clipboard, false, true, false),
+        tool("desktop_clipboard", "Read or write clipboard text or HTML", "Read returns the requested text or HTML format, or null when absent. Write replaces the clipboard with plain text and optional HTML, under the desktop input lock.", clipboard, false, true, false),
     ];
     definitions.extend(crate::browser::tools::definitions());
     json!(definitions)

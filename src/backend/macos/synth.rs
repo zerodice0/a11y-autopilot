@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::banner::KeyboardLayout;
+use super::remote_screen::RemoteScreen;
 use crate::backend::takeover::{
     Button, ClickOpts, DragOpts, StopCheck, TakeoverError, TakeoverErrorKind,
 };
@@ -83,6 +84,13 @@ extern "C" {
     fn CGEventSetTimestamp(event: CgEventRef, timestamp: u64);
     fn CGEventSetLocation(event: CgEventRef, location: CgPoint);
     fn CGEventGetLocation(event: CgEventRef) -> CgPoint;
+    fn CGEventGetType(event: CgEventRef) -> u32;
+    fn CGEventGetIntegerValueField(event: CgEventRef, field: u32) -> i64;
+    fn CGEventCreateData(allocator: *const c_void, event: CgEventRef) -> *const c_void;
+    fn CGEventCreateFromData(allocator: *const c_void, data: *const c_void) -> CgEventRef;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     fn CGEventPost(tap: u32, event: CgEventRef);
     fn CGEventPostToPid(pid: i32, event: CgEventRef);
     fn CGPreflightPostEventAccess() -> bool;
@@ -145,9 +153,11 @@ const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 /// Pause between the parts of one click, so that apps see a click and not a jump.
 const POINTER_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_HOLD: Duration = Duration::from_millis(30);
+const QUICK_CLICK_HOLD: Duration = Duration::from_millis(10);
 const CLICK_GAP: Duration = Duration::from_millis(65);
 const KEY_HOLD: Duration = Duration::from_millis(10);
 const TYPE_PACE: Duration = Duration::from_millis(5);
+const UNICODE_PACE: Duration = Duration::from_millis(1);
 const DRAG_TICK: Duration = Duration::from_millis(16);
 const STOP_TICK: Duration = Duration::from_millis(20);
 
@@ -355,7 +365,7 @@ fn modifier_flags(m: Modifiers) -> u64 {
 }
 
 /// One owned event. A matching release can be allocated before pressing.
-struct Event(CgEventRef);
+pub(super) struct Event(CgEventRef);
 
 impl Event {
     fn new(raw: CgEventRef, kind: &str) -> Result<Self, TakeoverError> {
@@ -383,13 +393,50 @@ impl Event {
         unsafe { CGEventSetLocation(self.0, at) }
     }
 
-    fn post(&self, route: Route, at: Option<CgPoint>) {
+    pub(super) fn release_data(&self) -> Option<Vec<u8>> {
+        use core_foundation::{base::TCFType, data::CFData};
+        // SAFETY: the event is live, and a null allocator selects the default.
+        let raw = unsafe { CGEventCreateData(std::ptr::null(), self.0) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: the Create result is owned and has type CFData.
+        let data = unsafe { CFData::wrap_under_create_rule(raw.cast()) };
+        Some(data.bytes().to_vec())
+    }
+
+    pub(super) fn from_release_data(bytes: &[u8]) -> Option<Self> {
+        use core_foundation::{base::TCFType, data::CFData};
+        let data = CFData::from_buffer(bytes);
+        // SAFETY: immutable CFData stays alive until the Create call returns.
+        let raw = unsafe { CGEventCreateFromData(std::ptr::null(), data.as_CFTypeRef().cast()) };
+        let event = Self::new(raw, "release").ok()?;
+        // SAFETY: `event` owns a valid CGEvent. Only up events are accepted from the pipe.
+        matches!(unsafe { CGEventGetType(event.0) }, 2 | 4 | 11 | 26).then_some(event)
+    }
+
+    pub(super) fn physical_input_held(&self) -> bool {
+        // SAFETY: 1 is the hardware HID source state. Field 9 holds the virtual key code.
+        unsafe {
+            match CGEventGetType(self.0) {
+                11 => CGEventSourceKeyState(1, CGEventGetIntegerValueField(self.0, 9) as u16),
+                2 | 4 | 26 => CGEventSourceButtonState(
+                    1,
+                    CGEventGetIntegerValueField(self.0, FIELD_BUTTON) as u32,
+                ),
+                _ => true,
+            }
+        }
+    }
+
+    pub(super) fn post(&self, route: Route, at: Option<CgPoint>) -> u64 {
         self.field(FIELD_SOURCE_USER_DATA, SYNTHETIC_MARK);
         if let Some(at) = at {
             self.at(at);
         }
         // SAFETY: the event is live and Quartz timestamps use system uptime.
-        unsafe { CGEventSetTimestamp(self.0, clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW)) };
+        let timestamp = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
+        unsafe { CGEventSetTimestamp(self.0, timestamp) };
         // SAFETY: the event remains alive throughout the synchronous post and
         // the SkyLight functions were resolved with the stated signatures.
         unsafe {
@@ -415,6 +462,7 @@ impl Event {
                 }
             }
         }
+        timestamp
     }
 }
 
@@ -428,21 +476,54 @@ impl Drop for Event {
 /// Releases pressed input even if a later event cannot be created or sent.
 /// The release uses the same route and, for drags, the last dispatched point.
 struct Held {
-    release: Event,
+    release: Option<Event>,
     route: Route,
     at: Option<CgPoint>,
+    registration: Option<u64>,
 }
 
 impl Held {
-    fn press(down: Event, release: Event, route: Route, at: Option<CgPoint>) -> Self {
+    fn press(
+        down: Event,
+        release: Event,
+        route: Route,
+        at: Option<CgPoint>,
+        before: &mut Before<'_>,
+    ) -> Result<Self, TakeoverError> {
+        let registration = super::release_guard::record(&release, route, at).map_err(|e| {
+            TakeoverError::failed(format!("could not guard the input release: {e}"))
+        })?;
+        if let Err(error) = before(at) {
+            if let Some(id) = registration {
+                super::release_guard::forget(id);
+            }
+            return Err(error);
+        }
         down.post(route, at);
-        Self { release, route, at }
+        Ok(Self {
+            release: Some(release),
+            route,
+            at,
+            registration,
+        })
+    }
+
+    fn release(&mut self) -> Option<u64> {
+        let timestamp = self.release.take()?.post(self.route, self.at);
+        if let Some(id) = self.registration.take() {
+            super::release_guard::forget(id);
+        }
+        Some(timestamp)
+    }
+
+    fn finish(mut self) -> u64 {
+        self.release().expect("one release per press")
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.release.post(self.route, self.at);
+        self.release();
     }
 }
 
@@ -493,6 +574,36 @@ fn pace(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), TakeoverErro
             return Ok(());
         }
         thread::sleep(left.min(STOP_TICK));
+    }
+}
+
+fn wait_for_pointer(at: CgPoint, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+    let deadline = Instant::now() + POINTER_SETTLE;
+    loop {
+        check_stop(stop)?;
+        if cursor_position()
+            .is_some_and(|cursor| (cursor.x - at.x).abs() <= 1.0 && (cursor.y - at.y).abs() <= 1.0)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::FocusLost,
+                "the pointer did not reach the click point; no button was pressed",
+            ));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_release(timestamp: u64, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+    let deadline = Instant::now() + POINTER_SETTLE;
+    loop {
+        check_stop(stop)?;
+        if super::input::saw_release(timestamp) || Instant::now() >= deadline {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -581,6 +692,7 @@ impl Drop for Source {
 /// Posts synthetic events from a private source.
 pub struct Synth {
     source: Source,
+    pub(super) remote: RemoteScreen,
 }
 
 // SAFETY: the CF source stays alive in Synth and is only used on the input
@@ -591,6 +703,7 @@ impl Synth {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             source: Source::new(SOURCE_STATE_PRIVATE)?,
+            remote: RemoteScreen::None,
         })
     }
 
@@ -639,6 +752,7 @@ impl Synth {
         at: CgPoint,
         mouse: Mouse,
         source: CgEventSourceRef,
+        before: &mut Before<'_>,
     ) -> Result<Held, TakeoverError> {
         let (_, down, up, _) = mouse.kinds();
         let down = self.mouse(down, at, mouse, source)?;
@@ -648,7 +762,7 @@ impl Synth {
                 event.field(FIELD_SUBTYPE, 3);
             }
         }
-        Ok(Held::press(down, up, route, Some(at)))
+        Held::press(down, up, route, Some(at), before)
     }
 
     /// AppKit's process-local activation, followed if needed by a press outside
@@ -673,7 +787,12 @@ impl Synth {
         Ok(())
     }
 
-    pub(super) fn make_key(&self, w: WindowRoute, context: u32) -> Result<(), TakeoverError> {
+    pub(super) fn make_key(
+        &self,
+        w: WindowRoute,
+        context: u32,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
         let route = Route::Window(w);
         let at = CgPoint {
             x: w.origin.x - 1.0,
@@ -692,7 +811,7 @@ impl Synth {
             // SAFETY: both events are live and use the sender's window context.
             unsafe { (w.set_field)(event.0, 52, i64::from(context)) };
         }
-        drop(Held::press(down, up, route, Some(at)));
+        drop(Held::press(down, up, route, Some(at), before)?);
         Ok(())
     }
 
@@ -701,6 +820,7 @@ impl Synth {
         route: Route,
         at: CgPoint,
         opts: &ClickOpts,
+        confirmed_window: bool,
         stop: &mut StopCheck<'_>,
         before: &mut Before<'_>,
     ) -> Result<(), TakeoverError> {
@@ -714,16 +834,33 @@ impl Synth {
         let _keys = self.hold_keys(route, &opts.keys, opts.modifiers, stop, before)?;
         before(Some(at))?;
         self.move_to(route, at)?;
-        pace(POINTER_SETTLE, stop)?;
+        // The guard checks the top window again just before the press.
+        let fast = confirmed_window
+            && matches!(route, Route::Hid)
+            && opts.button == Button::Left
+            && opts.count == 1
+            && opts.hold.is_zero()
+            && opts.keys.is_empty()
+            && opts.modifiers.is_empty()
+            && !opts.opens_menu
+            && super::input::watches_release();
+        if fast {
+            wait_for_pointer(at, stop)?;
+        } else {
+            pace(POINTER_SETTLE, stop)?;
+        }
         for state in counts {
-            before(Some(at))?;
             let mouse = Mouse {
                 button: opts.button,
                 flags: modifier_flags(opts.modifiers),
                 state,
                 number: i64::from(state),
             };
-            let held = self.button_press(route, at, mouse, self.source.0)?;
+            let held = self.button_press(route, at, mouse, self.source.0, before)?;
+            if fast {
+                pace(QUICK_CLICK_HOLD, stop)?;
+                return wait_for_release(held.finish(), stop);
+            }
             pace(opts.hold.max(CLICK_HOLD), stop)?;
             drop(held);
             pace(
@@ -781,8 +918,7 @@ impl Synth {
         before(Some(first))?;
         self.move_to(route, first)?;
         pace(POINTER_SETTLE, stop)?;
-        before(Some(first))?;
-        let mut held = self.button_press(route, first, mouse, route_source)?;
+        let mut held = self.button_press(route, first, mouse, route_source, before)?;
         pace(CLICK_HOLD, stop)?;
         let mut from = first;
         let mut last = first;
@@ -807,6 +943,13 @@ impl Synth {
                 }
                 event.post(route, Some(at));
                 held.at = Some(at);
+                if let Some(id) = held.registration {
+                    super::release_guard::move_release(id, at).map_err(|e| {
+                        TakeoverError::failed(format!(
+                            "could not update the guarded drag release: {e}"
+                        ))
+                    })?;
+                }
                 last = at;
                 Ok(())
             };
@@ -881,6 +1024,43 @@ impl Synth {
         ))
     }
 
+    fn remote_key(
+        &self,
+        key: Key,
+        mods: Modifiers,
+        layout: Option<&KeyboardLayout>,
+    ) -> Result<(u16, u64), TakeoverError> {
+        if let Key::Char(c) = key {
+            if self.remote != RemoteScreen::None {
+                return layout
+                    .and_then(|layout| layout.find(c, mods))
+                    .map(|(code, extra)| (code, modifier_flags(mods) | extra))
+                    .ok_or_else(|| {
+                        TakeoverError::failed(format!(
+                            "the current keyboard layout cannot type {c:?} on this remote screen"
+                        ))
+                    });
+            }
+        }
+        mapped_key(key, mods, layout)
+            .ok_or_else(|| TakeoverError::failed(format!("no key code for {key}")))
+    }
+
+    fn screen_sharing_modifiers(&self, route: Route, flags: u64) -> Result<(), TakeoverError> {
+        if self.remote != RemoteScreen::ScreenSharing || matches!(route, Route::Hid) {
+            return Ok(());
+        }
+        let mods = FLAG_SHIFT | FLAG_CONTROL | FLAG_ALTERNATE | FLAG_COMMAND;
+        // SAFETY: 1 queries flags from the hardware HID state.
+        if flags & mods != 0 || unsafe { CGEventSourceFlagsState(1) } & (mods | (1 << 16)) != 0 {
+            return Err(TakeoverError::new(
+                TakeoverErrorKind::BackgroundUnavailable,
+                "Screen Sharing reads physical modifiers and Caps Lock; this key needs takeover",
+            ));
+        }
+        Ok(())
+    }
+
     fn hold_keys(
         &self,
         route: Route,
@@ -896,15 +1076,15 @@ impl Synth {
         let layout = read_layout(keys.iter().copied())?;
         let mut pairs = Vec::with_capacity(keys.len());
         for &key in keys {
-            let (code, flags) = mapped_key(key, modifiers, layout.as_ref())
-                .ok_or_else(|| TakeoverError::failed(format!("no key code for {key}")))?;
-            pairs.push(self.key_pair(code, flags)?);
+            let (code, flags) = self.remote_key(key, modifiers, layout.as_ref())?;
+            self.screen_sharing_modifiers(route, flags)?;
+            pairs.push((self.key_pair(code, flags)?, flags));
         }
         held.0.reserve_exact(pairs.len());
-        for (down, up) in pairs {
+        for ((down, up), flags) in pairs {
             check_stop(stop)?;
-            before(None)?;
-            held.0.push(Held::press(down, up, route, None));
+            self.screen_sharing_modifiers(route, flags)?;
+            held.0.push(Held::press(down, up, route, None, before)?);
         }
         Ok(held)
     }
@@ -918,13 +1098,17 @@ impl Synth {
         before: &mut Before<'_>,
     ) -> Result<(), TakeoverError> {
         let layout = read_layout(std::iter::once(combo.key))?;
-        let (code, flags) = mapped_key(combo.key, combo.modifiers, layout.as_ref())
-            .ok_or_else(|| TakeoverError::failed(format!("no key code for {}", combo.key)))?;
+        let (code, flags) = self.remote_key(combo.key, combo.modifiers, layout.as_ref())?;
+        self.screen_sharing_modifiers(route, flags)?;
         let (down, up) = self.key_pair(code, flags)?;
         check_stop(stop)?;
-        before(None)?;
-        let held = Held::press(down, up, route, None);
-        pace(hold.max(KEY_HOLD), stop)?;
+        let held = Held::press(down, up, route, None, before)?;
+        let minimum = if self.remote == RemoteScreen::Mirroring {
+            Duration::from_millis(35)
+        } else {
+            KEY_HOLD
+        };
+        pace(hold.max(minimum), stop)?;
         drop(held);
         pace(TYPE_PACE, stop)
     }
@@ -935,6 +1119,41 @@ impl Synth {
         text: &str,
         before: &mut Before<'_>,
     ) -> Result<(), TakeoverError> {
+        if self.remote != RemoteScreen::None {
+            let layout = KeyboardLayout::read().map_err(TakeoverError::failed)?;
+            let mut keys = Vec::new();
+            for c in text.chars() {
+                let key = match c {
+                    '\r' | '\n' => Key::Return,
+                    '\t' => Key::Tab,
+                    ' ' => Key::Space,
+                    c => Key::Char(c),
+                };
+                let (code, flags) = self.remote_key(key, Modifiers::default(), layout.as_ref())?;
+                self.screen_sharing_modifiers(route, flags)?;
+                keys.push((code, flags));
+            }
+            for (index, (code, flags)) in keys.into_iter().enumerate() {
+                self.screen_sharing_modifiers(route, flags).map_err(|e| {
+                    if index == 0 {
+                        e
+                    } else {
+                        TakeoverError::failed(format!("some remote text was sent; {}", e.message))
+                    }
+                })?;
+                let (down, up) = self.key_pair(code, flags)?;
+                let held = Held::press(down, up, route, None, before)?;
+                let delay = if self.remote == RemoteScreen::Mirroring {
+                    Duration::from_millis(35)
+                } else {
+                    KEY_HOLD
+                };
+                thread::sleep(delay);
+                drop(held);
+                thread::sleep(delay);
+            }
+            return Ok(());
+        }
         for character in text.chars() {
             let (code, unicode) = match character {
                 '\r' | '\n' => (36, false),
@@ -953,11 +1172,16 @@ impl Synth {
                     };
                 }
             }
-            before(None)?;
-            let held = Held::press(down, up, route, None);
-            thread::sleep(TYPE_PACE);
+            let held = Held::press(down, up, route, None, before)?;
+            // A Unicode payload needs no physical-key settling period.
+            let pace = if code == 0 && matches!(route, Route::Hid) {
+                UNICODE_PACE
+            } else {
+                TYPE_PACE
+            };
+            thread::sleep(pace);
             drop(held);
-            thread::sleep(TYPE_PACE);
+            thread::sleep(pace);
         }
         Ok(())
     }

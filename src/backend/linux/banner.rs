@@ -11,6 +11,7 @@
 //! any font it shows no text.
 
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -29,6 +30,17 @@ use x11rb::COPY_FROM_PARENT;
 
 use crate::backend::takeover::BANNER_TEXT;
 use crate::banner::READY_LINE;
+
+#[path = "overlay.rs"]
+mod overlay;
+
+pub(crate) fn annotation_surfaces() -> Result<Box<dyn crate::overlay::child::Surfaces>, String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        super::wayland::Overlay::connect().map(|surface| Box::new(surface) as _)
+    } else {
+        overlay::X11::connect().map(|surface| Box::new(surface) as _)
+    }
+}
 
 /// The name of the banner windows, for tools that look for them.
 pub const WINDOW_NAME: &str = "a11y-autopilot takeover banner";
@@ -51,13 +63,13 @@ const FONT_DIRECTORIES: &[&str] = &[
 const MAX_FONT_FILES: usize = 3000;
 
 /// A font file and the face to use in it.
-pub(super) struct FontFile {
+pub(crate) struct FontFile {
     data: Vec<u8>,
     index: u32,
 }
 
 impl FontFile {
-    pub(super) fn font(&self) -> Option<FontRef<'_>> {
+    pub(crate) fn font(&self) -> Option<FontRef<'_>> {
         FontRef::try_from_slice_and_index(&self.data, self.index).ok()
     }
 
@@ -125,7 +137,7 @@ fn font_files() -> Vec<PathBuf> {
 }
 
 /// A font that has every character of `text`.
-fn find_font(text: &str) -> Option<FontFile> {
+pub(crate) fn find_font(text: &str) -> Option<FontFile> {
     for pattern in ["sans:lang=ko", "sans-serif:lang=ko", "sans"] {
         if let Some((path, index)) = fontconfig_match(pattern) {
             if let Some(file) = read_font(&path, index) {
@@ -148,11 +160,10 @@ fn find_font(text: &str) -> Option<FontFile> {
 
 /// The text and a font that can draw it.
 pub(super) fn banner_font() -> Option<(&'static str, FontFile)> {
-    // RemoteDesktop does not expose a passive key stream to detect Esc Esc.
     let (text, fallback) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         (
-            "a11y-autopilot이 마우스와 키보드를 사용 중입니다",
-            "a11y-autopilot is using the mouse and keyboard",
+            "a11y-autopilot이 마우스와 키보드를 사용 중입니다. 키·클릭 감지는 세션 지원에 따라 달라집니다.",
+            "a11y-autopilot is using the mouse and keyboard. Key and click detection depends on the session.",
         )
     } else {
         (BANNER_TEXT, FALLBACK_TEXT)
@@ -307,9 +318,16 @@ fn failed(what: &str, error: impl std::fmt::Display) -> String {
     format!("{what}: {error}")
 }
 
-fn show() -> Result<(), String> {
+struct XBanner {
+    conn: RustConnection,
+    gc: u32,
+    depth: u8,
+    strips: Vec<Strip>,
+}
+
+fn map(font: Option<&(&str, FontFile)>) -> Result<XBanner, String> {
     let (conn, screen_num) =
-        RustConnection::connect(None).map_err(|e| failed("cannot connect to the X server", e))?;
+        super::x11::connect().map_err(|e| failed("cannot connect to the X server", e))?;
     let (root, depth) = {
         let screen = &conn.setup().roots[screen_num];
         (screen.root, screen.root_depth)
@@ -318,7 +336,7 @@ fn show() -> Result<(), String> {
     let background = format.as_ref().map_or(0x00d6_3814, |f| f.pixel(BACKGROUND));
 
     // The text image does not depend on the monitor, only the strip's width does.
-    let rendered = match (&format, banner_font()) {
+    let rendered = match (&format, font) {
         (Some(format), Some((text, file))) => file.font().map(|font| {
             let (width, rgb) = render_text(&font, text, u32::from(STRIP_HEIGHT));
             (width, format.bytes_of(&rgb))
@@ -430,31 +448,142 @@ fn show() -> Result<(), String> {
     for strip in &strips {
         draw(&conn, gc, depth, strip).map_err(|e| failed("X request", e))?;
     }
-    // Wait until the server has taken everything: a refused request shows up now.
-    conn.get_input_focus()
-        .map_err(|e| failed("X request", e))?
-        .reply()
-        .map_err(|e| failed("X request", e))?;
+    let visibility = strips
+        .iter()
+        .map(|strip| conn.get_window_attributes(strip.window))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| failed("checking the visible banner", e))?;
+    for cookie in visibility {
+        if cookie
+            .reply()
+            .map_err(|e| failed("checking the visible banner", e))?
+            .map_state
+            != xproto::MapState::VIEWABLE
+        {
+            return Err("X11 did not map a takeover banner".into());
+        }
+    }
+    Ok(XBanner {
+        conn,
+        gc,
+        depth,
+        strips,
+    })
+}
 
-    ready();
-    loop {
-        match conn.wait_for_event() {
-            Ok(Event::Expose(expose)) if expose.count == 0 => {
-                if let Some(strip) = strips.iter().find(|s| s.window == expose.window) {
-                    let _ = draw(&conn, gc, depth, strip);
+impl XBanner {
+    fn repaint(&self, event: Event) -> Result<(), String> {
+        if let Event::Expose(expose) = event {
+            if expose.count == 0 {
+                if let Some(strip) = self.strips.iter().find(|s| s.window == expose.window) {
+                    draw(&self.conn, self.gc, self.depth, strip)
+                        .map_err(|e| failed("drawing the banner", e))?;
                 }
             }
-            Ok(_) => {}
-            // The X server went away.
-            Err(_) => return Ok(()),
+        }
+        Ok(())
+    }
+
+    fn hide(self) -> Result<(), String> {
+        for strip in &self.strips {
+            self.conn
+                .destroy_window(strip.window)
+                .map_err(|e| failed("hiding the banner", e))?;
+        }
+        self.conn
+            .get_input_focus()
+            .map_err(|e| failed("hiding the banner", e))?
+            .reply()
+            .map_err(|e| failed("hiding the banner", e))?;
+        Ok(())
+    }
+}
+
+fn show() -> Result<(), String> {
+    let desktop = map(banner_font().as_ref())?;
+    ready();
+    while let Ok(event) = desktop.conn.wait_for_event() {
+        desktop.repaint(event)?;
+    }
+    Ok(())
+}
+
+pub(super) fn answer(line: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+}
+
+/// Waits for one command or a native display event, without polling the
+/// toolkit on a timer. This is shared by both Linux banner protocols.
+pub(super) fn wait_command(display: RawFd) -> Result<bool, String> {
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: display,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: both entries live for the duration of poll.
+        let res = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if res >= 0 {
+            return Ok(fds[0].revents != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(failed("waiting for a banner command", error));
+        }
+    }
+}
+
+fn worker_x11() -> Result<(), String> {
+    let font = banner_font();
+    answer("idle");
+    let mut command = String::new();
+    let mut desktop: Option<XBanner> = None;
+    loop {
+        if let Some(display) = &desktop {
+            while let Some(event) = display
+                .conn
+                .poll_for_event()
+                .map_err(|e| failed("reading banner events", e))?
+            {
+                display.repaint(event)?;
+            }
+            if !wait_command(display.conn.stream().as_raw_fd())? {
+                continue;
+            }
+        }
+        command.clear();
+        if std::io::stdin()
+            .read_line(&mut command)
+            .map_err(|e| failed("reading a banner command", e))?
+            == 0
+        {
+            return Ok(());
+        }
+        match command.trim() {
+            "show" if desktop.is_none() => {
+                desktop = Some(map(font.as_ref())?);
+                answer(READY_LINE);
+            }
+            "hide" if desktop.is_some() => {
+                desktop.take().unwrap().hide()?;
+                answer("hidden");
+            }
+            _ => return Err("unexpected banner command".into()),
         }
     }
 }
 
 /// Announces the mapped banner and ends the child when the parent closes stdin.
 pub(super) fn ready() {
-    println!("{READY_LINE}");
-    let _ = std::io::stdout().flush();
+    answer(READY_LINE);
     std::thread::spawn(|| {
         let mut buffer = [0u8; 64];
         let mut stdin = std::io::stdin().lock();
@@ -474,10 +603,23 @@ pub fn run() -> ExitCode {
     } else {
         show()
     };
+    finish(outcome)
+}
+
+pub fn run_worker() -> ExitCode {
+    let outcome = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        super::wayland::banner_worker()
+    } else {
+        worker_x11()
+    };
+    finish(outcome)
+}
+
+fn finish(outcome: Result<(), String>) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            println!("error: {message}");
+            answer(&format!("error: {}", message.replace(['\r', '\n'], " ")));
             ExitCode::FAILURE
         }
     }

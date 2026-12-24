@@ -10,7 +10,10 @@ use super::super::native;
 use super::{windows::Xserver, x, AtspiRef, Bus};
 use crate::backend::takeover::Rect;
 use crate::backend::x11_logic::{capture_area, true_color, z_pixels};
-use crate::backend::{BackendError, BackendResult, Capture, CaptureRequest, CaptureTarget};
+use crate::backend::{
+    BackendError, BackendResult, Capture, CaptureRequest, CaptureSample, CaptureStream,
+    CaptureTarget,
+};
 use crate::image::Pixels;
 
 struct NamedPixmap<'a>(&'a RustConnection, Pixmap);
@@ -201,32 +204,81 @@ fn read_pixels(
 
 pub fn capture(bus: &Bus, request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture> {
     let server = Xserver::connect().map_err(BackendError::failed)?;
-    let root_bounds = server.root_rect().map_err(BackendError::failed)?;
-    let (client, bounds) = match request.target {
+    let client = resolve_client(&server, Some(bus), &request.target)?;
+    sample(&server, client, request).map(|(capture, _)| capture)
+}
+
+pub fn stream<'a>(
+    bus: Option<&Bus>,
+    request: CaptureRequest<'a, AtspiRef>,
+) -> BackendResult<CaptureStream<'a>> {
+    let server = Xserver::connect().map_err(BackendError::failed)?;
+    let client = resolve_client(&server, bus, &request.target)?;
+    Ok(Box::new(move || {
+        if let (Some(id), CaptureTarget::Window(window)) = (client, &request.target) {
+            if server
+                .window_pid(id)
+                .is_some_and(|pid| window.app.pid != 0 && pid != window.app.pid)
+            {
+                return Err(BackendError::stale(
+                    "the X window changed owners during recording",
+                ));
+            }
+        }
+        sample(&server, client, &request)
+    }))
+}
+
+fn resolve_client(
+    server: &Xserver,
+    bus: Option<&Bus>,
+    target: &CaptureTarget<'_, AtspiRef>,
+) -> BackendResult<Option<Window>> {
+    Ok(match target {
         CaptureTarget::Window(window) => {
             let client = if let Some(id) = native::window_id(&window.element) {
                 server.native_id(id)?
             } else {
                 server
-                    .match_window(bus, &server.candidates(), window)
+                    .match_window(
+                        bus.ok_or_else(|| {
+                            BackendError::failed("accessibility bus is unavailable")
+                        })?,
+                        &server.candidates(),
+                        window,
+                    )
                     .ok_or_else(|| {
                         BackendError::failed(format!("no X window matches {:?}", window.title))
                     })?
             };
-            let bounds = server.window_rect(client).ok_or_else(|| {
-                BackendError::stale("the X window no longer has a frame; list windows again")
-            })?;
-            (Some(client), bounds)
+            Some(client)
         }
-        CaptureTarget::Display(display) => (None, display.bounds),
+        CaptureTarget::Display(_) => None,
+    })
+}
+
+fn sample(
+    server: &Xserver,
+    client: Option<Window>,
+    request: &CaptureRequest<'_, AtspiRef>,
+) -> BackendResult<CaptureSample> {
+    let root_bounds = server.root_rect().map_err(BackendError::failed)?;
+    let bounds = match request.target {
+        CaptureTarget::Window(_) => {
+            client
+                .and_then(|id| server.window_rect(id))
+                .ok_or_else(|| {
+                    BackendError::stale("the X window no longer has a frame; list windows again")
+                })?
+        }
+        CaptureTarget::Display(display) => display.bounds,
     };
     let area = capture_area(bounds, request.region, root_bounds).ok_or_else(|| {
         BackendError::failed("the requested capture area does not intersect the visible screen")
     })?;
     let size = (area.width as u16, area.height as u16);
-    let mut note = None;
-    let pixels = if let Some((window, pixmap)) = client.and_then(|w| redirected_pixmap(&server, w)) {
-        let attributes = attributes(&server, window).map_err(BackendError::failed)?;
+    let pixels = if let Some((window, pixmap)) = client.and_then(|w| redirected_pixmap(server, w)) {
+        let attributes = attributes(server, window).map_err(BackendError::failed)?;
         let geometry = x(server.conn.get_geometry(window), "reading the X window geometry")
             .and_then(|cookie| x(cookie.reply(), "reading the X window geometry"))
             .map_err(BackendError::failed)?;
@@ -240,25 +292,28 @@ pub fn capture(bus: &Bus, request: &CaptureRequest<'_, AtspiRef>) -> BackendResu
         if local.0 > f64::from(i16::MAX) || local.1 > f64::from(i16::MAX) {
             return Err(BackendError::failed("the capture origin is outside the X protocol coordinate range"));
         }
-        read_pixels(&server, pixmap.1, &attributes, (local.0 as i16, local.1 as i16), size)
+        read_pixels(server, pixmap.1, &attributes, (local.0 as i16, local.1 as i16), size)
     } else {
         if let Some(window) = client {
-            if attributes(&server, window).map_err(BackendError::failed)?.map_state != MapState::VIEWABLE {
+            if attributes(server, window).map_err(BackendError::failed)?.map_state != MapState::VIEWABLE {
                 return Err(BackendError::failed("this X window is not visible; restore it before capturing"));
             }
-            if obscured(&server, window, area) {
-                note = Some("This X server did not provide the window's own pixels; another window covers part of the screen capture.".into());
+            if obscured(server, window, area) {
+                return Err(BackendError::failed("another window covers this area and the X server has no isolated pixels; inspect accessibility or capture the display instead"));
             }
         }
         if area.x > f64::from(i16::MAX) || area.y > f64::from(i16::MAX) {
             return Err(BackendError::failed("the capture origin is outside the X protocol coordinate range"));
         }
-        let attributes = attributes(&server, server.root).map_err(BackendError::failed)?;
-        read_pixels(&server, server.root, &attributes, (area.x as i16, area.y as i16), size)
+        let attributes = attributes(server, server.root).map_err(BackendError::failed)?;
+        read_pixels(server, server.root, &attributes, (area.x as i16, area.y as i16), size)
     }.map_err(BackendError::failed)?;
-    Ok(Capture {
-        pixels,
-        area: Some(area),
-        note,
-    })
+    Ok((
+        Capture {
+            pixels,
+            area: Some(area),
+            note: None,
+        },
+        client.map(|_| bounds),
+    ))
 }

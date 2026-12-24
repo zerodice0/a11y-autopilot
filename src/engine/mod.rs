@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -17,9 +17,12 @@ use crate::safety;
 pub(crate) mod capture;
 pub(crate) mod find;
 pub(crate) mod frames;
+pub(crate) mod handles;
 pub(crate) mod menu;
 pub mod plan;
-mod refs;
+pub(crate) mod record;
+
+pub(crate) mod refs;
 mod run;
 mod tracked;
 mod tree;
@@ -167,7 +170,7 @@ pub(crate) fn rect_json(r: Rect) -> Value {
 impl WindowRow {
     pub(crate) fn from_info<E>(id: u32, win: &WindowInfo<E>, state: WindowState) -> Self {
         Self {
-            id: format!("w{id}"),
+            id: format_window_id(id),
             app: win.app.name.clone(),
             app_id: win.app.app_id().to_string(),
             title: win.title.clone(),
@@ -181,6 +184,9 @@ impl WindowRow {
             "id": self.id, "app": self.app, "appId": self.app_id,
             "title": self.title, "pid": self.pid,
         });
+        if handles::is_private() {
+            row["private"] = json!(true);
+        }
         if let Some(frame) = self.state.frame {
             row["x"] = json!(frame.x);
             row["y"] = json!(frame.y);
@@ -234,7 +240,8 @@ struct Observed {
 }
 
 pub struct Engine<B: Backend> {
-    pub(crate) backend: B,
+    pub(crate) backend: Arc<B>,
+    pub(crate) overlay: crate::overlay::Overlay<B>,
     pub(crate) cfg: EngineConfig,
     pub(crate) refs: Mutex<RefTable<B::Element>>,
     windows: Mutex<WindowRegistry<B::Element>>,
@@ -245,22 +252,17 @@ pub struct Engine<B: Backend> {
 }
 
 fn parse_window_id(s: &str) -> Option<u32> {
-    let t = s.trim();
-    let digits = t
-        .strip_prefix('w')
-        .or_else(|| t.strip_prefix('W'))
-        .unwrap_or(t);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    handles::parse(s, 'w')
 }
 
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B, cfg: EngineConfig) -> Self {
         let lock = InputLock::new(cfg.lock_path.clone());
+        let backend = Arc::new(backend);
+        let overlay = crate::overlay::Overlay::new(backend.clone());
         Self {
             backend,
+            overlay,
             cfg,
             refs: Mutex::new(RefTable::new()),
             windows: Mutex::new(WindowRegistry::new()),
@@ -309,7 +311,7 @@ impl<B: Backend> Engine<B> {
             ToolError::new(
                 "invalid_window",
                 format!(
-                    "'{id}' is not a window id; use an id returned by desktop_windows (e.g. w1)"
+                    "'{id}' is not a window id for this desktop; use an id returned by desktop_windows"
                 ),
             )
         })?;
@@ -322,7 +324,10 @@ impl<B: Backend> Engine<B> {
             .ok_or_else(|| {
                 ToolError::new(
                     "unknown_window",
-                    format!("window w{n} is unknown; call desktop_windows first"),
+                    format!(
+                        "window {} is unknown; call desktop_windows first",
+                        format_window_id(n)
+                    ),
                 )
             })?;
         if safety::forbidden_reason(&info.app).is_some() {
@@ -335,7 +340,10 @@ impl<B: Backend> Engine<B> {
             Ok(_) => Ok((n, info)),
             Err(e) if e.kind == ErrorKind::Stale => Err(ToolError::new(
                 "window_gone",
-                format!("window w{n} no longer exists; call desktop_windows again"),
+                format!(
+                    "window {} no longer exists; call desktop_windows again",
+                    format_window_id(n)
+                ),
             )),
             Err(e) => Err(e.into()),
         }
@@ -367,7 +375,7 @@ impl<B: Backend> Engine<B> {
                 let candidates: Vec<String> = rows
                     .iter()
                     .map(|(id, w)| {
-                        format!("{} \"{}\" ({})", format_window_id(*id), w.title, w.app.name)
+                        format!("{} {:?} ({})", format_window_id(*id), w.title, w.app.name)
                     })
                     .collect();
                 Err(ToolError::new(
@@ -387,7 +395,7 @@ impl<B: Backend> Engine<B> {
         reference: &str,
     ) -> Result<(u32, RefEntry<B::Element>), ToolError> {
         let id = parse_ref(reference).ok_or_else(|| {
-            ToolError::new("invalid_ref", format!("{reference:?} is not an element ref; use an eN ref from desktop_observe or desktop_find"))
+            ToolError::new("invalid_ref", format!("{reference:?} is not an element ref for this desktop; use a ref from desktop_observe or desktop_find"))
         })?;
         self.refs
             .lock()
@@ -455,7 +463,10 @@ impl<B: Backend> Engine<B> {
                 if entry.window != wid {
                     return Err(ToolError::new(
                         "wrong_window",
-                        format!("{reference} belongs to window w{}", entry.window),
+                        format!(
+                            "{reference} belongs to window {}",
+                            format_window_id(entry.window)
+                        ),
                     ));
                 }
                 self.read_ref(&entry, ReadOpts::IDENTITY)?;
@@ -491,6 +502,49 @@ impl<B: Backend> Engine<B> {
                 .map(|n| refs.intern(&n.element, &n.info.role, n.info.name.as_deref(), wid))
                 .collect()
         };
+        if cfg!(target_os = "macos")
+            && root.is_none()
+            && opts.max_depth.is_none()
+            && collected.reliable
+            && !tree.truncated
+            && tree.nodes.iter().all(|node| node.hidden_children == 0)
+        {
+            let mut counts = HashMap::new();
+            for n in &tree.nodes {
+                if let Some(name) = n.info.name.as_deref() {
+                    *counts.entry((n.info.role.as_str(), name)).or_insert(0u32) += 1;
+                }
+            }
+            let mut refs = self.refs.lock().unwrap();
+            for (n, id) in tree.nodes.iter().zip(&ref_ids) {
+                let unique = n
+                    .info
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| counts.get(&(n.info.role.as_str(), name)) == Some(&1));
+                refs.mark_unique(*id, unique);
+            }
+            let mut unique_rows = HashMap::new();
+            for (indexes, signature) in refs::row_signatures(tree) {
+                unique_rows
+                    .entry(signature)
+                    .and_modify(|existing| *existing = None)
+                    .or_insert(Some(indexes));
+            }
+            for (signature, indexes) in unique_rows {
+                if let Some(indexes) = indexes {
+                    for (offset, index) in indexes.into_iter().enumerate() {
+                        refs.mark_row(
+                            ref_ids[index],
+                            refs::RowRef {
+                                signature: signature.clone(),
+                                offset,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         let rendered = render(tree, &ref_ids);
         let diff = if root.is_none() {
             let next = Observed {
@@ -515,8 +569,11 @@ impl<B: Backend> Engine<B> {
             None
         };
 
+        let minimized = self.backend.window_minimized(win);
+        let status = if minimized { " (minimized)" } else { "" };
         let header = format!(
-            "window w{wid} {:?} · app {} ({}) · pid {} · {} nodes",
+            "window {} {:?}{status} · app {} ({}) · pid {} · {} nodes",
+            format_window_id(wid),
             win.title,
             win.app.name,
             win.app.app_id(),
@@ -527,7 +584,7 @@ impl<B: Backend> Engine<B> {
         let no_accessible_content = root.is_none() && collected.no_accessible_content();
         if let Some(position) = position.filter(|_| tree.nodes.len() < self.cfg.snapshot_max_nodes)
         {
-            if let Ok(tracked) = Tracked::new(&self.backend, collected, position) {
+            if let Ok(tracked) = Tracked::new(self.backend(), collected, position) {
                 self.put_tracked(wid, tracked);
             }
         }
@@ -557,7 +614,7 @@ impl<B: Backend> Engine<B> {
             out.push_str(&format!(
                 "… truncated at {} nodes or {} s; pass a smaller maxDepth to see a shallower level completely\n",
                 max_nodes,
-                self.cfg.walk_budget.as_secs()
+                self.cfg.walk_budget.min(B::WALK_BUDGET).as_secs()
             ));
         } else if no_accessible_content {
             out.push_str(tree::NO_ACCESSIBLE_CONTENT);
@@ -593,7 +650,8 @@ fn render_diff(
         .map(|(_, t)| format!("- {}", strip(t)))
         .collect();
     let mut out = format!(
-        "window w{wid} {:?} · diff against the previous observation (+{} -{} ~{}, {} nodes now)\n",
+        "window {} {:?} · diff against the previous observation (+{} -{} ~{}, {} nodes now)\n",
+        format_window_id(wid),
         title,
         added.len(),
         removed.len(),

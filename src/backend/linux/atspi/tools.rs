@@ -1,18 +1,28 @@
 //! Text editing, metadata, hit testing and menu navigation on the accessibility bus.
 
+#[path = "../background/text.rs"]
+mod background;
+
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use futures_lite::future::{block_on, zip};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::{
-    backend_error, join_all, state, value_f64, value_i32, value_string, AtspiRef, Bus, BusResult,
-    IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_COMPONENT, IFACE_EDITABLE_TEXT, IFACE_TEXT,
-    IFACE_VALUE, ROOT_PATH,
+    backend_error, join_all, popup_trigger, state, value_f64, value_i32, value_string, AtspiRef,
+    Bus, BusResult, IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_COMPONENT, IFACE_EDITABLE_TEXT,
+    IFACE_TEXT, IFACE_VALUE, ROOT_PATH,
 };
-use crate::backend::{BackendError, BackendResult, ErrorKind, InsertAt, ReadOpts, Rect};
+use crate::backend::{
+    BackendError, BackendResult, Check, ErrorKind, InsertAt, NodeInfo, ReadOpts, Rect,
+    TextUnit as Offsets, ValueArg,
+};
 use crate::roles::normalize_atspi_role;
+
+type TopLevels = Vec<(AtspiRef, Option<String>)>;
 
 const COLLECTION: &str = "org.a11y.atspi.Collection";
 const SELECTION: &str = "org.a11y.atspi.Selection";
@@ -22,25 +32,20 @@ const DEPTH_LIMIT: usize = 64;
 const BATCH: usize = 64;
 type Reference = (String, OwnedObjectPath);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkKind {
+    Focus,
+    MenuBar,
+    MenuItems,
+    OpenMenus,
+}
+
 fn reference((bus, path): Reference, epoch: u64) -> Option<AtspiRef> {
     (!bus.is_empty() && path.as_str() != "/org/a11y/atspi/null")
         .then(|| AtspiRef::new(&bus, path.as_str()).on_bus(epoch))
 }
 
-#[derive(Clone, Copy)]
-enum Offsets {
-    Scalars,
-    Utf16,
-}
-
 impl Offsets {
-    fn of(self, text: &str) -> usize {
-        match self {
-            Self::Scalars => text.chars().count(),
-            Self::Utf16 => text.encode_utf16().count(),
-        }
-    }
-
     fn byte(self, text: &str, offset: i32) -> Option<usize> {
         let wanted = usize::try_from(offset).ok()?;
         let mut n = 0;
@@ -93,70 +98,573 @@ fn relation_name(kind: u32) -> Option<&'static str> {
     })
 }
 
+fn activation_rank(name: &str, allow_open: bool) -> Option<u8> {
+    match name {
+        "press" | "click" | "activate" | "dodefault" | "default.activate" | "button.activate" => {
+            Some(0)
+        }
+        "jump" | "toggle" | "check" | "uncheck" | "select" => Some(1),
+        "open" | "show menu" | "showmenu" if allow_open => Some(2),
+        _ => None,
+    }
+}
+
+fn combo_role(role: &str) -> bool {
+    matches!(
+        role,
+        "combo box" | "combo box menu button" | "combobox" | "comboboxmenubutton"
+    )
+}
+
+fn check_mutable(info: &NodeInfo) -> BackendResult<()> {
+    if info.secure {
+        return Err(BackendError::new(
+            ErrorKind::Permission,
+            "this is a password field",
+        ));
+    }
+    if info.states.disabled {
+        return Err(BackendError::failed(
+            "the control is disabled; nothing was sent",
+        ));
+    }
+    if info.hidden {
+        return Err(BackendError::failed(
+            "the control is hidden; nothing was sent",
+        ));
+    }
+    Ok(())
+}
+
+fn confirm<T>(
+    mut read: impl FnMut() -> BackendResult<T>,
+    matches: impl Fn(&T) -> bool,
+) -> BackendResult<T> {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        let actual = read()?;
+        if matches(&actual) || Instant::now() >= deadline {
+            return Ok(actual);
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 impl Bus {
+    pub(crate) fn enabled(&self, el: &AtspiRef) -> BackendResult<(String, Vec<u32>)> {
+        let (role, words) = self
+            .role_and_state(el)
+            .map_err(|e| backend_error(&e, "identifying the control"))?;
+        if !state::has(&words, state::ENABLED) && !state::has(&words, state::SENSITIVE) {
+            return Err(BackendError::failed(
+                "the control is disabled; nothing was sent",
+            ));
+        }
+        if !state::has(&words, state::VISIBLE) && !state::has(&words, state::SHOWING) {
+            return Err(BackendError::failed(
+                "the control is hidden; nothing was sent",
+            ));
+        }
+        Ok((role, words))
+    }
+
+    /// An `enabled` control that accessibility may change: never a password field.
+    fn changeable(&self, el: &AtspiRef) -> BackendResult<(String, Vec<u32>)> {
+        let control = self.enabled(el)?;
+        if control.0 == "password text" {
+            return Err(BackendError::new(
+                ErrorKind::Permission,
+                "this is a password field",
+            ));
+        }
+        Ok(control)
+    }
+
     pub(crate) fn press(&self, el: &AtspiRef) -> BackendResult<bool> {
-        let actions = self
-            .call(el, super::IFACE_ACTION, "GetActions", &())
-            .and_then(|r| r.body().deserialize::<Vec<(String, String, String)>>())
-            .map_err(|e| backend_error(&e, "reading activation actions"))?;
-        let activation = |name: &str| {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "press"
-                    | "click"
-                    | "activate"
-                    | "jump"
-                    | "toggle"
-                    | "open"
-                    | "show menu"
-                    | "showmenu"
-                    | "check"
-                    | "uncheck"
-                    | "select"
-                    | "default.activate"
-                    | "button.activate"
-            )
-        };
-        let index =
-            if actions.len() == 1 || actions.first().is_some_and(|(name, _, _)| activation(name)) {
-                Some(0)
-            } else {
-                block_on(join_all((0..actions.len()).map(|i| async move {
-                    self.call_async(el, super::IFACE_ACTION, "GetName", &(i as i32,))
-                        .await
-                        .and_then(|r| r.body().deserialize::<String>())
-                })))
-                .iter()
-                .zip(&actions)
-                .position(|(plain, (localized, _, _))| {
-                    plain.as_ref().map_or_else(
-                        |_| activation(localized),
-                        |name| {
-                            if name.is_empty() {
-                                activation(localized)
-                            } else {
-                                activation(name)
-                            }
-                        },
-                    )
-                })
+        let (role, _) = self.changeable(el)?;
+        self.press_control(el, &role, popup_trigger(&role))
+    }
+
+    pub(crate) fn press_verified(&self, el: &AtspiRef, info: &NodeInfo) -> BackendResult<bool> {
+        check_mutable(info)?;
+        self.press_control(el, &info.role, info.popup_trigger)
+    }
+
+    fn press_control(
+        &self,
+        el: &AtspiRef,
+        role: &str,
+        may_be_trigger: bool,
+    ) -> BackendResult<bool> {
+        let (combo, triples) = block_on(zip(
+            self.combo_ancestor(el, role, may_be_trigger),
+            self.action_triples(el),
+        ));
+        if let Some(combo) = combo {
+            self.refuse_combo_popup(&combo)?;
+        }
+        // A single action is the default regardless of its localized name.
+        // Selection-only controls and multi-action controls still need live resolution.
+        match triples {
+            Ok(triples) if triples.is_empty() => self.select_child(el),
+            Ok(triples) if triples.len() == 1 => self
+                .do_action(el, 0)
+                .map_err(|e| backend_error(&e, "performing the activation action")),
+            Ok(triples) => self.activate(el, block_on(self.named_actions(el, triples)), true),
+            Err(e) => {
+                let error = backend_error(&e, "reading activation actions");
+                if error.kind == ErrorKind::Unsupported {
+                    self.select_child(el)
+                } else {
+                    Err(error)
+                }
             }
+        }
+    }
+
+    pub(crate) fn guard_popup_action(&self, el: &AtspiRef) -> BackendResult<()> {
+        let role = block_on(self.role_name_async(el))
+            .map_err(|e| backend_error(&e, "identifying the popup control"))?;
+        self.guard_popup_role(el, &role, popup_trigger(&role))
+    }
+
+    fn guard_popup_role(
+        &self,
+        el: &AtspiRef,
+        role: &str,
+        may_be_trigger: bool,
+    ) -> BackendResult<()> {
+        if let Some(combo) = block_on(self.combo_ancestor(el, role, may_be_trigger)) {
+            self.refuse_combo_popup(&combo)?;
+        }
+        Ok(())
+    }
+
+    async fn combo_ancestor(
+        &self,
+        el: &AtspiRef,
+        role: &str,
+        may_be_trigger: bool,
+    ) -> Option<AtspiRef> {
+        if combo_role(role) {
+            return Some(el.clone());
+        }
+        // GTK4 exposes the popup button as a descendant of the combo.
+        if !may_be_trigger {
+            return None;
+        }
+        let mut node = el.clone();
+        for _ in 0..4 {
+            let parent = self.parent_async(&node).await.ok()??;
+            let role = self.role_name_async(&parent).await.ok()?;
+            if combo_role(&role) {
+                return Some(parent);
+            }
+            if !matches!(
+                role.as_str(),
+                "filler" | "panel" | "section" | "generic" | "unknown"
+            ) {
+                break;
+            }
+            node = parent;
+        }
+        None
+    }
+
+    pub(crate) fn press_choice(&self, el: &AtspiRef, path: &[String]) -> BackendResult<bool> {
+        let (role, _) = self.changeable(el)?;
+        if !combo_role(&role) {
+            return Ok(false);
+        }
+        let [wanted] = path else {
+            return Err(BackendError::failed(
+                "a combo box needs one exact option name; nothing was sent",
+            ));
+        };
+        self.select_combo(el, wanted)
+    }
+
+    pub(crate) fn activate_menu_item(&self, el: &AtspiRef) -> BackendResult<()> {
+        let (identity, actions) =
+            block_on(zip(self.role_and_state_async(el), self.actions_async(el)));
+        let (role, words) =
+            identity.map_err(|e| backend_error(&e, "verifying the menu command"))?;
+        if !matches!(
+            role.as_str(),
+            "menu item" | "check menu item" | "radio menu item" | "menu" | "push button"
+        ) || (!state::has(&words, state::ENABLED) && !state::has(&words, state::SENSITIVE))
+        {
+            return Err(BackendError::failed(
+                "the menu command is no longer enabled; nothing was sent",
+            ));
+        }
+        let actions = actions.map_err(|e| backend_error(&e, "reading activation actions"))?;
+        if self.activate(el, actions, false)? {
+            Ok(())
+        } else {
+            Err(BackendError::unsupported(
+                "the toolkit refused the menu command",
+            ))
+        }
+    }
+
+    fn activate_action(&self, el: &AtspiRef, allow_open: bool) -> BackendResult<bool> {
+        let actions = block_on(self.actions_async(el))
+            .map_err(|e| backend_error(&e, "reading activation actions"))?;
+        self.activate(el, actions, allow_open)
+    }
+
+    fn activate(
+        &self,
+        el: &AtspiRef,
+        actions: super::Actions,
+        allow_open: bool,
+    ) -> BackendResult<bool> {
+        let index = actions
+            .names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| Some((activation_rank(name, allow_open)?, i)))
+            .min()
+            .map(|(_, i)| i)
+            // Java reports only a localized name for its single action.
+            .or_else(|| match actions.names.as_slice() {
+                [only] => (allow_open || activation_rank(only, true).is_none()).then_some(0),
+                _ => None,
+            })
             .ok_or_else(|| {
                 BackendError::unsupported(format!(
                     "the element advertises no activation action; available: {}",
-                    if actions.is_empty() {
-                        "none".to_string()
+                    if actions.names.is_empty() {
+                        "none".into()
                     } else {
-                        actions
-                            .into_iter()
-                            .map(|(n, _, _)| n)
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        actions.names.join(", ")
                     },
                 ))
             })?;
         self.do_action(el, index as i32)
             .map_err(|e| backend_error(&e, "performing the activation action"))
+    }
+
+    fn toolkit(&self, el: &AtspiRef) -> String {
+        let root = AtspiRef::new(&el.bus, ROOT_PATH).on_bus(self.epoch);
+        self.get_property(&root, IFACE_APPLICATION, "ToolkitName")
+            .ok()
+            .and_then(|v| value_string(&v))
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn combo_choices(&self, el: &AtspiRef) -> BackendResult<Vec<(AtspiRef, String)>> {
+        let mut containers = vec![el.clone()];
+        let mut options = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(parent) = containers.pop() {
+            if !seen.insert(parent.clone()) {
+                continue;
+            }
+            let children = self
+                .children(&parent)
+                .map_err(|e| backend_error(&e, "reading combo-box options"))?;
+            for child in children {
+                if child.bus != el.bus {
+                    continue;
+                }
+                let core = block_on(self.core_async(&child, false))
+                    .map_err(|e| backend_error(&e, "reading a combo-box option"))?;
+                if matches!(
+                    core.role_name.as_str(),
+                    "menu"
+                        | "popup menu"
+                        | "list"
+                        | "list box"
+                        | "panel"
+                        | "scroll pane"
+                        | "viewport"
+                        | "filler"
+                        | "section"
+                ) {
+                    containers.push(child);
+                } else if matches!(
+                    core.role_name.as_str(),
+                    "menu item"
+                        | "check menu item"
+                        | "radio menu item"
+                        | "list item"
+                        | "list box option"
+                        | "menu list option"
+                        | "option"
+                        | "check box"
+                        | "radio button"
+                        | "table cell"
+                ) {
+                    let label = match core.name.filter(|s| !s.is_empty()) {
+                        Some(name) => name,
+                        None => self.full_text(&child).unwrap_or_default(),
+                    };
+                    if !label.is_empty() {
+                        options.push((child, label));
+                    }
+                }
+                if seen.len() + containers.len() + options.len() > NODE_LIMIT {
+                    return Err(BackendError::failed(
+                        "the combo box exposes too many options; nothing was sent",
+                    ));
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    fn labels(options: &[(AtspiRef, String)]) -> String {
+        let mut labels = options
+            .iter()
+            .take(20)
+            .map(|(_, name)| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if labels.is_empty() {
+            labels.push_str("none exposed");
+        } else if options.len() > 20 {
+            labels.push_str(", …");
+        }
+        labels
+    }
+
+    pub(crate) fn refuse_combo_popup(&self, el: &AtspiRef) -> BackendResult<()> {
+        let toolkit = self.toolkit(el);
+        // Chromium's AX open does not grab the keyboard; native popup widgets can.
+        if toolkit.starts_with("chrom") {
+            return Ok(());
+        }
+        let options = self.combo_choices(el).unwrap_or_default();
+        Err(BackendError::failed(format!(
+            "opening this combo box can grab the user's keyboard; nothing was sent. Use setValue with an exact option name where the toolkit supports it. Options: {}",
+            Self::labels(&options),
+        )))
+    }
+
+    pub(crate) fn select_combo(&self, el: &AtspiRef, wanted: &str) -> BackendResult<bool> {
+        let (role, _) = self.changeable(el)?;
+        if !combo_role(&role) {
+            return Ok(false);
+        }
+        let options = self.combo_choices(el)?;
+        let mut matches = options.iter().filter(|(_, name)| name == wanted);
+        let option = matches.next().filter(|_| matches.next().is_none());
+        let Some((option, _)) = option else {
+            return Err(BackendError::failed(format!(
+                "expected one exact option {wanted:?}; nothing was sent. Options: {}",
+                Self::labels(&options),
+            )));
+        };
+        let toolkit = self.toolkit(el);
+        if toolkit == "qt" {
+            return Err(BackendError::failed(format!(
+                "Qt exposes list-row actions but not a combo-box choice; nothing was sent. Options: {}",
+                Self::labels(&options),
+            )));
+        }
+        let has_selection = self
+            .interfaces(el)
+            .is_ok_and(|interfaces| interfaces.iter().any(|i| i == SELECTION));
+        let read = || {
+            let selected = has_selection
+                .then(|| {
+                    self.call(el, SELECTION, "GetSelectedChild", &(0i32,))
+                        .and_then(|r| r.body().deserialize::<Reference>())
+                        .ok()
+                        .and_then(|r| reference(r, self.epoch))
+                })
+                .flatten();
+            if let Some(selected) = selected {
+                if let Some((_, name)) = options.iter().find(|(row, _)| selected == *row) {
+                    return Ok(Some(name.clone()));
+                }
+            }
+            if let Ok(words) = block_on(self.state_words_async(option)) {
+                if state::has(&words, state::SELECTED) || state::has(&words, state::CHECKED) {
+                    return Ok(Some(wanted.to_owned()));
+                }
+            }
+            Ok(self.full_text(el).ok())
+        };
+        let chosen = |actual: &Option<String>| actual.as_deref() == Some(wanted);
+        if chosen(&read()?) {
+            return Ok(true);
+        }
+        let (_, words) = self
+            .role_and_state(option)
+            .map_err(|e| backend_error(&e, "revalidating the combo-box option"))?;
+        if !state::has(&words, state::ENABLED) && !state::has(&words, state::SENSITIVE) {
+            return Err(BackendError::failed(format!(
+                "option {wanted:?} is disabled; nothing was sent"
+            )));
+        }
+        if !self.activate_action(option, false)? {
+            return Err(BackendError::failed(format!(
+                "the toolkit refused the choice {wanted:?}"
+            )));
+        }
+        let actual = confirm(read, chosen)?;
+        if !chosen(&actual) {
+            return Err(BackendError::failed(format!(
+                "sent the choice {wanted:?}, but the combo box reports {actual:?}; inspect it before retrying",
+            )));
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn set_control_value(&self, el: &AtspiRef, value: &ValueArg) -> BackendResult<()> {
+        let (role, words) = self.changeable(el)?;
+        let checked = super::super::check_state(&role, &words);
+        self.set_control_value_checked(el, value, &role, checked, popup_trigger(&role))
+    }
+
+    pub(crate) fn set_control_value_verified(
+        &self,
+        el: &AtspiRef,
+        value: &ValueArg,
+        info: &NodeInfo,
+    ) -> BackendResult<()> {
+        check_mutable(info)?;
+        self.set_control_value_checked(
+            el,
+            value,
+            &info.role,
+            info.states.checked,
+            info.popup_trigger,
+        )
+    }
+
+    fn set_control_value_checked(
+        &self,
+        el: &AtspiRef,
+        value: &ValueArg,
+        role: &str,
+        checked: Option<Check>,
+        may_be_trigger: bool,
+    ) -> BackendResult<()> {
+        if let ValueArg::Bool(wanted) = value {
+            self.guard_popup_role(el, role, may_be_trigger)?;
+            let read = || {
+                self.role_and_state(el)
+                    .map_err(|e| backend_error(&e, "reading the check state"))
+                    .map(|(role, words)| super::super::check_state(&role, &words))
+            };
+            let current =
+                checked.ok_or_else(|| BackendError::unsupported("the element is not checkable"))?;
+            let want = Some(if *wanted {
+                crate::backend::Check::On
+            } else {
+                crate::backend::Check::Off
+            });
+            if Some(current) != want
+                && (!self.activate_action(el, false)?
+                    || confirm(read, |state| *state == want)? != want)
+            {
+                return Err(BackendError::failed(
+                    "the requested check state was not confirmed; inspect it before retrying",
+                ));
+            }
+            return Ok(());
+        }
+        if combo_role(role) {
+            return match value {
+                ValueArg::Text(wanted) => self.select_combo(el, wanted).map(|_| ()),
+                _ => Err(BackendError::failed(
+                    "a combo box needs an exact option name; nothing was sent",
+                )),
+            };
+        }
+        let ctx = "setting the value";
+        let interfaces = self.interfaces(el).map_err(|e| backend_error(&e, ctx))?;
+        let has = |iface: &str| interfaces.iter().any(|i| i == iface);
+        if has(IFACE_VALUE) {
+            let read = |key| {
+                self.get_property(el, IFACE_VALUE, key)
+                    .map_err(|e| backend_error(&e, "reading the numeric value"))
+                    .and_then(|v| {
+                        value_f64(&v).filter(|n| n.is_finite()).ok_or_else(|| {
+                            BackendError::failed("the toolkit returned no finite numeric value")
+                        })
+                    })
+            };
+            let wanted: f64 = match value {
+                ValueArg::Number(n) => *n,
+                ValueArg::Text(s) => s.trim().parse().map_err(|_| {
+                    BackendError::failed("expected a finite number; nothing was sent")
+                })?,
+                ValueArg::Bool(_) => unreachable!(),
+            };
+            if !wanted.is_finite() {
+                return Err(BackendError::failed(
+                    "expected a finite number; nothing was sent",
+                ));
+            }
+            let (min, max) = (read("MinimumValue").ok(), read("MaximumValue").ok());
+            if min.is_some_and(|n| wanted < n) || max.is_some_and(|n| wanted > n) {
+                return Err(BackendError::failed(format!(
+                    "{wanted} is outside the control's range ({min:?} to {max:?}); nothing was sent",
+                )));
+            }
+            self.set_property(el, IFACE_VALUE, "CurrentValue", Value::from(wanted))
+                .map_err(|e| backend_error(&e, ctx))?;
+            let actual = confirm(|| read("CurrentValue"), |n| *n == wanted).map_err(|e| {
+                BackendError::new(
+                    e.kind,
+                    format!(
+                        "number was sent but not confirmed: {}; inspect before retrying",
+                        e.message
+                    ),
+                )
+            })?;
+            return if actual == wanted {
+                Ok(())
+            } else {
+                Err(BackendError::failed(format!(
+                    "sent {wanted}, but the control reads {actual} (rounded or not applied); inspect it before retrying",
+                )))
+            };
+        }
+        if !has(IFACE_EDITABLE_TEXT) || !has(IFACE_TEXT) {
+            return Err(BackendError::unsupported(
+                "the element has no readable editable text or numeric value",
+            ));
+        }
+        let number;
+        let text = match value {
+            ValueArg::Text(text) => text,
+            ValueArg::Number(n) => {
+                number = n.to_string();
+                &number
+            }
+            ValueArg::Bool(_) => unreachable!(),
+        };
+        if !self
+            .set_text_contents(el, text)
+            .map_err(|e| backend_error(&e, ctx))?
+        {
+            return Err(BackendError::failed(
+                "the element refused the new text (read-only?)",
+            ));
+        }
+        let actual = confirm(|| self.full_text(el), |actual| actual == text).map_err(|e| {
+            BackendError::new(
+                e.kind,
+                format!(
+                    "text was sent but not confirmed: {}; inspect before retrying",
+                    e.message
+                ),
+            )
+        })?;
+        if actual != *text {
+            return Err(BackendError::failed(format!(
+                "sent {} characters, but the field did not retain the requested text (it reads {} characters); inspect it before retrying",
+                text.chars().count(), actual.chars().count(),
+            )));
+        }
+        Ok(())
     }
 
     fn text_element(&self, el: &AtspiRef) -> BackendResult<Vec<u32>> {
@@ -182,12 +690,16 @@ impl Bus {
             })
     }
 
-    fn qt_text(&self, el: &AtspiRef) -> bool {
-        let root = AtspiRef::new(&el.bus, ROOT_PATH);
-        self.get_property(&root, IFACE_APPLICATION, "ToolkitName")
-            .ok()
-            .and_then(|v| value_string(&v))
-            .is_some_and(|name| name.eq_ignore_ascii_case("qt"))
+    pub(crate) fn focused_text_length(&self, el: &AtspiRef) -> BackendResult<Option<usize>> {
+        let words = self.text_element(el)?;
+        if !state::has(&words, state::FOCUSED) || !state::has(&words, state::MULTI_LINE) {
+            return Ok(None);
+        }
+        self.text_count(el).map(|count| Some(count as usize))
+    }
+
+    pub(crate) fn qt_text(&self, el: &AtspiRef) -> bool {
+        self.toolkit(el) == "qt"
     }
 
     fn text_snapshot(&self, el: &AtspiRef) -> BackendResult<(String, i32)> {
@@ -198,7 +710,14 @@ impl Bus {
     }
 
     pub(crate) fn full_text(&self, el: &AtspiRef) -> BackendResult<String> {
-        self.text_element(el)?;
+        let role = block_on(self.role_name_async(el))
+            .map_err(|e| backend_error(&e, "identifying the text element"))?;
+        if role == "password text" {
+            return Err(BackendError::new(
+                ErrorKind::Permission,
+                "the text of a secure field is not accessible",
+            ));
+        }
         self.text_snapshot(el).map(|(text, _)| text)
     }
 
@@ -367,35 +886,44 @@ impl Bus {
     }
 
     pub(crate) fn parent(&self, el: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
-        let property = self
-            .call(
+        block_on(self.parent_async(el))
+    }
+
+    async fn parent_async(&self, el: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
+        self.parent_ref(el).await.or_else(|e| {
+            let error = backend_error(&e, "reading the element's parent");
+            if error.kind == ErrorKind::Unsupported {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    pub(super) async fn parent_ref(&self, el: &AtspiRef) -> super::BusResult<Option<AtspiRef>> {
+        let reply = self
+            .call_async(
                 el,
                 super::IFACE_PROPERTIES,
                 "Get",
                 &(IFACE_ACCESSIBLE, "Parent"),
             )
-            .and_then(|r| {
-                r.body()
-                    .deserialize::<zbus::zvariant::Value<'_>>()
-                    .and_then(|v| Reference::try_from(v).map_err(zbus::Error::from))
-            });
-        property
-            .map(|r| reference(r, self.epoch))
-            .or_else(|e| {
-                let error = backend_error(&e, "reading the element's parent");
-                if error.kind == ErrorKind::Unsupported {
-                    Ok(None)
-                } else {
-                    Err(error)
-                }
-            })
-            .map(|r| r.filter(|parent| parent != el))
+            .await?;
+        let body = reply.body();
+        let value = body.deserialize::<zbus::zvariant::Value<'_>>()?;
+        Ok(reference(Reference::try_from(value)?, self.epoch).filter(|parent| parent != el))
     }
 
     pub(crate) fn attributes(&self, el: &AtspiRef) -> BackendResult<Vec<(String, String)>> {
         let core = block_on(self.core_async(el, true))
             .map_err(|e| backend_error(&e, "reading element attributes"))?;
-        let interfaces = core.interfaces.unwrap_or_default();
+        let body = core.interfaces.map(|reply| reply.body());
+        let interfaces: Vec<&str> = body
+            .as_ref()
+            .map(|body| body.deserialize())
+            .transpose()
+            .map_err(|e| backend_error(&e, "reading element interfaces"))?
+            .unwrap_or_default();
         let secure = normalize_atspi_role(&core.role_name, false) == "securetextfield";
         let mut attributes = BTreeMap::from([
             ("nativeRole".to_string(), core.role_name),
@@ -419,7 +947,7 @@ impl Bus {
             (IFACE_ACCESSIBLE, "Description", "description"),
             (IFACE_ACCESSIBLE, "HelpText", "help"),
         ];
-        let has = |iface| interfaces.iter().any(|i| i == iface);
+        let has = |iface| interfaces.contains(&iface);
         if has(IFACE_VALUE) {
             properties.extend([
                 (IFACE_VALUE, "MinimumValue", "minimumValue"),
@@ -567,6 +1095,53 @@ impl Bus {
         ))
     }
 
+    pub(crate) fn contains_element(&self, ancestor: &AtspiRef, target: &AtspiRef) -> bool {
+        let mut current = target.clone();
+        for _ in 0..DEPTH_LIMIT {
+            if current == *ancestor {
+                return true;
+            }
+            if current.bus != ancestor.bus {
+                break;
+            }
+            let Ok(Some(parent)) = self.parent(&current) else {
+                break;
+            };
+            current = parent;
+        }
+        false
+    }
+
+    pub(crate) fn viewports(&self, root: &AtspiRef, el: &AtspiRef) -> Vec<AtspiRef> {
+        let mut parent = el.clone();
+        let mut clips = Vec::new();
+        for _ in 0..DEPTH_LIMIT {
+            let Ok(Some(next)) = self.parent(&parent) else {
+                break;
+            };
+            if next == *root || next.bus != root.bus {
+                break;
+            }
+            if block_on(self.role_name_async(&next)).is_ok_and(|role| {
+                matches!(
+                    role.as_str(),
+                    "scroll pane" | "viewport" | "document web" | "internal frame",
+                )
+            }) {
+                clips.push(next.clone());
+            }
+            parent = next;
+        }
+        clips
+    }
+
+    /// `ScrollTo(ANYWHERE)` does not move input focus or synthesize wheel events.
+    pub(crate) fn scroll_to(&self, el: &AtspiRef) -> BackendResult<bool> {
+        self.call(el, IFACE_COMPONENT, "ScrollTo", &(6u32,))
+            .and_then(|r| r.body().deserialize())
+            .map_err(|e| backend_error(&e, "scrolling the element into view"))
+    }
+
     pub(crate) fn focused_below(&self, root: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
         // AT-SPI Collection.GetMatches: all bits in the state mask, other criteria empty,
         // canonical tree order, one match. Qt may advertise Collection without implementing it.
@@ -589,7 +1164,13 @@ impl Bus {
                 return Ok(Some(found));
             }
         }
-        if let Some(tree) = self.bulk_tree(root, DEPTH_LIMIT, NODE_LIMIT, ReadOpts::IDENTITY) {
+        if let Some(tree) = self.bulk_tree(
+            root,
+            DEPTH_LIMIT,
+            NODE_LIMIT,
+            ReadOpts::IDENTITY,
+            std::time::Instant::now() + super::CALL_TIMEOUT,
+        ) {
             if let Some(node) = tree
                 .nodes
                 .into_iter()
@@ -603,15 +1184,20 @@ impl Bus {
         }
         self.walk(
             std::slice::from_ref(root),
+            WalkKind::Focus,
             |_, words, _| state::has(words, state::FOCUSED),
-            true,
-            false,
         )
         .map(|items| items.into_iter().last())
     }
 
     pub(crate) fn menu_bar(&self, root: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
-        if let Some(tree) = self.bulk_tree(root, DEPTH_LIMIT, NODE_LIMIT, ReadOpts::IDENTITY) {
+        if let Some(tree) = self.bulk_tree(
+            root,
+            DEPTH_LIMIT,
+            NODE_LIMIT,
+            ReadOpts::IDENTITY,
+            std::time::Instant::now() + super::CALL_TIMEOUT,
+        ) {
             if let Some(node) = tree
                 .nodes
                 .into_iter()
@@ -625,9 +1211,8 @@ impl Bus {
         }
         self.walk(
             std::slice::from_ref(root),
+            WalkKind::MenuBar,
             |role, _, _| role == "menu bar",
-            true,
-            false,
         )
         .map(|v| v.into_iter().next())
     }
@@ -635,6 +1220,7 @@ impl Bus {
     pub(crate) fn open_menus(&self, root: &AtspiRef) -> BackendResult<Vec<AtspiRef>> {
         self.walk(
             std::slice::from_ref(root),
+            WalkKind::OpenMenus,
             |role, words, visible_child| {
                 let showing = state::has(words, state::SHOWING);
                 match role {
@@ -646,16 +1232,31 @@ impl Bus {
                     _ => false,
                 }
             },
-            false,
-            true,
         )
     }
 
-    pub(crate) fn top_levels(&self, root: &AtspiRef) -> BusResult<Vec<(AtspiRef, Option<String>)>> {
-        let children = self.children(root)?;
-        let cores = block_on(join_all(
-            children.iter().map(|el| self.core_async(el, false)),
-        ));
+    pub(crate) fn top_levels(&self, root: &AtspiRef) -> BusResult<TopLevels> {
+        block_on(self.top_levels_async(root))
+    }
+
+    pub(in crate::backend::linux) fn top_levels_many(
+        &self,
+        roots: &[Option<AtspiRef>],
+    ) -> Vec<BusResult<TopLevels>> {
+        let deadline = std::time::Instant::now() + super::ENUM_TIMEOUT;
+        block_on(join_all(roots.iter().map(|root| async move {
+            let Some(root) = root else {
+                return Ok(Vec::new());
+            };
+            super::before(deadline, self.top_levels_async(root))
+                .await
+                .unwrap_or_else(|| Err(super::enumeration_timeout()))
+        })))
+    }
+
+    async fn top_levels_async(&self, root: &AtspiRef) -> BusResult<TopLevels> {
+        let children = self.children_async(root).await?;
+        let cores = join_all(children.iter().map(|el| self.core_async(el, false))).await;
         Ok(children
             .into_iter()
             .zip(cores)
@@ -676,10 +1277,10 @@ impl Bus {
     fn walk(
         &self,
         roots: &[AtspiRef],
+        kind: WalkKind,
         mut matches: impl FnMut(&str, &[u32], bool) -> bool,
-        first: bool,
-        menus: bool,
     ) -> BackendResult<Vec<AtspiRef>> {
+        let menus = kind == WalkKind::OpenMenus;
         let mut seen = HashSet::new();
         let mut level = roots.to_vec();
         let mut found = Vec::new();
@@ -691,7 +1292,13 @@ impl Bus {
             for batch in level.chunks(BATCH) {
                 let rows = block_on(join_all(batch.iter().map(|el| async move {
                     zip(
-                        zip(self.role_name_async(el), self.state_words_async(el)),
+                        zip(self.role_name_async(el), async {
+                            if matches!(kind, WalkKind::MenuBar | WalkKind::MenuItems) {
+                                Ok(Vec::new())
+                            } else {
+                                self.state_words_async(el).await
+                            }
+                        }),
                         self.children_async(el),
                     )
                     .await
@@ -737,7 +1344,7 @@ impl Bus {
                         });
                     if matches(&role, &words, visible_child) {
                         found.push(el.clone());
-                        if first {
+                        if matches!(kind, WalkKind::Focus | WalkKind::MenuBar) {
                             return Ok(found);
                         }
                         // Nested menus remain reachable below this root; do not list them twice.

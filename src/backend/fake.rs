@@ -11,8 +11,8 @@ use super::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, CaptureTarget, Change, Check, Children, ClickOpts, DisplayInfo, DragOpts,
     InputGuard, InputSession, InsertAt, Interruption, NodeInfo, Position, ReadOpts, Rect, Reports,
-    SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind, Tree, TreeNode, ValueArg,
-    ValueRead, WindowInfo, WindowState,
+    SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind, TextUnit, Tree, TreeNode,
+    ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::image::Pixels;
 use crate::keys::{KeyCombo, Modifiers};
@@ -154,12 +154,19 @@ pub struct FakeState {
     pub background: FakeBackground,
     pub displays: Vec<DisplayInfo>,
     pub window_states: HashMap<usize, WindowState>,
+    pub pointer_lookup_error: Option<super::ErrorKind>,
+    pub next_focus: VecDeque<Result<Option<usize>, super::ErrorKind>>,
+    pub text_unit: TextUnit,
+    pub text_lengths: Option<VecDeque<usize>>,
+    pub text_samples_before_return: Vec<usize>,
+    pub focus_on_return: Option<usize>,
     pub menu_bars: HashMap<usize, usize>,
     pub open_menus: HashMap<usize, Vec<usize>>,
     /// Opens these menus in the target window when the matching input is sent.
     pub menus_on_input: HashMap<String, Vec<usize>>,
     pub prepared_apps: Vec<String>,
     pub guarded_apps: Vec<Option<String>>,
+    pub operation_state_notes: Vec<&'static str>,
     /// Offer `quick_apps`, where the apps with these pids show no window.
     pub quick_without_windows: Option<Vec<u32>>,
     pub complete_app_lists: usize,
@@ -242,6 +249,8 @@ impl FakeState {
                 Vec::new()
             },
             secure: node.secure,
+            hidden: false,
+            popup_trigger: false,
             reports: node.reports,
         })
     }
@@ -271,7 +280,7 @@ pub struct GuardScript {
 
 pub struct FakeBackend {
     pub state: Arc<Mutex<FakeState>>,
-    guard: Mutex<Option<GuardScript>>,
+    guard: Arc<Mutex<Option<GuardScript>>>,
 }
 
 impl Default for FakeBackend {
@@ -284,7 +293,7 @@ impl FakeBackend {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState::default())),
-            guard: Mutex::new(None),
+            guard: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -363,6 +372,17 @@ impl FakeBackend {
             after_polls,
             interruption,
         });
+    }
+
+    /// Interrupt from inside an input hook, whatever number of polls came first.
+    pub fn interrupter(&self, interruption: Interruption) -> impl Fn() + Send + 'static {
+        let guard = self.guard.clone();
+        move || {
+            *guard.lock().unwrap() = Some(GuardScript {
+                after_polls: 0,
+                interruption,
+            })
+        }
     }
 
     fn act(&self, el: &FakeEl, entry: String, action: &str) -> BackendResult<()> {
@@ -514,7 +534,7 @@ impl InputSession for FakeSession {
         Ok(())
     }
 
-    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+    fn move_to(&mut self, x: f64, y: f64, _stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
         self.check(false)?;
         self.check_point(x, y)?;
         self.record(format!("move:{x},{y}"));
@@ -542,6 +562,7 @@ impl InputSession for FakeSession {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
+        _stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
         self.check(false)?;
         self.check_point(x, y)?;
@@ -580,6 +601,32 @@ impl InputSession for FakeSession {
 
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         self.check(true)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if matches!(text, "\n" | "\r") {
+                if let Some(remaining) = state.text_lengths.as_ref().map(VecDeque::len) {
+                    state.text_samples_before_return.push(remaining);
+                }
+                if let Some(target) = state.focus_on_return {
+                    for (index, node) in state.nodes.iter_mut().enumerate() {
+                        node.focused = index == target;
+                    }
+                }
+            }
+            if let Some(editor) = state
+                .nodes
+                .iter_mut()
+                .find(|node| node.focused && node.role == "textarea")
+            {
+                if let (Some(value), Some(selection)) =
+                    (&mut editor.full_text, &mut editor.selection)
+                {
+                    value.replace_range(selection.clone(), text);
+                    let caret = selection.start + text.len();
+                    *selection = caret..caret;
+                }
+            }
+        }
         self.record(format!("type:{text}"));
         Ok(())
     }
@@ -626,13 +673,13 @@ impl Drop for FakeSession {
 
 struct FakeGuard {
     polls: AtomicUsize,
-    script: Option<GuardScript>,
+    script: Arc<Mutex<Option<GuardScript>>>,
 }
 
 impl InputGuard for FakeGuard {
     fn poll(&mut self) -> Option<Interruption> {
         let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-        match self.script {
+        match *self.script.lock().unwrap() {
             Some(s) if n > s.after_polls => Some(s.interruption),
             _ => None,
         }
@@ -657,7 +704,7 @@ impl Backend for FakeBackend {
         }))
     }
 
-    fn quick_apps(&self) -> Option<BackendResult<Vec<AppInfo>>> {
+    fn quick_apps(&self, _query: &str) -> Option<BackendResult<Vec<AppInfo>>> {
         self.with(|s| {
             s.quick_without_windows.as_ref()?;
             let mut apps: Vec<_> = s.apps.iter().map(|(a, _)| a.clone()).collect();
@@ -879,6 +926,23 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    fn focused_text_length(&self, el: &FakeEl) -> BackendResult<Option<usize>> {
+        Ok(self.with(|s| {
+            let editor = &s.nodes[el.0];
+            if editor.dead || editor.secure || !editor.focused || editor.role != "textarea" {
+                return None;
+            }
+            if let Some(samples) = &mut s.text_lengths {
+                return samples.pop_front();
+            }
+            editor.full_text.as_ref().map(|text| s.text_unit.of(text))
+        }))
+    }
+
+    fn text_unit(&self, _el: &FakeEl) -> TextUnit {
+        self.with(|s| s.text_unit)
+    }
+
     fn full_text(&self, el: &FakeEl) -> BackendResult<String> {
         self.with(|s| {
             let node = s
@@ -961,6 +1025,62 @@ impl Backend for FakeBackend {
         })
     }
 
+    fn element_at(
+        &self,
+        window: &WindowInfo<FakeEl>,
+        x: f64,
+        y: f64,
+    ) -> BackendResult<Option<FakeEl>> {
+        self.with(|s| {
+            if let Some(kind) = s.pointer_lookup_error {
+                return Err(BackendError::new(kind, "scripted hit-test failure"));
+            }
+            let mut stack = vec![window.element.0];
+            let mut hit = None;
+            while let Some(index) = stack.pop() {
+                let node = &s.nodes[index];
+                if node.dead {
+                    continue;
+                }
+                if node.frame.is_some_and(|frame| frame.contains(x, y)) {
+                    hit = Some(FakeEl(index));
+                }
+                stack.extend(node.children.iter().rev().copied());
+            }
+            Ok(hit)
+        })
+    }
+
+    fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<FakeEl>> {
+        let Some(window) = self.keyboard_window()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .element_at(&window, x, y)?
+            .filter(|el| self.with(|s| s.nodes[el.0].secure)))
+    }
+
+    fn focused_element(&self, window: &WindowInfo<FakeEl>) -> BackendResult<Option<FakeEl>> {
+        self.with(|s| {
+            if let Some(focus) = s.next_focus.pop_front() {
+                return focus
+                    .map(|el| el.map(FakeEl))
+                    .map_err(|kind| BackendError::new(kind, "scripted focus lookup failure"));
+            }
+            let mut stack = vec![window.element.0];
+            while let Some(index) = stack.pop() {
+                let node = &s.nodes[index];
+                if !node.dead {
+                    if node.focused {
+                        return Ok(Some(FakeEl(index)));
+                    }
+                    stack.extend(node.children.iter().copied());
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             platform: "fake",
@@ -978,11 +1098,15 @@ impl Backend for FakeBackend {
         }
     }
 
+    fn operation_state_notes(&self) -> Vec<&'static str> {
+        self.with(|state| state.operation_state_notes.clone())
+    }
+
     fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
         self.with(|s| s.guarded_apps.push(app.map(|a| a.name.clone())));
         Box::new(FakeGuard {
             polls: AtomicUsize::new(0),
-            script: *self.guard.lock().unwrap(),
+            script: self.guard.clone(),
         })
     }
 

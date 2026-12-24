@@ -90,10 +90,17 @@ impl Pixels {
     /// Scales the image down, keeping its proportions, until it fits. An image
     /// that fits already is returned as it is; it is never enlarged.
     pub fn fit(self, max_width: u32, max_height: u32) -> Self {
+        if self.width <= max_width && self.height <= max_height {
+            return self;
+        }
+        self.fit_ref(max_width, max_height)
+    }
+
+    pub(crate) fn fit_ref(&self, max_width: u32, max_height: u32) -> Self {
         let ratio = (f64::from(max_width.max(1)) / f64::from(self.width))
             .min(f64::from(max_height.max(1)) / f64::from(self.height));
         if ratio >= 1.0 {
-            return self;
+            return self.clone();
         }
         let width = ((f64::from(self.width) * ratio).round() as u32).max(1);
         let height = ((f64::from(self.height) * ratio).round() as u32).max(1);

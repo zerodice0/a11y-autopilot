@@ -6,16 +6,15 @@
 //! cannot show a window; a child process can, and it ends together with the
 //! takeover whatever happens to the server:
 //!
-//! * The server writes nothing to the child. It keeps the child's stdin open
-//!   and closes it to end the banner. The child leaves when stdin reaches end
-//!   of file, which the system also delivers when the server dies.
-//! * The child prints `ready` on stdout once the banner is on screen. A child
-//!   that prints anything else, exits or stays silent makes [`Banner::start`]
-//!   fail, and the takeover does not go on without a banner.
+//! * The child leaves when stdin reaches end of file, including when the server
+//!   dies. A prewarmed worker can also show and hide its banner on command.
+//! * The child prints `ready` only once the banner is on screen. If a prewarmed
+//!   worker cannot show it, the server reaps it and tries a fresh child. The
+//!   takeover cannot continue without a ready banner.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,18 +29,20 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a banner process gets to leave on its own after its stdin closed.
 const STOP_GRACE: Duration = Duration::from_millis(500);
+const IDLE_GRACE: Duration = Duration::from_secs(300);
 
 /// What the `banner` argument runs: shows the banner of this platform until
 /// stdin reaches end of file.
-pub fn run_child() -> std::process::ExitCode {
+pub fn run_child(worker: bool) -> std::process::ExitCode {
     close_inherited_descriptors();
-    #[cfg(target_os = "macos")]
-    {
-        crate::backend::macos::banner::run()
-    }
     #[cfg(target_os = "linux")]
-    {
-        crate::backend::linux::banner::run()
+    use crate::backend::linux::banner as platform;
+    #[cfg(target_os = "macos")]
+    use crate::backend::macos::banner as platform;
+    if worker {
+        platform::run_worker()
+    } else {
+        platform::run()
     }
 }
 
@@ -51,10 +52,14 @@ pub fn run_child() -> std::process::ExitCode {
 /// server opens while it starts the banner can reach this process. Kept open
 /// here, it would hold a relay connection or a listening socket for as long as
 /// the banner shows.
-fn close_inherited_descriptors() {
+pub(crate) fn close_inherited_descriptors() {
     // SAFETY: sysconf and close have no memory safety requirements; closing a
     // descriptor that is not open only returns EBADF.
     unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0 {
+            return;
+        }
         let max = libc::sysconf(libc::_SC_OPEN_MAX);
         let max = if max <= 0 { 1024 } else { max.min(65_536) } as libc::c_int;
         for fd in 3..max {
@@ -75,25 +80,178 @@ pub(crate) fn child_process_guard() -> std::sync::MutexGuard<'static, ()> {
 
 /// A running banner process. Dropping it ends the banner.
 pub struct Banner {
+    active: Option<Active>,
+}
+
+enum Active {
+    Worker(Worker),
+    Legacy {
+        child: Child,
+        stdin: Option<ChildStdin>,
+    },
+}
+
+struct Worker {
     child: Child,
-    /// Held open for as long as the banner is wanted.
-    stdin: Option<ChildStdin>,
+    input: Option<ChildStdin>,
+    replies: mpsc::Receiver<String>,
+    initialized: bool,
+}
+
+static IDLE: Mutex<Option<(Worker, Instant)>> = Mutex::new(None);
+static IDLE_CHANGED: Condvar = Condvar::new();
+static REAPER: LazyLock<bool> = LazyLock::new(|| {
+    thread::Builder::new()
+        .name("banner-idle".into())
+        .spawn(|| {
+            let mut idle = IDLE.lock().unwrap();
+            loop {
+                let Some((_, deadline)) = idle.as_ref() else {
+                    idle = IDLE_CHANGED.wait(idle).unwrap();
+                    continue;
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    idle = IDLE_CHANGED.wait_timeout(idle, left).unwrap().0;
+                    continue;
+                }
+                let expired = idle.take();
+                drop(idle);
+                drop(expired);
+                idle = IDLE.lock().unwrap();
+            }
+        })
+        .is_ok()
+});
+
+impl Worker {
+    fn spawn() -> Result<Self, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot locate the banner worker executable: {e}"))?;
+        let mut child = Command::new(exe)
+            .args([SUBCOMMAND, "--worker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("cannot start the banner worker: {e}"))?;
+        let input = child.stdin.take().expect("stdin is piped");
+        let output = child.stdout.take().expect("stdout is piped");
+        let (send, replies) = mpsc::sync_channel(1);
+        if let Err(e) = thread::Builder::new()
+            .name("banner-worker".into())
+            .spawn(move || {
+                for line in BufReader::new(output).lines() {
+                    if line.ok().is_none_or(|line| send.send(line).is_err()) {
+                        break;
+                    }
+                }
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("cannot read the banner worker's replies: {e}"));
+        }
+        Ok(Self {
+            child,
+            input: Some(input),
+            replies,
+            initialized: false,
+        })
+    }
+
+    fn expect(&self, line: &str, timeout: Duration) -> Result<(), String> {
+        match self.replies.recv_timeout(timeout) {
+            Ok(reply) if reply == line => Ok(()),
+            Ok(reply) => Err(format!("banner worker: {reply}")),
+            Err(error) => Err(format!("banner worker did not acknowledge {line}: {error}")),
+        }
+    }
+
+    fn show(&mut self, timeout: Duration) -> Result<(), String> {
+        if !self.initialized {
+            self.expect("idle", timeout)?;
+            self.initialized = true;
+        }
+        self.send("show")?;
+        self.expect(READY_LINE, timeout)
+    }
+
+    fn send(&mut self, command: &str) -> Result<(), String> {
+        writeln!(
+            self.input.as_mut().expect("worker stdin is open"),
+            "{command}"
+        )
+        .map_err(|e| format!("cannot tell the banner worker to {command}: {e}"))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        if wait_exit(&mut self.child, STOP_GRACE).is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 impl Banner {
-    /// The PID used to distinguish this process's pass-through overlay from other windows.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.id()
+    /// Prepare the helper without showing an overlay or blocking the plan.
+    pub fn prewarm() {
+        if !cfg!(target_os = "macos")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
+            return;
+        }
+        if *REAPER {
+            let mut idle = IDLE.lock().unwrap();
+            if idle.is_none() {
+                *idle = Worker::spawn()
+                    .ok()
+                    .map(|worker| (worker, Instant::now() + IDLE_GRACE));
+                IDLE_CHANGED.notify_one();
+            }
+        }
+    }
+
+    /// The child PID identifies this banner's overlay among other windows.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        Some(match self.active.as_ref()? {
+            Active::Worker(worker) => worker.child.id(),
+            Active::Legacy { child, .. } => child.id(),
+        })
     }
 
     /// Starts the banner process of this executable and waits until it shows.
     pub fn start() -> Result<Banner, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("cannot locate this executable to start the banner: {e}"))?;
-        let mut command = Command::new(exe);
-        command.arg(SUBCOMMAND);
-        Banner::start_command(command, READY_TIMEOUT)
+        let idle = IDLE.lock().unwrap().take();
+        Self::start_with(idle, READY_TIMEOUT, || {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot locate this executable to start the banner: {e}"))?;
+            let mut command = Command::new(exe);
+            command.arg(SUBCOMMAND);
+            Self::start_command(command, READY_TIMEOUT)
+        })
+    }
+
+    fn start_with(
+        idle: Option<(Worker, Instant)>,
+        timeout: Duration,
+        fallback: impl FnOnce() -> Result<Self, String>,
+    ) -> Result<Self, String> {
+        if let Some((mut worker, deadline)) = idle {
+            if Instant::now() < deadline
+                && worker.child.try_wait().is_ok_and(|status| status.is_none())
+                && worker.show(timeout).is_ok()
+            {
+                return Ok(Self {
+                    active: Some(Active::Worker(worker)),
+                });
+            }
+        }
+        fallback()
     }
 
     /// Starts `command` as the banner process: it must print [`READY_LINE`]
@@ -108,7 +266,9 @@ impl Banner {
             .map_err(|e| format!("cannot start the banner process: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout is piped");
-        let mut banner = Banner { child, stdin };
+        let mut banner = Banner {
+            active: Some(Active::Legacy { child, stdin }),
+        };
 
         let (tx, rx) = mpsc::channel::<String>();
         let reader = thread::Builder::new()
@@ -132,7 +292,12 @@ impl Banner {
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // The child closed its output without saying ready.
-                let status = wait_exit(&mut banner.child, Duration::from_millis(300));
+                let status = match banner.active.as_mut() {
+                    Some(Active::Legacy { child, .. }) => {
+                        wait_exit(child, Duration::from_millis(300))
+                    }
+                    _ => None,
+                };
                 banner.stop();
                 Err(match status {
                     Some(status) => {
@@ -154,18 +319,45 @@ impl Banner {
 
     /// Whether the banner process is still alive.
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        let child = match self.active.as_mut() {
+            Some(Active::Worker(worker)) => &mut worker.child,
+            Some(Active::Legacy { child, .. }) => child,
+            None => return false,
+        };
+        matches!(child.try_wait(), Ok(None))
     }
 
     /// Ends the banner: closes the child's stdin, which makes it leave, and kills
     /// it when it does not. Safe to call more than once.
     pub fn stop(&mut self) {
-        self.stdin = None;
-        if wait_exit(&mut self.child, STOP_GRACE).is_some() {
-            return;
+        match self.active.take() {
+            Some(Active::Worker(mut worker)) => {
+                if worker
+                    .send("hide")
+                    .and_then(|()| worker.expect("hidden", STOP_GRACE))
+                    .is_ok()
+                {
+                    let old = IDLE
+                        .lock()
+                        .unwrap()
+                        .replace((worker, Instant::now() + IDLE_GRACE));
+                    IDLE_CHANGED.notify_one();
+                    drop(old);
+                }
+            }
+            Some(Active::Legacy { mut child, stdin }) => {
+                drop(stdin);
+                stop_child(&mut child);
+            }
+            None => {}
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn stop_child(child: &mut Child) {
+    if wait_exit(child, STOP_GRACE).is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -204,6 +396,36 @@ mod tests {
     fn process_exists(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_stalled_worker_is_reaped_before_a_fresh_banner_starts() {
+        let _children = child_process_guard();
+        let mut child = sh("exec cat >/dev/null")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_silent, replies) = mpsc::channel();
+        let worker = Worker {
+            input: child.stdin.take(),
+            child,
+            replies,
+            initialized: true,
+        };
+        let pid = i32::try_from(worker.child.id()).unwrap();
+        let banner = Banner::start_with(
+            Some((worker, Instant::now() + IDLE_GRACE)),
+            Duration::from_millis(20),
+            || {
+                assert!(
+                    !process_exists(pid),
+                    "the old worker must be reaped before retry"
+                );
+                Banner::start_command(sh("echo ready; exec cat >/dev/null"), READY_TIMEOUT)
+            },
+        )
+        .unwrap();
+        assert_ne!(banner.pid(), Some(pid as u32));
     }
 
     #[test]

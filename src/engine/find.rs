@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use super::capture::FramePoint;
-use super::refs::format_ref;
+use super::refs::{format_ref, format_window_id};
 use super::tree::{node_line, NO_ACCESSIBLE_CONTENT, OBSERVE_READ};
 use super::{rect_json, Engine, ToolError, WindowsReport, MAX_WARNINGS};
 use crate::backend::{
@@ -80,7 +80,7 @@ impl<B: Backend> Engine<B> {
         // exact name counts there: a partial one could mean an app that is not.
         // One without windows there may have some in the complete list.
         if let Some(query) = &filter.app {
-            if let Some(Ok(mut apps)) = self.backend.quick_apps() {
+            if let Some(Ok(mut apps)) = self.backend.quick_apps(query.trim()) {
                 apps.retain(|app| app.matches_exact(query.trim()));
                 let pids: Vec<_> = apps.iter().map(|app| app.pid).collect();
                 let any_title = WindowFilter {
@@ -198,41 +198,71 @@ impl<B: Backend> Engine<B> {
                 },
                 ..OBSERVE_READ
             };
-            let collected = self.collect_tree(
-                &window.element,
-                usize::MAX,
-                FIND_MAX_NODES,
-                read,
-                should_stop,
-            )?;
-            if collected.tree.stopped {
-                return Err(ToolError::new(
-                    "cancelled",
-                    "the element search was cancelled",
-                ));
-            }
+            // In a live walk, actions and values can cost separate IPC calls.
+            // A bulk read can already supply them without those calls.
+            let mut defer = value.is_none() && (role.is_some() || name.is_some());
+            let cancelled = || ToolError::new("cancelled", "the element search was cancelled");
+            let (collected, matches, more) = 'search: loop {
+                let (mut collected, lazy) = self.collect_tree_with_fallback(
+                    &window.element,
+                    usize::MAX,
+                    FIND_MAX_NODES,
+                    read,
+                    defer.then_some(ReadOpts::IDENTITY),
+                    should_stop,
+                )?;
+                if collected.tree.stopped {
+                    return Err(cancelled());
+                }
+                let mut stack = vec![0];
+                let mut matches = Vec::new();
+                let mut more = false;
+                while let Some(i) = stack.pop() {
+                    let node = &mut collected.tree.nodes[i];
+                    if contains(Some(&node.info.role), role.as_deref())
+                        && contains(node.info.name.as_deref(), name.as_deref())
+                        && contains(node.info.value.as_deref(), value.as_deref())
+                    {
+                        if matches.len() == limit {
+                            more = true;
+                            break;
+                        }
+                        if lazy {
+                            if should_stop() {
+                                return Err(cancelled());
+                            }
+                            match self.read_node(&node.element, read) {
+                                Ok(info)
+                                    if info.role == node.info.role
+                                        && info.name == node.info.name =>
+                                {
+                                    node.info = info;
+                                }
+                                // Do not render a candidate that changed since the walk.
+                                _ => {
+                                    defer = false;
+                                    continue 'search;
+                                }
+                            }
+                        }
+                        matches.push(i);
+                    }
+                    stack.extend(node.children.iter().rev().copied());
+                }
+                break (collected, matches, more);
+            };
             let tree = &collected.tree;
-            let mut stack = vec![0];
             let mut lines = String::new();
-            let mut count = 0;
             let mut refs = self.refs.lock().unwrap();
-            while let Some(i) = stack.pop() {
+            for i in matches {
                 let node = &tree.nodes[i];
                 let info = &node.info;
-                if contains(Some(&info.role), role.as_deref())
-                    && contains(info.name.as_deref(), name.as_deref())
-                    && contains(info.value.as_deref(), value.as_deref())
-                {
-                    if count == limit {
-                        lines.push_str(&format!("… more matches; showing the first {limit}\n"));
-                        break;
-                    }
-                    let id = refs.intern(&node.element, &info.role, info.name.as_deref(), wid);
-                    lines.push_str(&node_line(info, id));
-                    lines.push('\n');
-                    count += 1;
-                }
-                stack.extend(node.children.iter().rev().copied());
+                let id = refs.intern(&node.element, &info.role, info.name.as_deref(), wid);
+                lines.push_str(&node_line(info, id));
+                lines.push('\n');
+            }
+            if more {
+                lines.push_str(&format!("… more matches; showing the first {limit}\n"));
             }
             if lines.is_empty() {
                 lines.push_str("no matching elements\n");
@@ -272,18 +302,33 @@ impl<B: Backend> Engine<B> {
         Ok(node_line(&info, id))
     }
 
-    pub(crate) fn inspect(&self, reference: &str) -> Result<Value, ToolError> {
+    pub(crate) fn inspect(&self, reference: &str, full_text: bool) -> Result<Value, ToolError> {
         let (id, entry) = self.ref_entry(reference)?;
-        let window_id = format!("w{}", entry.window);
+        let window_id = format_window_id(entry.window);
         let (wid, window) = self.resolve_window(&window_id)?;
         self.backend.prepare_app(&window.app);
-        let info = self.read_ref(
+        let mut info = self.read_ref(
             &entry,
             ReadOpts {
-                value: ValueRead::Always,
+                value: if full_text {
+                    ValueRead::Skip
+                } else {
+                    ValueRead::Always
+                },
                 ..OBSERVE_READ
             },
         )?;
+        if full_text && info.secure {
+            return Err(ToolError::new(
+                "secure_field",
+                "a password field's text is never returned",
+            ));
+        }
+        let text = if full_text {
+            Some(self.backend.full_text(&entry.element)?)
+        } else {
+            info.value.take()
+        };
         let frame = self.backend.frame(&window, &entry.element)?;
         let attributes: serde_json::Map<String, Value> = self
             .backend
@@ -297,8 +342,8 @@ impl<B: Backend> Engine<B> {
             "name": info.name.as_deref().unwrap_or_default(), "states": state_names(&info),
             "actions": info.actions, "attributes": attributes, "children": children,
         });
-        if let Some(v) = info.value {
-            result["value"] = json!(v);
+        if let Some(text) = text {
+            result["value"] = json!(text);
         }
         if let Some(rect) = frame {
             result["frame"] = rect_json(rect);

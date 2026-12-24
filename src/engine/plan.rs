@@ -7,14 +7,14 @@ use serde_json::{Map, Value};
 
 use super::find::WindowFilter;
 use super::frames::parse_frame;
-use super::refs::parse_ref;
+use super::refs::{format_ref, parse_ref};
 use crate::backend::{Button, ClickOpts, DragOpts, InsertAt, ValueArg};
 use crate::keys::{Key, KeyCombo, Modifiers};
 
 pub const MAX_WAIT_MS: u64 = 60_000;
 pub const MAX_TYPE_CHARS: usize = 10_000;
 const MAX_HOLD_MS: u64 = 100_000;
-const OPS: &str = "activate, click, drag, focus, insertText, key, menu, move, perform, press, read, scroll, selectText, setValue, type, wait, window";
+const OPS: &str = "activate, bringHere, click, drag, focus, insertText, key, menu, move, perform, press, read, scroll, selectText, setValue, type, wait, window";
 const STATES: &str =
     "checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused, exists, gone";
 
@@ -35,7 +35,7 @@ pub enum Target {
 impl Target {
     pub fn describe(&self) -> String {
         match self {
-            Self::Ref(n) => format!("e{n}"),
+            Self::Ref(n) => format_ref(*n),
             Self::Query {
                 role,
                 name,
@@ -231,6 +231,7 @@ pub enum Op {
     },
     Type(String),
     Activate,
+    BringHere,
     SelectText {
         selection: TextMatch,
         place: Place,
@@ -267,6 +268,7 @@ impl Step {
             Op::Key { .. } => "key",
             Op::Type(_) => "type",
             Op::Activate => "activate",
+            Op::BringHere => "bringHere",
             Op::SelectText { .. } => "selectText",
             Op::Menu(_) => "menu",
             Op::Window { .. } => "window",
@@ -304,21 +306,50 @@ pub enum WindowRef {
     Display(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RunObserve {
+    Full,
+    Diff,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunArgs {
     pub window: WindowRef,
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
+    pub show_cursor: bool,
+    pub observe: Option<RunObserve>,
+    pub unordered: bool,
 }
 
 impl RunArgs {
+    pub(super) fn validate_unordered(&self) -> Result<(), String> {
+        if !self.unordered {
+            return Ok(());
+        }
+        if matches!(self.window, WindowRef::Display(_)) {
+            return Err("unordered: requires a window or app".into());
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            for (j, step) in item.steps.iter().enumerate() {
+                if !matches!(step.op, Op::Press | Op::SetValue(_))
+                    || step.menu.is_some()
+                    || step.delivery.background
+                    || step.delivery.takeover
+                {
+                    return Err(format!("items[{i}].steps[{j}]: unordered permits only accessibility press and setValue without menu or synthetic input"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the plan requires takeover, rather than permitting it as a fallback.
     pub fn uses_takeover(&self) -> bool {
-        self.items
-            .iter()
-            .flat_map(|i| &i.steps)
-            .any(|s| s.delivery.takeover && !s.delivery.background)
+        self.items.iter().flat_map(|i| &i.steps).any(|s| {
+            s.delivery.takeover && !s.delivery.background && !matches!(s.op, Op::BringHere)
+        })
     }
 }
 
@@ -393,7 +424,7 @@ fn reference(v: &Value, path: &str) -> Result<Target, String> {
     let s = text(v, path)?;
     parse_ref(s)
         .map(Target::Ref)
-        .ok_or_else(|| format!("{path}: {s:?} is not a reference like e12"))
+        .ok_or_else(|| format!("{path}: {s:?} is not an element ref for this desktop"))
 }
 
 fn parse_target_fields(o: &Obj, path: &str, flat: bool) -> Result<Option<Target>, String> {
@@ -546,7 +577,8 @@ fn pixel(o: &Obj, p: &str) -> Result<Pixel, String> {
     let read = |k| finite(field(o, k, p)?, &format!("{p}.{k}"));
     let frame = optional(o, "frame", |v| {
         let path = format!("{p}.frame");
-        parse_frame(text(v, &path)?).ok_or_else(|| format!("{path}: expected a frame id like f3"))
+        parse_frame(text(v, &path)?)
+            .ok_or_else(|| format!("{path}: expected a frame id for this desktop"))
     })?;
     Ok(Pixel {
         x: read("x")?,
@@ -755,9 +787,9 @@ fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
         if delivery.background {
             return Err(format!("{p}.background: not allowed on {name}"));
         }
-        if lower == "activate" {
+        if matches!(lower.as_str(), "activate" | "bringhere") {
             if !delivery.takeover {
-                return Err(format!("{p}.takeover: activate needs \"takeover\": true"));
+                return Err(format!("{p}.takeover: {name} needs \"takeover\": true"));
             }
         } else if delivery.takeover {
             return Err(format!("{p}.takeover: not allowed on {name}"));
@@ -848,6 +880,7 @@ fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
             Op::Type(s.into())
         }
         "activate" => Op::Activate,
+        "bringhere" => Op::BringHere,
         "press" => Op::Press,
         "perform" => Op::Perform(nonempty(field(o, "action", p)?, &format!("{p}.action"))?.into()),
         "focus" => Op::Focus,
@@ -1000,11 +1033,29 @@ pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
             .ok_or("stopOnMismatch: expected a boolean".to_owned())
     })?
     .unwrap_or(false);
+    let show_cursor = optional(o, "showCursor", |v| {
+        v.as_bool()
+            .ok_or("showCursor: expected a boolean".to_owned())
+    })?
+    .unwrap_or(false);
+    let observe = optional(o, "observe", |v| match v {
+        Value::Bool(true) => Ok(RunObserve::Full),
+        Value::String(mode) if mode == "diff" => Ok(RunObserve::Diff),
+        _ => Err("observe: expected true or \"diff\"".to_owned()),
+    })?;
+    let unordered = optional(o, "unordered", |v| {
+        v.as_bool()
+            .ok_or_else(|| "unordered: expected a boolean".to_owned())
+    })?
+    .unwrap_or(false);
     Ok(RunArgs {
         window,
         items,
         settle_ms,
         stop_on_mismatch,
+        show_cursor,
+        observe,
+        unordered,
     })
 }
 

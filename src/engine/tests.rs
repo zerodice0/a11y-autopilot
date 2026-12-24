@@ -319,6 +319,180 @@ fn run_presses_and_checks_expectations() {
 }
 
 #[test]
+fn run_observes_the_final_window_even_if_the_plan_fails() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let editor = fake.add_app_window("Editor", None, "editor", "Document");
+    fake.with(|s| {
+        s.add_button(editor, "Save");
+    });
+    let e = engine(fake, "run-observe-switch");
+    let rows = e.windows(None).unwrap().windows;
+    let start = &rows.iter().find(|w| w.app == "Calculator").unwrap().id;
+    let end = &rows.iter().find(|w| w.app == "Editor").unwrap().id;
+    let result = run(
+        &e,
+        json!({"window": start, "observe": true, "items": [
+            {"steps": [{"op": "window", "title": "Document", "timeoutMs": 0},
+                       {"op": "press", "target": {"name": "Not a button"}}]}
+        ]}),
+    )
+    .to_json();
+    assert_eq!(result["window"], *end);
+    assert_eq!(result["failures"][0]["reason"], "not_found");
+    let tree = result["observation"].as_str().unwrap();
+    assert!(tree.starts_with(&format!("window {end} ")));
+    assert!(tree.contains("button \"Save\""));
+}
+
+#[test]
+fn run_observation_diff_reads_the_action_result_and_advances_the_baseline() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "run-observe-diff");
+    let window = first_window(&e);
+    let tree = e.observe(&window, None, false).unwrap();
+    let plus = ref_of(&tree, "button \"plus\"");
+    let result = run(
+        &e,
+        json!({"window": window, "observe": "diff", "items": [
+            {"steps": [{"op": "press", "target": plus}]}
+        ]}),
+    )
+    .to_json();
+    let diff = result["observation"].as_str().unwrap();
+    assert!(diff.contains("(+0 -0 ~1,"));
+    assert!(diff
+        .lines()
+        .any(|line| line.starts_with("~ ") && line.ends_with(": \"1\"")));
+    let next = e.observe(&window, None, true).unwrap();
+    assert!(next.ends_with("no changes\n"));
+}
+
+#[test]
+fn run_observation_does_not_turn_a_closed_window_into_a_plan_failure() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.on_perform(move |state, _, _| state.nodes[c.window].dead = true);
+    let e = engine(fake, "run-observe-closed");
+    let window = first_window(&e);
+    let result = run(
+        &e,
+        json!({"window": window, "observe": true, "items": [
+            {"steps": [{"op": "press", "target": {"name": "plus"}}]}
+        ]}),
+    )
+    .to_json();
+    assert_eq!(result["done"], 1);
+    assert_eq!(result["observationError"]["error"], "window_gone");
+    assert!(result.get("observation").is_none());
+}
+
+#[test]
+fn unordered_run_checks_each_items_own_result_and_never_writes_a_secure_field() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let (field, secret) = fake.with(|state| {
+        let field = state.add_node(Some(c.window), "textfield", Some("Notes"));
+        let secret = state.add_node(Some(c.window), "securetextfield", Some("Secret"));
+        state.nodes[secret].value = Some("original".into());
+        state.nodes[secret].secure = true;
+        (field, secret)
+    });
+    let e = engine(fake, "unordered");
+    let w = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window":w,"unordered":true,"observe":true,"settleMs":0,"items":[
+            {"id":"count","steps":[{"op":"press","name":"plus"},{"op":"press","name":"plus"}],
+             "expect":{"name":"Display","equals":"2"}},
+            {"id":"notes","steps":[{"op":"setValue","name":"Notes","value":"new"}],
+             "expect":{"name":"Notes","equals":"new"}},
+            {"id":"secret","steps":[{"op":"setValue","name":"Secret","value":"unsafe"}]},
+            {"id":"wrong","expect":{"name":"other","state":"disabled"}}
+        ]}),
+    );
+    assert_eq!(report.done, 2);
+    let tree = report.observation.as_ref().unwrap().as_ref().unwrap();
+    assert!(tree
+        .lines()
+        .any(|line| line.contains("\"Notes\"") && line.ends_with("\"new\"")));
+    assert_eq!(
+        report
+            .failures
+            .iter()
+            .map(|f| f.reason.as_str())
+            .collect::<Vec<_>>(),
+        ["secure_field", "expect_mismatch"]
+    );
+    e.backend.with(|state| {
+        assert_eq!(state.nodes[field].value.as_deref(), Some("new"));
+        assert_eq!(state.nodes[secret].value.as_deref(), Some("original"));
+    });
+}
+
+#[test]
+fn unordered_run_reports_screen_lock_and_secure_input() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.with(|state| state.operation_state_notes = vec!["screen locked", "secure input active"]);
+    let e = engine(fake, "unordered-state-notes");
+    let w = first_window(&e);
+    let report = run(
+        &e,
+        json!({"window":w,"unordered":true,"items":[
+            {"id":"one","steps":[{"op":"press","target":{"role":"button","name":"plus"}}]},
+            {"id":"two","steps":[{"op":"press","target":{"role":"button","name":"other"}}]}
+        ]}),
+    );
+    assert_eq!(report.done, 2);
+    assert_eq!(report.warnings, ["screen locked", "secure input active"]);
+}
+
+#[test]
+fn unordered_run_rejects_non_accessibility_steps_before_any_input() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "unordered-invalid");
+    let w = first_window(&e);
+    for step in [
+        json!({"op":"click","name":"plus","takeover":true}),
+        json!({"op":"menu","path":["Edit","Copy"]}),
+        json!({"op":"window","title":"Another Window"}),
+        json!({"op":"read","name":"Display"}),
+        json!({"op":"press","name":"plus","menu":["Edit"]}),
+    ] {
+        let args = parse_run_args(&json!({"window":w,"unordered":true,"items":[
+            {"steps":[{"op":"press","name":"plus"}]},
+            {"steps":[step]}
+        ]}))
+        .unwrap();
+        let error = e.run(&args, &CancelToken::new()).unwrap_err();
+        assert_eq!(error.code, "invalid_arguments");
+        assert!(error.message.contains("unordered"), "step: {step}");
+    }
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn unordered_run_shares_the_users_abort_across_workers() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    fake.script_guard(0, Interruption::UserAbort);
+    let e = engine(fake, "unordered-abort");
+    let w = first_window(&e);
+    let items = vec![json!({"steps":[{"op":"press","name":"plus"}]}); 32];
+    let report = run(&e, json!({"window":w,"unordered":true,"items":items}));
+    assert_eq!(
+        report.stopped.unwrap().reason,
+        super::run::StopReason::UserAbort
+    );
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
 fn run_walks_the_window_once_for_many_query_targets() {
     let fake = FakeBackend::new();
     let c = calc(&fake);
@@ -692,7 +866,8 @@ fn user_input_stops_the_run() {
         let fake = FakeBackend::new();
         let c = calc(&fake);
         make_counter(&fake, &c);
-        fake.script_guard(3, interruption);
+        // Each press checks before resolving its target and again before acting.
+        fake.script_guard(6, interruption);
         let e = engine(fake, "guard");
         let w = first_window(&e);
         let steps: Vec<_> = (0..6)
@@ -1746,6 +1921,802 @@ fn a_run_without_synthetic_steps_never_touches_the_pointer_or_the_banner() {
 }
 
 #[test]
+fn a_delayed_password_click_blocks_following_synthetic_keyboard_input() {
+    for delivery in ["takeover", "background"] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|state| {
+            state.background.available = true;
+            let password = &mut state.nodes[calc.plus];
+            password.secure = true;
+            password.role = "securetextfield".into();
+            password.name = Some("Password".into());
+        });
+        // The toolkit has not published the password control's focus yet.
+        // The fake backend would otherwise accept both synthetic keyboard steps.
+        let e = engine(fake, &format!("password-click-{delivery}"));
+        let w = first_window(&e);
+        let r = run(
+            &e,
+            json!({"window": w, "items": [
+                {"id": "click", "steps": [{"op": "click", "target": {"role": "securetextfield", "name": "Password"}, (delivery): true}]},
+                {"id": "type", "steps": [{"op": "type", "text": "x", (delivery): true}]},
+                {"id": "key", "steps": [{"op": "key", "key": "a", (delivery): true}]}
+            ]}),
+        );
+        assert_eq!(r.done, 1, "{delivery}: {:?}", r.failures);
+        assert_eq!(
+            failure_reasons(&r),
+            [
+                ("\"type\"".into(), "secure_field".into()),
+                ("\"key\"".into(), "secure_field".into())
+            ],
+        );
+        assert_eq!(e.backend.inputs().len(), 1, "only the click was sent");
+    }
+}
+
+#[test]
+fn pending_password_focus_guards_every_input_route() {
+    let keyboard = [
+        json!({"op": "type", "text": "bad", "takeover": true}),
+        json!({"op": "key", "key": "a", "takeover": true}),
+    ];
+    let point = json!({"name": "Password"});
+    let cases = [
+        (
+            "group",
+            json!({"op": "click", "target": {"name": "Login"}, "takeover": true}),
+            1,
+        ),
+        (
+            "hit-error",
+            json!({"op": "click", "target": {"name": "Login"}, "takeover": true}),
+            1,
+        ),
+        (
+            "drag",
+            json!({"op": "drag", "from": point, "to": {"name": "other"}, "takeover": true}),
+            2,
+        ),
+        (
+            "modified-click",
+            json!({"op": "click", "target": point, "modifiers": ["shift"], "takeover": true}),
+            0,
+        ),
+        (
+            "modified-drag",
+            json!({"op": "drag", "from": point, "to": {"name": "other"}, "modifiers": ["shift"], "takeover": true}),
+            0,
+        ),
+        (
+            "modified-scroll",
+            json!({"op": "scroll", "target": point, "dy": 20, "modifiers": ["shift"], "takeover": true}),
+            0,
+        ),
+        (
+            "tab",
+            json!({"op": "key", "key": "tab", "takeover": true}),
+            1,
+        ),
+        (
+            "return",
+            json!({"op": "key", "key": "return", "takeover": true}),
+            1,
+        ),
+        (
+            "press",
+            json!({"op": "press", "target": {"name": "other"}}),
+            0,
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (name, step, sent) in cases {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|s| {
+            let group = s.nodes[calc.window].children[0];
+            s.nodes[group].name = Some("Login".into());
+            s.nodes[group].frame = s.nodes[calc.plus].frame;
+            s.nodes[calc.plus].secure = true;
+            s.nodes[calc.plus].role = "securetextfield".into();
+            s.nodes[calc.plus].name = Some("Password".into());
+            s.nodes[calc.other].focused = true;
+            if name == "hit-error" {
+                s.pointer_lookup_error = Some(crate::backend::ErrorKind::Busy);
+            }
+            if matches!(name, "tab" | "return" | "press") {
+                // The first read after the operation still reports the old focus.
+                s.next_focus
+                    .extend([calc.other, calc.other, calc.plus, calc.plus].map(|el| Ok(Some(el))));
+            }
+            if sent == 0 && name != "press" {
+                // Rejected modified pointers must not prevent normal keys later.
+                s.nodes[calc.other].focused = false;
+            }
+        });
+        let e = engine(fake, name);
+        let w = first_window(&e);
+        let mut items = vec![json!({"id": "action", "steps": [step]})];
+        if sent != 0 || name == "press" {
+            items.extend(keyboard.iter().map(|step| json!({"steps": [step]})));
+        }
+        let r = run(&e, json!({"window": w, "items": items}));
+        let expected = if sent == 0 && name != "press" { 1 } else { 2 };
+        let inputs = e.backend.inputs();
+        if r.failures.len() != expected
+            || r.failures.iter().any(|f| f.reason != "secure_field")
+            || inputs.len() != sent
+        {
+            problems.push(format!("{name}: {:?}, {inputs:?}", r.failures));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn password_focus_splits_tab_inside_synthetic_text() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].secure = true;
+        s.nodes[calc.plus].role = "securetextfield".into();
+        s.nodes[calc.other].focused = true;
+        s.next_focus
+            .extend([calc.other, calc.other, calc.plus].map(|el| Ok(Some(el))));
+    });
+    let e = engine(fake, "type-tab-to-password");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [
+            {"op": "type", "text": "name\tsecret", "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(r.failures[0].reason, "secure_field");
+    assert_eq!(e.backend.inputs(), ["type:name", "type:\t"]);
+}
+
+#[test]
+fn undelivered_password_click_and_window_switch_do_not_block_typing() {
+    for failed in [false, true] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.add_app_window("Terminal", None, "Terminal", "Terminal");
+        fake.with(|s| {
+            s.nodes[calc.plus].secure = true;
+            s.nodes[calc.plus].role = "securetextfield".into();
+            s.nodes[calc.plus].name = Some("Password".into());
+            s.nodes[calc.other].focused = true;
+            s.background.available = true;
+            if failed {
+                s.background
+                    .input_errors
+                    .push_back(Some(TakeoverErrorKind::Occluded));
+            }
+        });
+        let e = engine(
+            fake,
+            if failed {
+                "password-refused"
+            } else {
+                "password-switch"
+            },
+        );
+        let w = e
+            .windows(None)
+            .unwrap()
+            .windows
+            .into_iter()
+            .find(|w| w.title == "Calculator")
+            .unwrap()
+            .id;
+        let mut items = vec![json!({"id": "click", "steps": [
+            {"op": "click", "target": {"name": "Password"}, "background": true}
+        ]})];
+        if !failed {
+            items.push(json!({"steps": [{"op": "window", "title": "Terminal", "timeoutMs": 0}]}));
+        }
+        items.push(json!({"id": "type", "steps": [{"op": "type", "text": "ordinary", "background": true}]}));
+        if !failed {
+            items.push(json!({"steps": [{"op": "window", "title": "Calculator", "timeoutMs": 0}]}));
+            items.push(json!({"id": "return", "steps": [{"op": "type", "text": "unsafe", "background": true}]}));
+        }
+        let r = run(&e, json!({"window": w, "items": items}));
+        assert_eq!(
+            e.backend.inputs().last().map(String::as_str),
+            Some("type:ordinary"),
+            "{r:?}"
+        );
+        assert_eq!(
+            failure_reasons(&r),
+            [if failed {
+                ("\"click\"".into(), "occluded".into())
+            } else {
+                ("\"return\"".into(), "secure_field".into())
+            }],
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn screen_keystrokes_resume_after_focus_has_left_the_password_field() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].secure = true;
+        s.window_states.insert(
+            calc.window,
+            WindowState {
+                focused: true,
+                ..WindowState::default()
+            },
+        );
+        s.displays.push(DisplayInfo {
+            id: "one".into(),
+            name: "Main".into(),
+            bounds: Rect::new(0.0, 0.0, 500.0, 400.0),
+            scale: 1.0,
+            primary: true,
+        });
+        s.nodes[calc.other].focused = true;
+        s.next_focus.push_back(Ok(Some(calc.plus)));
+    });
+    let e = engine(fake, "screen-password-focus");
+    use super::frames::{Frame, FrameTarget};
+    e.frames.lock().unwrap().add(
+        Frame {
+            target: FrameTarget::Display("one".into()),
+            width: 500,
+            height: 400,
+            area: Some(Rect::new(0.0, 0.0, 500.0, 400.0)),
+            window: None,
+        },
+        true,
+    );
+    let r = run(
+        &e,
+        json!({"display": "one", "items": [{"steps": [
+            {"op": "click", "at": {"x": 120, "y": 110}, "takeover": true},
+            {"op": "click", "at": {"x": 220, "y": 110}, "takeover": true},
+            {"op": "type", "text": "ordinary", "takeover": true},
+            {"op": "key", "key": "a", "takeover": true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(
+        e.backend.inputs(),
+        [
+            "click:120.5,110.5",
+            "click:220.5,110.5",
+            "type:ordinary",
+            "key:a"
+        ]
+    );
+}
+
+#[test]
+fn typing_resumes_after_focus_stays_in_an_ordinary_editor() {
+    let mut failures = Vec::new();
+    for case in ["click", "press", "multiline"] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|s| {
+            let group = s.nodes[calc.window].children[0];
+            let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+            s.nodes[password].secure = true;
+            let editor = &mut s.nodes[calc.plus];
+            editor.role = if case == "multiline" {
+                "textarea"
+            } else {
+                "textfield"
+            }
+            .into();
+            editor.name = Some("Editor".into());
+            editor.focused = true;
+            if case == "multiline" {
+                editor.selection = Some(0..0);
+                editor.full_text = Some(String::new());
+                for _ in 0..300 {
+                    s.add_node(Some(group), "statictext", None);
+                }
+            }
+        });
+        let e = engine(fake, &format!("ordinary-editor-{case}"));
+        let w = first_window(&e);
+        let mut steps = Vec::new();
+        match case {
+            "click" => steps.push(json!({"op":"click","target":{"name":"Editor"},"takeover":true})),
+            "press" => steps.push(json!({"op":"press","target":{"name":"other"}})),
+            _ => {}
+        }
+        let text = if case == "multiline" {
+            (1..=20).map(|n| format!("{n}\n")).collect()
+        } else {
+            "text".to_string()
+        };
+        steps.push(json!({"op":"type","text":text,"takeover":true}));
+        let r = run(&e, json!({"window":w,"items":[{"steps":steps}]}));
+        let actual = e
+            .backend
+            .inputs()
+            .iter()
+            .filter_map(|step| step.strip_prefix("type:"))
+            .collect::<String>();
+        if !r.failures.is_empty() || actual != text {
+            failures.push(format!("{case}: entered {actual:?}; {:?}", r.failures));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_focus_lookup_error_cannot_turn_unchanged_focus_into_proof() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].secure = true;
+        s.nodes[calc.plus].role = "securetextfield".into();
+        s.nodes[calc.other].focused = true;
+        s.next_focus.extend([
+            Ok(Some(calc.other)),
+            Ok(Some(calc.other)),
+            Err(crate::backend::ErrorKind::Busy),
+        ]);
+    });
+    let e = engine(fake, "focus-lookup-error");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"key","key":"tab","takeover":true},
+            {"op":"type","text":"do not send","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["key:tab"]);
+    assert_eq!(r.failures[0].reason, "secure_field");
+}
+
+#[test]
+fn focus_changing_keys_wait_before_typing() {
+    for key in ["space", "alt+n", "escape", "cmd+k", "f4"] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|s| {
+            s.nodes[calc.plus].secure = true;
+            s.nodes[calc.plus].role = "securetextfield".into();
+            s.nodes[calc.other].focused = true;
+            s.next_focus
+                .extend([calc.other, calc.other, calc.plus].map(|el| Ok(Some(el))));
+        });
+        let e = engine(fake, &format!("focus-key-{key}"));
+        let w = first_window(&e);
+        let r = run(
+            &e,
+            json!({"window":w,"items":[{"steps":[
+                {"op":"key","key":key,"takeover":true},
+                {"op":"type","text":"unsafe","takeover":true}
+            ]}]}),
+        );
+        assert_eq!(e.backend.inputs().len(), 1, "{key}: {r:?}");
+        assert_eq!(r.failures[0].reason, "secure_field", "{key}: {r:?}");
+    }
+}
+
+#[test]
+fn targeted_typing_can_leave_an_observed_password_field() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].secure = true;
+        s.nodes[calc.plus].role = "securetextfield".into();
+        s.nodes[calc.plus].focused = true;
+    });
+    let e = engine(fake, "type-after-secure-click");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"click","target":{"name":"plus"},"takeover":true},
+            {"op":"type","target":{"name":"other"},"text":"ordinary","takeover":true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(e.backend.inputs(), ["click:120,110", "type:ordinary"]);
+}
+
+#[test]
+fn a_later_editor_click_cannot_hide_a_delayed_password_focus() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        let group = s.nodes[calc.window].children[0];
+        let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+        s.nodes[password].secure = true;
+        s.nodes[calc.plus].role = "textfield".into();
+        s.nodes[calc.plus].focused = true;
+        s.next_focus.extend(
+            [
+                calc.plus, calc.plus, calc.plus, password, password, password,
+            ]
+            .map(|el| Ok(Some(el))),
+        );
+    });
+    let e = engine(fake, "focus-press-then-click");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"press","target":{"name":"other"}},
+            {"op":"click","target":{"name":"plus"},"takeover":true},
+            {"op":"type","text":"unsafe","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["click:120,110"], "{r:?}");
+    assert_eq!(r.failures[0].reason, "secure_field");
+}
+
+#[test]
+fn a_button_clicked_after_leaving_a_password_field_cannot_hide_a_delayed_return() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        let group = s.nodes[calc.window].children[0];
+        let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+        s.nodes[password].secure = true;
+        s.nodes[password].frame = Some(Rect::new(300.0, 300.0, 20.0, 20.0));
+        s.nodes[calc.plus].role = "textfield".into();
+        // Two pointer baselines, then samples before the last click takes effect.
+        s.next_focus
+            .extend([password, calc.plus, calc.plus, calc.plus].map(|el| Ok(Some(el))));
+        s.nodes[password].focused = true;
+    });
+    let e = engine(fake, "password-editor-button");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"click","target":{"name":"Password"},"takeover":true},
+            {"op":"click","target":{"name":"plus"},"takeover":true},
+            {"op":"click","target":{"name":"other"},"takeover":true},
+            {"op":"type","text":"unsafe","takeover":true}
+        ]}]}),
+    );
+    assert!(
+        !e.backend.inputs().iter().any(|i| i.starts_with("type:")),
+        "{r:?}"
+    );
+    assert_eq!(r.failures[0].reason, "secure_field", "{r:?}");
+}
+
+#[test]
+fn a_late_ordinary_focus_change_after_two_actions_allows_typing() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.window].secure = false;
+        let group = s.nodes[calc.window].children[0];
+        let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+        s.nodes[password].secure = true;
+        s.nodes[calc.plus].role = "textfield".into();
+        s.nodes[calc.plus].focused = true;
+        // The old focus answers a few samples before the ordinary editor takes over.
+        s.next_focus.extend([calc.other; 5].map(|el| Ok(Some(el))));
+        // GTK reports no focus for a moment while it moves.
+        s.next_focus.push_back(Ok(None));
+    });
+    let e = engine(fake, "late-ordinary-focus");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"press","target":{"name":"other"}},
+            {"op":"press","target":{"name":"other"}},
+            {"op":"type","text":"ordinary","takeover":true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(e.backend.inputs(), ["type:ordinary"]);
+}
+
+#[test]
+fn focus_that_blinks_during_a_press_still_allows_typing() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        let group = s.nodes[calc.window].children[0];
+        let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+        s.nodes[password].secure = true;
+        s.nodes[calc.plus].role = "textfield".into();
+        s.nodes[calc.plus].focused = true;
+        s.next_focus
+            .extend([Ok(Some(calc.plus)), Ok(Some(calc.plus)), Ok(None)]);
+    });
+    let e = engine(fake, "blinking-focus");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"press","target":{"name":"other"}},
+            {"op":"type","text":"ordinary","takeover":true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(e.backend.inputs(), ["type:ordinary"]);
+}
+
+#[test]
+fn a_password_wrapper_does_not_block_typing_after_an_ordinary_click() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        let group = s.nodes[calc.window].children[0];
+        s.nodes[calc.other].secure = true;
+        s.nodes[calc.other].role = "securetextfield".into();
+        let inner = s.add_node(Some(group), "securetextfield", Some("Inner"));
+        s.nodes[inner].secure = true;
+        s.nodes[calc.plus].role = "textfield".into();
+        s.nodes[calc.plus].focused = true;
+        s.next_focus.push_back(Ok(Some(inner)));
+    });
+    let e = engine(fake, "password-wrapper");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"click","target":{"name":"other"},"takeover":true},
+            {"op":"click","target":{"name":"plus"},"takeover":true},
+            {"op":"type","text":"ordinary","takeover":true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+}
+
+#[test]
+fn switching_from_screen_does_not_discard_an_unobserved_password_click() {
+    let fake = FakeBackend::new();
+    let a = calc_with_frames(&fake);
+    let b = fake.add_app_window("Editor", None, "Editor", "Other Window");
+    fake.with(|s| {
+        s.nodes[a.plus].secure = true;
+        s.window_states.insert(
+            a.window,
+            WindowState {
+                focused: true,
+                ..WindowState::default()
+            },
+        );
+        let editor = s.add_node(Some(b), "textfield", Some("Editor"));
+        s.nodes[editor].focused = true;
+        s.displays.push(DisplayInfo {
+            id: "one".into(),
+            name: "Main".into(),
+            bounds: Rect::new(0.0, 0.0, 500.0, 400.0),
+            scale: 1.0,
+            primary: true,
+        });
+    });
+    let e = engine(fake, "screen-password-window-switch");
+    use super::frames::{Frame, FrameTarget};
+    e.frames.lock().unwrap().add(
+        Frame {
+            target: FrameTarget::Display("one".into()),
+            width: 500,
+            height: 400,
+            area: Some(Rect::new(0.0, 0.0, 500.0, 400.0)),
+            window: None,
+        },
+        true,
+    );
+    let r = run(
+        &e,
+        json!({"display":"one","items":[{"steps":[
+            {"op":"click","at":{"x":120,"y":110},"takeover":true},
+            {"op":"window","title":"Other Window"},
+            {"op":"type","text":"unsafe","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["click:120.5,110.5"], "{r:?}");
+    assert_eq!(r.failures[0].reason, "secure_field");
+}
+
+#[test]
+fn a_late_text_chunk_is_not_evidence_that_return_was_handled() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].role = "textarea".into();
+        s.nodes[calc.plus].focused = true;
+        s.nodes[calc.other].secure = true;
+        s.nodes[calc.other].role = "securetextfield".into();
+        s.next_focus
+            .extend([calc.plus, calc.plus, calc.other].map(|el| Ok(Some(el))));
+    });
+    let e = engine(fake, "late-chunk-not-return");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"type","text":"abc\nunsafe","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["type:abc", "type:\n"], "{r:?}");
+    assert_eq!(r.failures[0].reason, "secure_field");
+}
+
+#[test]
+fn multiline_count_waits_for_delayed_text_in_native_units() {
+    use crate::backend::TextUnit;
+
+    for (unit, typed) in [(TextUnit::Scalars, 2), (TextUnit::Utf16, 3)] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|s| {
+            s.nodes[calc.plus].role = "textarea".into();
+            s.nodes[calc.plus].focused = true;
+            s.nodes[calc.other].secure = true;
+            s.text_unit = unit;
+            s.text_lengths = Some([7, 7, 7 + typed, 7 + typed, 8 + typed].into());
+        });
+        let e = engine(fake, &format!("newline-delayed-{typed}"));
+        let w = first_window(&e);
+        let r = run(
+            &e,
+            json!({"window":w,"items":[{"steps":[
+                {"op":"type","text":"한🌱\nmore","takeover":true}
+            ]}]}),
+        );
+        assert!(r.failures.is_empty(), "{r:?}");
+        assert_eq!(e.backend.inputs(), ["type:한🌱", "type:\n", "type:more"]);
+        e.backend.with(|s| {
+            assert_eq!(s.text_samples_before_return, [2]);
+            assert!(s.text_lengths.as_ref().unwrap().is_empty());
+        });
+    }
+}
+
+#[test]
+fn multiline_count_never_allows_keys_after_return_focuses_a_password_field() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].role = "textarea".into();
+        s.nodes[calc.plus].focused = true;
+        s.nodes[calc.other].secure = true;
+        s.nodes[calc.other].role = "securetextfield".into();
+        s.text_lengths = Some([0, 3, 4].into());
+        s.focus_on_return = Some(calc.other);
+    });
+    let e = engine(fake, "newline-password-focus");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"type","text":"abc\nunsafe","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["type:abc", "type:\n"], "{r:?}");
+    assert_eq!(r.failures[0].reason, "secure_field");
+    e.backend
+        .with(|s| assert_eq!(s.text_samples_before_return, [1]));
+}
+
+#[test]
+fn multiline_count_falls_back_after_auto_indent() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].role = "textarea".into();
+        s.nodes[calc.plus].focused = true;
+        s.nodes[calc.other].secure = true;
+        s.text_lengths = Some([0, 3, 8, 16].into());
+    });
+    let e = engine(fake, "newline-auto-indent");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"type","text":"abc\nmore\nok","takeover":true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(
+        e.backend.inputs(),
+        ["type:abc", "type:\n", "type:more", "type:\n", "type:ok"]
+    );
+    assert!(r.ms >= 500, "{r:?}");
+    e.backend
+        .with(|s| assert_eq!(s.text_samples_before_return, [2, 1]));
+}
+
+#[test]
+fn a_large_focusless_window_can_prove_it_contains_no_password_field() {
+    for protected in [false, true] {
+        let fake = FakeBackend::new();
+        let calc = calc_with_frames(&fake);
+        fake.with(|s| {
+            for _ in 0..350 {
+                s.add_node(Some(calc.window), "statictext", None);
+            }
+            if protected {
+                let field = s.add_node(Some(calc.window), "securetextfield", None);
+                s.nodes[field].secure = true;
+            }
+        });
+        let e = engine(fake, &format!("focusless-{protected}"));
+        let w = first_window(&e);
+        let r = run(
+            &e,
+            json!({"window":w,"items":[{"steps":[
+                {"op":"activate","takeover":true},
+                {"op":"type","text":"ordinary","takeover":true}
+            ]}]}),
+        );
+        assert_eq!(r.failures.len(), usize::from(protected), "{r:?}");
+        assert_eq!(
+            e.backend.inputs().iter().any(|s| s == "type:ordinary"),
+            !protected,
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn a_slow_first_sample_is_not_a_full_stable_focus_observation() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        s.nodes[calc.plus].secure = true;
+        s.nodes[calc.plus].role = "securetextfield".into();
+        s.nodes[calc.other].focused = true;
+        s.read_delay = Duration::from_millis(260);
+        s.next_focus
+            .extend([calc.other, calc.other, calc.plus].map(|el| Ok(Some(el))));
+    });
+    let e = engine(fake, "focus-slow-observation");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window":w,"items":[{"steps":[
+            {"op":"key","key":"tab","takeover":true},
+            {"op":"type","text":"unsafe","takeover":true}
+        ]}]}),
+    );
+    assert_eq!(e.backend.inputs(), ["key:tab"], "{r:?}");
+    assert_eq!(r.failures[0].reason, "secure_field");
+}
+
+#[test]
+fn login_typing_resumes_when_tab_really_reaches_a_nonsecure_field() {
+    let fake = FakeBackend::new();
+    let calc = calc_with_frames(&fake);
+    fake.with(|s| {
+        let group = s.nodes[calc.window].children[0];
+        let password = s.add_node(Some(group), "securetextfield", Some("Password"));
+        s.nodes[password].secure = true;
+        s.next_focus
+            .extend([calc.plus, calc.plus, calc.other].map(|el| Ok(Some(el))));
+    });
+    let e = engine(fake, "login-tab-safe");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [
+            {"op": "type", "text": "user", "takeover": true},
+            {"op": "key", "key": "tab", "takeover": true},
+            {"op": "type", "text": "ordinary", "takeover": true},
+            {"op": "key", "key": "a", "takeover": true}
+        ]}]}),
+    );
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(
+        e.backend.inputs(),
+        ["type:user", "key:tab", "type:ordinary", "key:a"]
+    );
+}
+
+#[test]
 fn a_synthetic_step_without_takeover_true_runs_nothing() {
     let fake = FakeBackend::new();
     calc_with_frames(&fake);
@@ -1873,11 +2844,22 @@ fn the_takeover_ends_when_the_user_stops_the_run() {
     ] {
         let fake = FakeBackend::new();
         calc_with_frames(&fake);
-        fake.script_guard(3, interruption);
+        let interrupt = fake.interrupter(interruption);
+        let mut keys = 0;
+        fake.with(|s| {
+            s.takeover.on_input = Some(Box::new(move |input| {
+                if input.starts_with("key:") {
+                    keys += 1;
+                    if keys == 3 {
+                        interrupt();
+                    }
+                }
+            }));
+        });
         let e = engine(fake, "takeover-user");
         let w = first_window(&e);
         let steps: Vec<_> = (0..6)
-            .map(|_| json!({"op": "key", "key": "tab", "takeover": true}))
+            .map(|_| json!({"op": "key", "key": "a", "takeover": true}))
             .collect();
         let r = run(
             &e,
@@ -1907,7 +2889,18 @@ fn the_takeover_ends_when_the_user_stops_the_run() {
 fn typing_stops_between_pieces_when_the_user_stops_the_run() {
     let fake = FakeBackend::new();
     calc_with_frames(&fake);
-    fake.script_guard(2, Interruption::UserAbort);
+    let interrupt = fake.interrupter(Interruption::UserAbort);
+    let mut pieces = 0;
+    fake.with(|s| {
+        s.takeover.on_input = Some(Box::new(move |input| {
+            if input.starts_with("type:") {
+                pieces += 1;
+                if pieces == 2 {
+                    interrupt();
+                }
+            }
+        }));
+    });
     let e = engine(fake, "takeover-type-abort");
     let w = first_window(&e);
     let text = "x".repeat(100);
@@ -1923,6 +2916,30 @@ fn typing_stops_between_pieces_when_the_user_stops_the_run() {
     );
     assert_eq!(e.backend.with(|s| s.takeover.count("banner:stop")), 1);
     assert_eq!(e.backend.with(|s| s.takeover.count("restore:front")), 1);
+}
+
+#[test]
+fn user_input_during_the_last_type_chunk_stops_the_plan() {
+    let fake = FakeBackend::new();
+    calc_with_frames(&fake);
+    let interrupt = fake.interrupter(Interruption::UserIntervened);
+    fake.with(|s| {
+        s.takeover.on_input = Some(Box::new(move |input| {
+            if input == "type:once" {
+                interrupt();
+            }
+        }))
+    });
+    let e = engine(fake, "takeover-type-last-chunk");
+    let w = first_window(&e);
+    let r = run(
+        &e,
+        json!({"window": w, "items": [{"steps": [
+            {"op": "type", "text": "once", "takeover": true}
+        ]}]}),
+    );
+    assert_eq!(r.stopped.unwrap().reason, StopReason::UserIntervened);
+    assert_eq!(e.backend.inputs(), ["type:once"]);
 }
 
 #[test]
@@ -2406,18 +3423,19 @@ fn a_stop_while_a_key_is_held_releases_input_and_ends_both_sessions_under_the_lo
         let fake = FakeBackend::new();
         calc_with_frames(&fake);
         let token = CancelToken::new();
-        if cancel {
+        let stop: Box<dyn Fn() + Send> = if cancel {
             let token = token.clone();
-            fake.with(|s| {
-                s.takeover.on_input = Some(Box::new(move |input| {
-                    if input.starts_with("key:space:") {
-                        token.cancel();
-                    }
-                }))
-            });
+            Box::new(move || token.cancel())
         } else {
-            fake.script_guard(2, Interruption::UserAbort);
-        }
+            Box::new(fake.interrupter(Interruption::UserAbort))
+        };
+        fake.with(|s| {
+            s.takeover.on_input = Some(Box::new(move |input| {
+                if input.starts_with("key:space:") {
+                    stop();
+                }
+            }))
+        });
         let e = engine(fake, "held-input-stop");
         let window = first_window(&e);
         e.backend.with(|s| {

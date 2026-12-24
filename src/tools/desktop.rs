@@ -18,8 +18,22 @@ use crate::lock::{LockError, LockGuard};
 
 #[path = "apps.rs"]
 mod apps;
+#[path = "record.rs"]
+mod record;
 
 type ToolResult = Result<ToolOutput, ToolError>;
+
+#[cfg(target_os = "linux")]
+pub(crate) use apps::validate_private_open;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn private_windows_args(value: &Value) -> Result<(Duration, Value), ToolError> {
+    let args = Args::parse(value, "arguments")?;
+    let (_, wait) = windows_args(&args)?;
+    let mut now = value.clone();
+    now.as_object_mut().unwrap().remove("waitMs");
+    Ok((wait, now))
+}
 
 /// Executes a tool. Returns `None` for an unknown tool name.
 pub fn call<B: Backend>(
@@ -37,16 +51,26 @@ pub fn call<B: Backend>(
         "desktop_observe" => observe,
         "desktop_find" => find,
         "desktop_inspect" => |engine, args, _| inspect(engine, args),
-        "desktop_menu" => |engine, args, _| menu(engine, args),
+        "desktop_menu" => |engine, args, cancel| menu(engine, args, cancel),
         "desktop_run" => return Some(finish(run(engine, args, cancel))),
         "desktop_screenshot" => |engine, args, _| screenshot(engine, args),
+        "desktop_record" => record::call,
+        "desktop_annotate" => |engine, args, _| super::annotate::annotate(engine, args),
         "desktop_apps" => |engine, args, _| apps::apps(engine, args),
         "desktop_open" => apps::open,
         "desktop_clipboard" => clipboard,
         _ => return None,
     };
     Some(finish(
-        Args::parse(args, "arguments").and_then(|args| handler(engine, &args, cancel)),
+        Args::parse(args, "arguments")
+            .and_then(|args| handler(engine, &args, cancel))
+            .map_err(|mut error| {
+                let notes = engine.backend().operation_state_notes();
+                if !notes.is_empty() {
+                    error.message.push_str(&format!(" ({})", notes.join(", ")));
+                }
+                error
+            }),
     ))
 }
 
@@ -111,14 +135,14 @@ fn poll<T>(
     }
 }
 
-enum Target<'a> {
+pub(super) enum Target<'a> {
     Window(&'a str),
     App(&'a str),
     Display(&'a str),
 }
 
 impl<'a> Target<'a> {
-    fn parse(args: &Args<'a>, allow_display: bool) -> Result<Self, ToolError> {
+    pub(super) fn parse(args: &Args<'a>, allow_display: bool) -> Result<Self, ToolError> {
         let display = if allow_display {
             args.nonempty("display")?
         } else {
@@ -133,7 +157,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn resolve_window<B: Backend>(
+    pub(super) fn resolve_window<B: Backend>(
         self,
         engine: &Engine<B>,
     ) -> Result<(u32, WindowInfo<B::Element>), ToolError> {
@@ -179,6 +203,8 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
         "platform": capabilities.platform, "displays": displays,
         "capabilities": {
             "capture": capability(capabilities.capture),
+            "frames": capability(engine.backend().frames_support()),
+            "audio": capability(engine.backend().audio_support().map_err(|e| e.message)),
             "takeover": capability(capabilities.takeover),
             "background": capability(capabilities.background),
             "clipboard": capability(capabilities.clipboard),
@@ -198,6 +224,9 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
     if let Some(locked) = capabilities.screen_locked {
         value["screenLocked"] = json!(locked);
     }
+    if let Some(asleep) = engine.backend().display_asleep() {
+        value["displayAsleep"] = json!(asleep);
+    }
     if let Some(secure) = capabilities.secure_input {
         value["secureInput"] = json!(secure);
     }
@@ -207,14 +236,19 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
     Ok(ToolOutput::json(value, false))
 }
 
-fn windows<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
+fn windows_args(args: &Args<'_>) -> Result<(WindowFilter, Duration), ToolError> {
     args.only(&["app", "title", "waitMs"])?;
     let filter = WindowFilter {
         app: args.nonempty("app")?.map(str::to_owned),
         title: args.text("title")?.map(str::to_owned),
     };
-    let wait = args.uint("waitMs", 0, 10_000)?.unwrap_or(0);
-    let report = poll(Duration::from_millis(wait), cancel, |expired| {
+    let wait = Duration::from_millis(args.uint("waitMs", 0, 10_000)?.unwrap_or(0));
+    Ok((filter, wait))
+}
+
+fn windows<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
+    let (filter, wait) = windows_args(args)?;
+    let report = poll(wait, cancel, |expired| {
         let report = engine.windows_filtered(&filter)?;
         Ok((expired || !report.windows.is_empty()).then_some(report))
     })?;
@@ -291,42 +325,51 @@ fn find<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -
 }
 
 fn inspect<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
-    args.only(&["ref"])?;
+    args.only(&["ref", "fullText"])?;
     let reference = args
         .nonempty("ref")?
         .ok_or_else(|| invalid("ref: required element reference"))?;
-    Ok(ToolOutput::json(engine.inspect(reference)?, false))
+    let full = args.boolean("fullText")?.unwrap_or(false);
+    Ok(ToolOutput::json(engine.inspect(reference, full)?, false))
 }
 
-fn menu<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
+fn menu<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
     args.only(&["window", "app", "path"])?;
     let target = Target::parse(args, false)?;
     let path = args.menu_path()?;
     let (_, win) = target.resolve_window(engine)?;
     engine.backend().prepare_app(&win.app);
-    let root = engine.backend().menu_bar(&win)?.ok_or_else(|| {
-        ToolError::new(
-            "no_menu",
-            "this window has no accessible menu bar; use desktop_observe or desktop_screenshot",
-        )
-    })?;
-    let items = engine
-        .menu_entries(&[root], &path)
-        .map_err(|(reason, detail)| ToolError::new(reason, detail))?;
-    let rows = items
-        .into_iter()
-        .map(|item| {
-            let mut row = json!({ "path": item.path, "enabled": item.enabled });
-            if item.checkable {
-                row["checked"] = json!(item.checked);
-            }
-            if item.has_submenu {
-                row["submenu"] = json!(true);
-            }
+    #[cfg(target_os = "macos")]
+    let lock = input_lock(engine, cancel)?;
+    #[cfg(target_os = "macos")]
+    let _releases = crate::backend::macos::release_guard::install(lock.raw_fd());
+    #[cfg(not(target_os = "macos"))]
+    let _ = cancel;
+    engine.backend().with_menu_window(&win, || {
+        let row = |path, enabled, checked, submenu, shortcut| {
+            let mut row = json!({ "path": path, "enabled": enabled });
+            if let Some(checked) = checked { row["checked"] = json!(checked); }
+            if submenu { row["submenu"] = json!(true); }
+            if let Some(shortcut) = shortcut { row["shortcut"] = json!(shortcut); }
             row
-        })
-        .collect::<Vec<_>>();
-    Ok(ToolOutput::json(json!({ "items": rows }), false))
+        };
+        let rows = if let Some(root) = engine.backend().menu_bar(&win)? {
+            match engine.menu_entries(&[root], &path) {
+                Ok(items) => items.into_iter().map(|item| row(
+                    item.path, item.enabled, item.checkable.then_some(item.checked),
+                    item.has_submenu, engine.backend().menu_shortcut(&item.element),
+                )).collect::<Vec<_>>(),
+                Err((reason, detail)) => return Ok(Err(ToolError::new(reason, detail))),
+            }
+        } else if let Some(items) = engine.backend().exported_menu(&win, &path, false)? {
+            items.into_iter().map(|item| row(item.path, item.enabled, item.checked, item.submenu, None)).collect()
+        } else {
+            return Ok(Err(ToolError::new(
+                "no_menu", "this window has no accessible or exported menu bar; use desktop_observe or desktop_screenshot",
+            )));
+        };
+        Ok(Ok(ToolOutput::json(json!({ "items": rows }), false)))
+    })?
 }
 
 fn run<B: Backend>(engine: &Engine<B>, args: &Value, cancel: &CancelToken) -> ToolResult {
@@ -383,20 +426,47 @@ fn add_screenshot(content: &mut Vec<Content>, shot: Screenshot) {
 }
 
 fn clipboard<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
-    args.only(&["action", "text"])?;
+    args.only(&["action", "text", "html", "format", "window", "private"])?;
+    let window = args.nonempty("window")?;
+    if args.boolean("private")?.unwrap_or(false) {
+        return Err(ToolError::new(
+            "private_session_unavailable",
+            "private desktop selection requires the Linux MCP server",
+        ));
+    }
+    if let Some(window) = window {
+        engine.resolve_window(window)?;
+    }
     let text = args.text("text")?;
-    match (args.text("action")?, text) {
-        (Some("read"), None) => Ok(ToolOutput::json(
-            json!({ "text": engine.backend().clipboard_read()? }),
-            false,
-        )),
-        (Some("write"), Some(text)) => {
+    let html = args.text("html")?;
+    let format = args.text("format")?;
+    let backend = engine.backend();
+    match args.text("action")? {
+        Some("read") => {
+            if text.is_some() || html.is_some() {
+                return Err(invalid(
+                    "text and html are only permitted when action is write",
+                ));
+            }
+            let value = match format {
+                None | Some("text") => json!({ "text": backend.clipboard_read()? }),
+                Some("html") => json!({ "html": backend.clipboard_read_html()? }),
+                _ => return Err(invalid("format: expected text or html")),
+            };
+            Ok(ToolOutput::json(value, false))
+        }
+        Some("write") => {
+            let text = text.ok_or_else(|| invalid("text: required when action is write"))?;
+            if format.is_some() {
+                return Err(invalid("format is only permitted when action is read"));
+            }
             let _lock = input_lock(engine, cancel)?;
-            engine.backend().clipboard_write(text)?;
+            match html {
+                Some(html) => backend.clipboard_write_rich(text, html)?,
+                None => backend.clipboard_write(text)?,
+            }
             Ok(ToolOutput::json(json!({ "written": true }), false))
         }
-        (Some("read"), Some(_)) => Err(invalid("text: only permitted when action is write")),
-        (Some("write"), None) => Err(invalid("text: required when action is write")),
         _ => Err(invalid("action: expected read or write")),
     }
 }

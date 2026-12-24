@@ -12,17 +12,22 @@
 //! blocking calls and do not make one for a parent whose children would
 //! exceed the node limit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use futures_lite::future::{block_on, zip};
 use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use zbus::message::Body;
 use zbus::zvariant::{ObjectPath, Signature, Type};
+use zbus::Message;
 
 use super::super::{node_info, number_of, text_of, wants_value, LinuxBackend};
-use super::{backend_error, join_all, state, value_i32, AtspiRef, Bus, Core, IFACE_ACCESSIBLE};
+use super::{
+    backend_error, before, join_all, join_all_before, state, value_i32, value_string, AtspiRef,
+    Bus, Core, IFACE_ACCESSIBLE, IFACE_APPLICATION, ROOT_PATH,
+};
 use crate::backend::{
     Backend, BackendResult, Children, NodeInfo, ReadOpts, Tree, TreeNode, ValueRead,
 };
@@ -36,6 +41,7 @@ const NONE: u32 = u32::MAX;
 /// `GetChildren`; one more refuses the snapshot.
 const MAX_LIVE_PARENTS: usize = 4;
 const MAX_ACTION_CACHE_ENTRIES: usize = 20_000;
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 /// `GetRoleName` text of every `AtspiRole` number (`atspi-constants.h`). An empty
 /// entry is a role without a stable name (invalid, focus traversable, unknown,
@@ -246,9 +252,12 @@ impl Interfaces {
     const TEXT: u8 = 1;
     const VALUE: u8 = 2;
     const ACTION: u8 = 4;
+    const EDITABLE_TEXT: u8 = 8;
 
     fn insert(&mut self, interface: &str) {
-        self.0 |= if interface.ends_with("Text") {
+        self.0 |= if interface.ends_with("EditableText") {
+            Self::TEXT | Self::EDITABLE_TEXT
+        } else if interface.ends_with("Text") {
             Self::TEXT
         } else if interface.ends_with("Value") {
             Self::VALUE
@@ -319,6 +328,10 @@ impl<'de> Visitor<'de> for ItemVisitor {
             interfaces,
         })
     }
+}
+
+impl Type for Interfaces {
+    const SIGNATURE: &'static Signature = <Vec<&str> as Type>::SIGNATURE;
 }
 
 impl<'de> Deserialize<'de> for Interfaces {
@@ -418,6 +431,50 @@ impl ActionCache {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SnapshotCache {
+    decoded: Mutex<[Option<Decoded>; 2]>,
+    slow_miss: Mutex<Option<SlowMiss>>,
+}
+
+struct SlowMiss {
+    root: AtspiRef,
+    max_depth: usize,
+    max_nodes: usize,
+    retry_at: Instant,
+}
+
+/// Reusable only after the producer confirms the exact bytes and any child
+/// order the cache could not represent. GTK events alone are not a stamp.
+struct Decoded {
+    reply: Message,
+    max_depth: usize,
+    max_nodes: usize,
+    tree: Tree<AtspiRef>,
+    interfaces: Vec<Interfaces>,
+    live_children: Vec<(AtspiRef, Vec<AtspiRef>)>,
+}
+
+impl Decoded {
+    fn matches(&self, root: &AtspiRef, body: &Body, max_depth: usize, max_nodes: usize) -> bool {
+        if self
+            .tree
+            .nodes
+            .first()
+            .is_none_or(|node| &node.element != root)
+            || self.max_depth != max_depth
+            || (self.max_nodes != max_nodes
+                && (self.tree.truncated || self.tree.nodes.len() >= max_nodes))
+        {
+            return false;
+        }
+        let before = self.reply.body();
+        before.signature() == body.signature()
+            && before.data().context() == body.data().context()
+            && before.data().bytes() == body.data().bytes()
+    }
+}
+
 struct CachedActions {
     role: u32,
     name: Box<str>,
@@ -450,16 +507,29 @@ async fn value_of(
     target: &AtspiRef,
     read: bool,
     interfaces: Interfaces,
+    role: &str,
 ) -> Option<String> {
     if !read {
-        None
-    } else if interfaces.has(Interfaces::TEXT) {
-        text_of(bus, target).await
-    } else if interfaces.has(Interfaces::VALUE) {
-        number_of(bus, target).await
-    } else {
-        None
+        return None;
     }
+    let numeric = interfaces.has(Interfaces::VALUE);
+    if numeric
+        && matches!(
+            role,
+            "slider" | "scrollbar" | "progressindicator" | "levelindicator"
+        )
+    {
+        return number_of(bus, target).await;
+    }
+    if interfaces.has(Interfaces::TEXT) {
+        if let Some(text) = text_of(bus, target).await {
+            return Some(text);
+        }
+    }
+    if numeric {
+        return number_of(bus, target).await;
+    }
+    None
 }
 
 impl Bus {
@@ -484,28 +554,35 @@ impl Bus {
         let role = normalize_atspi_role(&role_name, state::has(&words, state::MULTI_LINE));
         let mut info = node_info(role, name, &role_name, &words);
         let read_value = wants_value(&info, opts.value);
-        let names = match interfaces {
-            Some(list) => list,
-            None if read_value => self
-                .interfaces_async(target)
-                .await
-                .map_err(|e| backend_error(&e, ctx))?,
-            None => Vec::new(),
-        };
-        let mut interfaces = Interfaces::default();
-        for interface in names {
-            interfaces.insert(&interface);
-        }
-        (info.value, info.actions) = zip(value_of(self, target, read_value, interfaces), async {
-            if opts.actions && interfaces.has(Interfaces::ACTION) {
-                self.actions_async(target)
+        let interfaces = match interfaces {
+            Some(reply) => Some(reply),
+            None if read_value => Some(
+                self.interface_reply(target)
                     .await
-                    .map(|actions| actions.names)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        })
+                    .map_err(|e| backend_error(&e, ctx))?,
+            ),
+            None => None,
+        };
+        let interfaces = match interfaces {
+            Some(reply) => reply
+                .body()
+                .deserialize::<Interfaces>()
+                .map_err(|e| backend_error(&e, ctx))?,
+            None => Interfaces::default(),
+        };
+        (info.value, info.actions) = zip(
+            value_of(self, target, read_value, interfaces, &info.role),
+            async {
+                if opts.actions && interfaces.has(Interfaces::ACTION) {
+                    self.actions_async(target)
+                        .await
+                        .map(|actions| actions.names)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            },
+        )
         .await;
         Ok(info)
     }
@@ -519,6 +596,101 @@ impl Bus {
                 .iter()
                 .map(|(target, opts)| self.read_node_async(target, *opts)),
         ))
+    }
+
+    pub(in crate::backend::linux) fn read_nodes_before(
+        &self,
+        reads: &[(AtspiRef, ReadOpts)],
+        deadline: Instant,
+    ) -> Vec<BackendResult<NodeInfo>> {
+        block_on(join_all_before(
+            reads
+                .iter()
+                .map(|(target, opts)| self.read_node_async(target, *opts)),
+            deadline,
+            || Err(walk_timeout()),
+        ))
+    }
+
+    async fn child_count(&self, target: &AtspiRef) -> super::BusResult<Option<usize>> {
+        let value = self
+            .get_property_async(target, IFACE_ACCESSIBLE, "ChildCount")
+            .await?;
+        Ok(value_i32(&value).and_then(|n| usize::try_from(n).ok()))
+    }
+
+    fn supports_indexed_children(&self, target: &AtspiRef, deadline: Instant) -> bool {
+        // Only unique bus names keep identifying the same toolkit for this connection.
+        if !target.bus.starts_with(':') {
+            return false;
+        }
+        if let Some((_, supported)) = self
+            .indexed_children_toolkit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(bus, _)| *bus == target.bus)
+        {
+            return *supported;
+        }
+        let root = AtspiRef::new(&target.bus, ROOT_PATH).on_bus(self.epoch);
+        let deadline = deadline.min(Instant::now() + super::ENUM_TIMEOUT);
+        let Some(Ok(value)) = block_on(before(
+            deadline,
+            self.get_property_async(&root, IFACE_APPLICATION, "ToolkitName"),
+        )) else {
+            return false;
+        };
+        let supported =
+            value_string(&value).is_some_and(|name| matches!(name.as_str(), "GTK" | "Qt"));
+        *self.indexed_children_toolkit.lock().unwrap() = Some((target.bus.clone(), supported));
+        supported
+    }
+
+    async fn indexed_child(&self, target: &AtspiRef, index: usize) -> super::BusResult<AtspiRef> {
+        let reply = self
+            .call_async(
+                target,
+                IFACE_ACCESSIBLE,
+                "GetChildAtIndex",
+                &(index as i32,),
+            )
+            .await?;
+        let body = reply.body();
+        let (bus, path): (&str, ObjectPath<'_>) = body.deserialize()?;
+        Ok(AtspiRef::new(bus, path.as_str()).on_bus(self.epoch))
+    }
+
+    async fn indexed_prefix(&self, target: &AtspiRef, limit: usize) -> Option<Children<AtspiRef>> {
+        // GTK and Qt can build thousands of accessible objects in GetChildren,
+        // even when the consumer will only visit a small prefix.
+        let total = self.child_count(target).await.ok()??;
+        if total == 0 {
+            return Some(Children {
+                items: Vec::new(),
+                total,
+            });
+        }
+        if total < 1024 || limit > total / 3 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(limit);
+        let mut seen = HashSet::with_capacity(limit);
+        for start in (0..limit).step_by(LinuxBackend::BATCH) {
+            let end = (start + LinuxBackend::BATCH).min(limit);
+            let rows = join_all((start..end).map(|index| self.indexed_child(target, index))).await;
+            for row in rows {
+                let el = row.ok()?;
+                if el.bus.is_empty()
+                    || el.path.as_ref() == "/org/a11y/atspi/null"
+                    || !seen.insert(el.clone())
+                {
+                    return None;
+                }
+                items.push(el);
+            }
+        }
+        (self.child_count(target).await.ok()? == Some(total)).then_some(Children { items, total })
     }
 
     pub(in crate::backend::linux) async fn limited_children_async(
@@ -557,28 +729,29 @@ impl Bus {
         ))
     }
 
-    async fn bulk_action_names(
+    pub(in crate::backend::linux) fn children_before(
         &self,
-        target: &AtspiRef,
-        item: &Item<'_>,
-        read: bool,
-    ) -> Vec<String> {
-        if !read {
-            return Vec::new();
-        }
-        if let Some(names) = self.action_cache.get(target, item) {
-            return names;
-        }
-        if !item.interfaces.has(Interfaces::ACTION) {
-            return Vec::new();
-        }
-        // A failed read is not cached; the next observation can try live again.
-        let Ok(actions) = self.actions_async(target).await else {
-            return Vec::new();
-        };
-        self.action_cache
-            .insert(target, item, actions.names.clone());
-        actions.names
+        targets: &[AtspiRef],
+        limit: usize,
+        deadline: Instant,
+    ) -> Vec<BackendResult<Children<AtspiRef>>> {
+        let indexed = (1..=1600).contains(&limit)
+            && targets.first().is_some_and(|first| {
+                targets.iter().all(|target| target.bus == first.bus)
+                    && self.supports_indexed_children(first, deadline)
+            });
+        block_on(join_all_before(
+            targets.iter().map(|target| async move {
+                if indexed {
+                    if let Some(prefix) = self.indexed_prefix(target, limit).await {
+                        return Ok(prefix);
+                    }
+                }
+                self.limited_children_async(target, limit).await
+            }),
+            deadline,
+            || Err(walk_timeout()),
+        ))
     }
 
     pub(in crate::backend::linux) fn bulk_tree(
@@ -587,36 +760,204 @@ impl Bus {
         max_depth: usize,
         max_nodes: usize,
         opts: ReadOpts,
+        deadline: Instant,
     ) -> Option<Tree<AtspiRef>> {
-        let reply = self.cache_items(root).ok()?;
+        let started = Instant::now();
+        let wide_observe = opts.actions && max_nodes >= 1_024;
+        if wide_observe
+            && self
+                .snapshot_cache
+                .slow_miss
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|miss| {
+                    started < miss.retry_at
+                        && miss.root == *root
+                        && miss.max_depth == max_depth
+                        && miss.max_nodes == max_nodes
+                })
+        {
+            return None;
+        }
+        let reply = block_on(before(deadline, self.cache_items_async(root)))?.ok()?;
         let body = reply.body();
-        let items = items_of(&body)?;
-        let (mut tree, order) = snapshot(&items, root, max_depth, max_nodes, &mut |parent| {
-            self.children(parent).ok()
-        })?;
-        if opts.value != ValueRead::Skip || opts.actions {
-            for (nodes, indices) in tree
-                .nodes
-                .chunks_mut(LinuxBackend::BATCH)
-                .zip(order.chunks(LinuxBackend::BATCH))
+        let slot_index = usize::from(opts.actions);
+        let cached = {
+            let mut slots = self.snapshot_cache.decoded.lock().unwrap();
+            let slot = &mut slots[slot_index];
+            if slot
+                .as_ref()
+                .is_some_and(|cached| cached.matches(root, &body, max_depth, max_nodes))
             {
-                block_on(join_all(nodes.iter_mut().zip(indices).map(
-                    |(node, &idx)| {
-                        let item = &items[idx as usize];
-                        async move {
-                            let read_value = wants_value(&node.info, opts.value);
-                            (node.info.value, node.info.actions) = zip(
-                                value_of(self, &node.element, read_value, item.interfaces),
-                                self.bulk_action_names(&node.element, item, opts.actions),
-                            )
-                            .await;
-                        }
-                    },
-                )));
+                slot.take()
+            } else {
+                None
+            }
+        };
+        let mut live_children = Vec::new();
+        if let Some(mut cached) = cached {
+            let same_order = cached.live_children.iter().all(|(parent, previous)| {
+                let Some(Ok(now)) = block_on(before(deadline, self.children_async(parent))) else {
+                    return false;
+                };
+                let equal = previous == &now;
+                live_children.push((parent.clone(), now));
+                equal
+            });
+            if same_order {
+                let mut tree = cached.tree.clone();
+                cached.reply = reply;
+                self.snapshot_values(&mut tree, opts.value, &cached.interfaces, deadline);
+                tree.truncated |= Instant::now() >= deadline;
+                self.snapshot_cache.decoded.lock().unwrap()[slot_index] = Some(cached);
+                return Some(tree);
             }
         }
+        let items = items_of(&body)?;
+        let Some((mut tree, order)) = snapshot(&items, root, max_depth, max_nodes, &mut |parent| {
+            if let Some((_, known)) = live_children.iter().find(|(known, _)| known == parent) {
+                return Some(known.clone());
+            }
+            let children = block_on(before(deadline, self.children_async(parent)))?.ok()?;
+            live_children.push((parent.clone(), children.clone()));
+            Some(children)
+        }) else {
+            let now = Instant::now();
+            // A rejected large cache reply can itself cost hundreds of
+            // milliseconds. Read live until the next bounded cache probe.
+            if wide_observe && now - started >= Duration::from_millis(50) {
+                *self.snapshot_cache.slow_miss.lock().unwrap() = Some(SlowMiss {
+                    root: root.clone(),
+                    max_depth,
+                    max_nodes,
+                    retry_at: now + Duration::from_secs(5),
+                });
+            }
+            return None;
+        };
+        let interfaces: Vec<_> = order
+            .iter()
+            .map(|&idx| items[idx as usize].interfaces)
+            .collect();
+        let mut complete = true;
+        if opts.actions {
+            let mut requests = tree.nodes.iter_mut().zip(order).filter_map(|(node, idx)| {
+                let item = &items[idx as usize];
+                if !item.interfaces.has(Interfaces::ACTION) {
+                    return None;
+                }
+                if let Some(names) = self.action_cache.get(&node.element, item) {
+                    node.info.actions = names;
+                    return None;
+                }
+                Some(async move {
+                    let Ok(actions) = self.actions_async(&node.element).await else {
+                        return false;
+                    };
+                    self.action_cache
+                        .insert(&node.element, item, actions.names.clone());
+                    node.info.actions = actions.names;
+                    true
+                })
+            });
+            let mut unique = Vec::with_capacity(LinuxBackend::BATCH);
+            loop {
+                unique.extend(requests.by_ref().take(LinuxBackend::BATCH));
+                if unique.is_empty() {
+                    break;
+                }
+                complete &= block_on(join_all_before(unique.drain(..), deadline, || false))
+                    .into_iter()
+                    .all(|ok| ok);
+                if Instant::now() >= deadline {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        // A temporarily failed action read must not become permanent.
+        if complete && body.data().bytes().len() <= MAX_SNAPSHOT_BYTES {
+            let cached = Decoded {
+                reply,
+                max_depth,
+                max_nodes,
+                tree: tree.clone(),
+                interfaces: interfaces.clone(),
+                live_children,
+            };
+            self.snapshot_cache.decoded.lock().unwrap()[slot_index] = Some(cached);
+        }
+        self.snapshot_values(&mut tree, opts.value, &interfaces, deadline);
+        tree.truncated |= Instant::now() >= deadline;
         Some(tree)
     }
+
+    fn snapshot_values(
+        &self,
+        tree: &mut Tree<AtspiRef>,
+        read: ValueRead,
+        interfaces: &[Interfaces],
+        deadline: Instant,
+    ) {
+        let mut requests = tree
+            .nodes
+            .iter_mut()
+            .zip(interfaces)
+            .filter_map(|(node, &ifaces)| {
+                let read_value = wants_value(&node.info, read)
+                    && (ifaces.has(Interfaces::TEXT) || ifaces.has(Interfaces::VALUE));
+                let verify = if node.info.secure {
+                    None
+                } else {
+                    match node.info.role.as_str() {
+                        "textfield" | "textarea" if ifaces.has(Interfaces::TEXT) => Some("text"),
+                        "listitem"
+                            if ifaces.has(Interfaces::EDITABLE_TEXT)
+                                && super::secure::gtk_list_item(&node.element, "list item") =>
+                        {
+                            Some("list item")
+                        }
+                        _ => None,
+                    }
+                };
+                (verify.is_some() || read_value).then_some(async move {
+                    if let Some(role) = verify {
+                        match self.secure_role(&node.element, role).await {
+                            Ok(true) => {
+                                node.info.secure = true;
+                                node.info.role = "securetextfield".into();
+                                return true;
+                            }
+                            Ok(false) => (),
+                            Err(_) => return false,
+                        }
+                    }
+                    if read_value {
+                        node.info.value =
+                            value_of(self, &node.element, true, ifaces, &node.info.role).await;
+                    }
+                    true
+                })
+            });
+        let mut batch = Vec::new();
+        loop {
+            batch.extend(requests.by_ref().take(LinuxBackend::BATCH));
+            if batch.is_empty() {
+                return;
+            }
+            tree.truncated |= block_on(join_all_before(batch.drain(..), deadline, || false))
+                .into_iter()
+                .any(|ok| !ok);
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+}
+
+fn walk_timeout() -> crate::backend::BackendError {
+    crate::backend::BackendError::failed("the accessibility walk exceeded its deadline")
 }
 
 /// The cache items of a `GetItems` reply body, only when the message
@@ -755,17 +1096,20 @@ fn snapshot(
             break;
         }
 
-        // Validate the whole child list of an expanded parent, but do not
-        // inspect the contents or descendants of children beyond the limits.
         let (lo, hi) = (starts[i] as usize, starts[i + 1] as usize);
-        let count = hi - lo;
-        if usize::try_from(items[i].child_count).ok()? != count {
-            return None;
-        }
+        let count = usize::try_from(items[i].child_count).ok()?;
+        let take = count.min(remaining);
         let slots = &mut slots[lo..hi];
-        let placed = slots.iter().filter(|&&c| c != NONE).count();
         let loose = unordered[i] as usize;
-        if placed + loose != count {
+        if count > slots.len() {
+            // GTK4 adds rows as objects are requested. A strictly ordered
+            // prefix can answer a capped observation, never a full walk.
+            if loose != 0 || slots.get(..take)?.contains(&NONE) {
+                return None;
+            }
+        } else if count != slots.len()
+            || slots.iter().filter(|&&c| c != NONE).count() + loose != count
+        {
             return None;
         }
         if loose != 0 {
@@ -790,7 +1134,6 @@ fn snapshot(
                 slots[k] = c;
             }
         }
-        let take = count.min(remaining);
         let first = nodes.len();
         nodes[head].hidden_children = count - take;
         nodes[head].children = (first..first + take).collect();
@@ -1041,6 +1384,25 @@ mod tests {
         items[4].role = 0;
         assert!(snapshot(&items, &root("/w1"), 2).is_some());
         assert!(snapshot(&items, &root("/w1"), 3).is_none());
+    }
+
+    #[test]
+    fn a_cached_prefix_must_cover_every_requested_child() {
+        let mut items = vec![
+            item("/w", "/app", 0, 4, 23, "Window"),
+            item("/w/first", "/w", 0, 0, 43, "First"),
+            item("/w/second", "/w", 1, 0, 43, "Second"),
+        ];
+        let (tree, _) = super::snapshot(&items, &root("/w"), 10, 3, &mut |_| {
+            panic!("an ordered prefix does not need a second child list")
+        })
+        .unwrap();
+        assert_eq!(paths(&tree.nodes), ["/w", "/w/first", "/w/second"]);
+        assert_eq!(tree.nodes[0].hidden_children, 2);
+        assert!(tree.truncated);
+        assert!(snapshot(&items, &root("/w"), 5).is_none());
+        items[2].index = 3;
+        assert!(snapshot(&items, &root("/w"), 3).is_none());
     }
 
     #[test]
@@ -1452,7 +1814,10 @@ mod tests {
             assert_eq!(items[1].interfaces, Interfaces::default());
             assert_eq!(items[2].path, "/n/3");
             assert_eq!(items[2].states, [1 << state::ENABLED, 0]);
-            assert_eq!(items[2].interfaces, Interfaces(Interfaces::TEXT));
+            assert_eq!(
+                items[2].interfaces,
+                Interfaces(Interfaces::TEXT | Interfaces::EDITABLE_TEXT)
+            );
 
             let mut roles = Roles::new();
             let text = cached_node(first, &root("/n"), 0, &mut roles).unwrap().info;

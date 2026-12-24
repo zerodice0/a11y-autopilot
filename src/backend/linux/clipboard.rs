@@ -28,6 +28,7 @@ atom_manager! {
         TEXT,
         UTF8_PLAIN: b"text/plain;charset=utf-8",
         PLAIN: b"text/plain",
+        HTML: b"text/html",
         TRANSFER: b"_A11Y_AUTOPILOT_CLIPBOARD",
     }
 }
@@ -40,29 +41,46 @@ pub fn support() -> Result<(), String> {
                 Err(e) => Err(wayland_paste_error(e).message),
             }
         }
-        SessionKind::X11 => x11rb::connect(None)
+        SessionKind::X11 => super::x11::connect()
             .map(|_| ())
             .map_err(|e| format!("cannot connect to the X11 clipboard: {e}")),
         SessionKind::Headless => Err(NO_DISPLAY.to_string()),
     }
 }
 
-pub fn read() -> BackendResult<Option<String>> {
+pub fn read(html: bool) -> BackendResult<Option<String>> {
     match session_kind() {
-        SessionKind::Wayland => wayland_read(),
-        SessionKind::X11 => x11_read(),
+        SessionKind::Wayland => wayland_read(html),
+        SessionKind::X11 => x11_read(html),
         SessionKind::Headless => Err(BackendError::unsupported(NO_DISPLAY)),
     }
 }
 
-pub fn write(text: &str) -> BackendResult<()> {
+pub fn write(text: &str, html: Option<&str>) -> BackendResult<()> {
     match session_kind() {
-        SessionKind::Wayland => copy::Options::new().copy(copy::Source::Bytes(text.as_bytes().into()), copy::MimeType::Text)
-            .map_err(|e| match e {
+        SessionKind::Wayland => {
+            let options = copy::Options::new();
+            let text = copy::Source::Bytes(text.as_bytes().into());
+            let result = if let Some(html) = html {
+                options.copy_multi(vec![
+                    copy::MimeSource {
+                        source: text,
+                        mime_type: copy::MimeType::Text,
+                    },
+                    copy::MimeSource {
+                        source: copy::Source::Bytes(html.as_bytes().into()),
+                        mime_type: copy::MimeType::Specific("text/html".into()),
+                    },
+                ])
+            } else {
+                options.copy(text, copy::MimeType::Text)
+            };
+            result.map_err(|e| match e {
                 copy::Error::MissingProtocol { .. } | copy::Error::NoSeats => BackendError::unsupported(format!("Wayland clipboard is unavailable: {e}; the compositor must expose ext-data-control-v1 or wlr-data-control")),
                 _ => BackendError::failed(format!("cannot claim the Wayland clipboard: {e}")),
-            }),
-        SessionKind::X11 => x11_write(text),
+            })
+        }
+        SessionKind::X11 => x11_write(text, html),
         SessionKind::Headless => Err(BackendError::unsupported(NO_DISPLAY)),
     }
 }
@@ -111,12 +129,16 @@ fn decode_text(bytes: Vec<u8>, latin1: bool) -> BackendResult<Option<String>> {
     }
 }
 
-fn wayland_read() -> BackendResult<Option<String>> {
+fn wayland_read(html: bool) -> BackendResult<Option<String>> {
     let until = Instant::now() + DEADLINE;
     let (mut reader, mime) = match paste::get_contents(
         paste::ClipboardType::Regular,
         paste::Seat::Unspecified,
-        paste::MimeType::Text,
+        if html {
+            paste::MimeType::Specific("text/html")
+        } else {
+            paste::MimeType::Text
+        },
     ) {
         Ok(result) => result,
         Err(paste::Error::ClipboardEmpty | paste::Error::NoMimeType | paste::Error::NoSeats) => {
@@ -147,7 +169,7 @@ fn xerr(e: impl std::fmt::Display) -> BackendError {
 }
 
 fn x11_window() -> BackendResult<(RustConnection, Window, Atoms)> {
-    let (conn, screen) = x11rb::connect(None).map_err(xerr)?;
+    let (conn, screen) = super::x11::connect().map_err(xerr)?;
     let window = conn.generate_id().map_err(xerr)?;
     let atoms = Atoms::new(&conn).map_err(xerr)?;
     conn.create_window(
@@ -251,7 +273,7 @@ fn x11_incremental(
     }
 }
 
-fn x11_read() -> BackendResult<Option<String>> {
+fn x11_read(html: bool) -> BackendResult<Option<String>> {
     let until = Instant::now() + DEADLINE;
     let (conn, win, atoms) = x11_window()?;
     if conn
@@ -277,7 +299,12 @@ fn x11_read() -> BackendResult<Option<String>> {
         .as_ref()
         .and_then(GetPropertyReply::value32)
         .map(Iterator::collect);
-    for target in choices {
+    let choices = if html {
+        std::slice::from_ref(&atoms.HTML)
+    } else {
+        &choices[..]
+    };
+    for &target in choices {
         if offered
             .as_ref()
             .is_some_and(|offered| !offered.contains(&target))
@@ -297,6 +324,11 @@ fn x11_read() -> BackendResult<Option<String>> {
         } else {
             return Err(xerr("the clipboard owner sent an invalid text property"));
         };
+        if html && actual_type != atoms.HTML {
+            return Err(xerr(
+                "the clipboard owner did not return the requested HTML format",
+            ));
+        }
         return if actual_type == legacy {
             Ok(Some(bytes.into_iter().map(char::from).collect()))
         } else {
@@ -312,13 +344,14 @@ struct Transfer {
     until: Instant,
 }
 
-fn x11_write(text: &str) -> BackendResult<()> {
+fn x11_write(text: &str, html: Option<&str>) -> BackendResult<()> {
     let (conn, win, atoms) = x11_window()?;
-    let size = u32::try_from(text.len())
-        .map_err(|_| xerr("the text exceeds the X11 clipboard size limit"))?;
+    u32::try_from(text.len().max(html.map_or(0, str::len)))
+        .map_err(|_| xerr("a format exceeds the X11 clipboard size limit"))?;
     // Prepare the serving thread before claiming; failure to start changes no selection.
     let (ready, reply) = std::sync::mpsc::sync_channel(1);
-    let text = text.to_string();
+    let text = text.to_owned();
+    let html = html.map(str::to_owned);
     thread::Builder::new()
         .name("x11-clipboard".into())
         .spawn(move || {
@@ -341,14 +374,20 @@ fn x11_write(text: &str) -> BackendResult<()> {
             })();
             let serving = claimed.is_ok();
             if ready.send(claimed).is_ok() && serving {
-                serve_x11(&conn, win, &atoms, text.as_bytes(), size);
+                serve_x11(
+                    &conn,
+                    win,
+                    &atoms,
+                    text.as_bytes(),
+                    html.as_deref().map(str::as_bytes),
+                );
             }
         })
         .map_err(xerr)?;
     reply.recv().map_err(xerr)?
 }
 
-fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], size: u32) {
+fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], html: Option<&[u8]>) {
     // Keep individual requests comfortably below the negotiated server limit.
     let chunk_size = conn
         .maximum_request_bytes()
@@ -367,6 +406,16 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], siz
     if is_ascii {
         targets.push(legacy);
     }
+    if html.is_some() {
+        targets.push(atoms.HTML);
+    }
+    let bytes_for = |target| {
+        if target == atoms.HTML {
+            html.unwrap_or_default()
+        } else {
+            text
+        }
+    };
     while let Ok(event) = conn.wait_for_event() {
         let now = Instant::now();
         transfers.retain(|_, transfer| transfer.until > now);
@@ -389,6 +438,7 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], siz
                 } else {
                     event.target
                 };
+                let data = bytes_for(target);
                 let result = if target == atoms.TARGETS {
                     conn.change_property32(
                         PropMode::REPLACE,
@@ -401,8 +451,8 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], siz
                 } else if !targets.contains(&target) {
                     let _ = reject_x11(conn, event, NONE);
                     continue;
-                } else if text.len() <= chunk_size {
-                    conn.change_property8(PropMode::REPLACE, event.requestor, prop, target, text)
+                } else if data.len() <= chunk_size {
+                    conn.change_property8(PropMode::REPLACE, event.requestor, prop, target, data)
                         .map(|cookie| cookie.ignore_error())
                 } else {
                     let watching = conn
@@ -430,7 +480,7 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], siz
                         event.requestor,
                         prop,
                         atoms.INCR,
-                        &[size],
+                        &[data.len() as u32],
                     )
                     .map(|cookie| cookie.ignore_error())
                 };
@@ -441,8 +491,9 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], siz
             Event::PropertyNotify(event) if event.state == Property::DELETE => {
                 let key = (event.window, event.atom);
                 if let Some(transfer) = transfers.get_mut(&key) {
-                    let end = (transfer.offset + chunk_size).min(text.len());
-                    let bytes = &text[transfer.offset..end];
+                    let data = bytes_for(transfer.target);
+                    let end = (transfer.offset + chunk_size).min(data.len());
+                    let bytes = &data[transfer.offset..end];
                     if conn
                         .change_property8(
                             PropMode::REPLACE,

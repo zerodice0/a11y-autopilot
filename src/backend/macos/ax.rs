@@ -18,6 +18,8 @@ use core_foundation_sys::string::CFStringRef;
 
 use crate::backend::{BackendError, ErrorKind};
 
+pub(super) mod events;
+
 pub type AxError = i32;
 
 pub const AX_ERROR_FAILURE: AxError = -25200;
@@ -33,6 +35,7 @@ pub const AX_ERROR_NO_VALUE: AxError = -25212;
 /// `kAXValueTypeCGPoint`, `kAXValueTypeCGSize`, `kAXValueTypeCFRange`, `kAXValueTypeAXError`.
 const AX_VALUE_TYPE_CG_POINT: u32 = 1;
 const AX_VALUE_TYPE_CG_SIZE: u32 = 2;
+const AX_VALUE_TYPE_CG_RECT: u32 = 3;
 const AX_VALUE_TYPE_CF_RANGE: u32 = 4;
 const AX_VALUE_TYPE_AX_ERROR: u32 = 5;
 
@@ -44,6 +47,12 @@ extern "C" {
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AxError;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> AxError;
     fn AXUIElementCopyMultipleAttributeValues(
@@ -68,6 +77,11 @@ extern "C" {
     fn AXUIElementCopyAttributeNames(element: CFTypeRef, names: *mut CFArrayRef) -> AxError;
     fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFArrayRef) -> AxError;
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> AxError;
+    fn AXUIElementIsAttributeSettable(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        settable: *mut u8,
+    ) -> AxError;
     fn AXUIElementSetAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
@@ -184,11 +198,34 @@ impl AxElement {
         }
     }
 
+    pub fn parameterized(&self, name: &str, parameter: &CFType) -> Option<CFType> {
+        let name = CFString::new(name);
+        let mut out = ptr::null();
+        // SAFETY: the input objects and output pointer are valid for the call.
+        let error = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                self.0,
+                name.as_concrete_TypeRef(),
+                parameter.as_CFTypeRef(),
+                &mut out,
+            )
+        };
+        // SAFETY: the API returns an owned CF value on success.
+        (error == 0 && !out.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(out) })
+    }
+
     /// Reads several attributes in one round trip. Attributes the element does
     /// not have come back as `None`.
     pub fn attributes(&self, names: &[&str]) -> Result<Vec<Option<CFType>>, AxError> {
-        let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
-        let array = CFArray::from_CFTypes(&keys);
+        let array = attribute_keys(names);
+        self.attributes_prepared(&array)
+    }
+
+    pub(super) fn attributes_prepared(
+        &self,
+        array: &CFArray<CFString>,
+    ) -> Result<Vec<Option<CFType>>, AxError> {
+        let count = array.len() as usize;
         let mut out: CFArrayRef = ptr::null();
         // SAFETY: valid element, array and out pointer; options 0 reports
         // per-attribute failures as AXValue error objects instead of stopping.
@@ -199,16 +236,16 @@ impl AxElement {
             return Err(err);
         }
         if out.is_null() {
-            return Ok(vec![None; names.len()]);
+            return Ok(vec![None; count]);
         }
         // SAFETY: owned array returned by the Copy function.
         let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
         let mut result: Vec<_> = values
             .iter()
-            .take(names.len())
+            .take(count)
             .map(|item| (!is_ax_error_value(&item)).then(|| (*item).clone()))
             .collect();
-        result.resize_with(names.len(), || None);
+        result.resize_with(count, || None);
         Ok(result)
     }
 
@@ -375,6 +412,19 @@ impl AxElement {
         }
     }
 
+    pub fn settable(&self, name: &str) -> Result<bool, AxError> {
+        let key = CFString::new(name);
+        let mut settable = 0;
+        // SAFETY: the attribute name and output byte outlive the call.
+        match unsafe {
+            AXUIElementIsAttributeSettable(self.0, key.as_concrete_TypeRef(), &mut settable)
+        } {
+            0 => Ok(settable != 0),
+            AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => Ok(false),
+            e => Err(e),
+        }
+    }
+
     pub fn set_attribute(&self, name: &str, value: &CFType) -> Result<(), AxError> {
         let key = CFString::new(name);
         // SAFETY: valid element, key and value.
@@ -423,6 +473,40 @@ impl std::fmt::Debug for AxElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AxElement({:p})", self.0)
     }
+}
+
+pub(super) fn attribute_keys(names: &[&str]) -> CFArray<CFString> {
+    let keys: Vec<CFString> = names.iter().map(|name| CFString::new(name)).collect();
+    CFArray::from_CFTypes(&keys)
+}
+
+pub(super) fn point_value(x: f64, y: f64) -> Option<CFType> {
+    let point = [x, y];
+    // SAFETY: this array has the layout of a CGPoint; AXValueCreate copies it.
+    let raw = unsafe { AXValueCreate(AX_VALUE_TYPE_CG_POINT, point.as_ptr().cast()) };
+    (!raw.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(raw) })
+}
+
+pub(super) fn value_range(value: &CFType) -> Option<(isize, isize)> {
+    let mut bounds = [0isize; 2];
+    // SAFETY: a CFRange consists of two CFIndex values in this exact order.
+    let raw = value.as_CFTypeRef();
+    (unsafe {
+        CFGetTypeID(raw) == AXValueGetTypeID()
+            && AXValueGetValue(raw, AX_VALUE_TYPE_CF_RANGE, bounds.as_mut_ptr().cast()) != 0
+    })
+    .then_some((bounds[0], bounds[1]))
+}
+
+pub(super) fn value_rect(value: &CFType) -> Option<[f64; 4]> {
+    let mut bounds = [0.0; 4];
+    // SAFETY: CGRect consists of two points; the array fits all four doubles.
+    let raw = value.as_CFTypeRef();
+    (unsafe {
+        CFGetTypeID(raw) == AXValueGetTypeID()
+            && AXValueGetValue(raw, AX_VALUE_TYPE_CG_RECT, bounds.as_mut_ptr().cast()) != 0
+    })
+    .then_some(bounds)
 }
 
 pub fn frame_from_attributes(values: &[Option<CFType>]) -> Option<(f64, f64, f64, f64)> {

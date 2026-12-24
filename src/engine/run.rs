@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,13 +16,14 @@ use serde_json::{json, Value};
 use super::find::WindowFilter;
 use super::frames::FrameTarget;
 use super::plan::{
-    Condition, Delivery, Expect, Item, Op, Pixel, Place, Point, RunArgs, StateCheck, Step, Target,
-    TextMatch, WindowRef,
+    Condition, Delivery, Expect, Item, Op, Pixel, Place, Point, RunArgs, RunObserve, StateCheck,
+    Step, Target, TextMatch, WindowRef,
 };
-use super::refs::format_ref;
+use super::refs::{format_ref, format_window_id};
 use super::tracked::{Tracked, MAX_ROUNDS};
 use super::tree::redacted;
-use super::{Engine, ToolError};
+use super::{Engine, ObserveOptions, ToolError};
+use crate::backend::takeover::TextSender;
 use crate::backend::{
     ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, InputSession, Interruption,
     NodeInfo, ReadOpts, Rect, SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind,
@@ -32,6 +34,11 @@ use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::lock::LockError;
 use crate::roles::normalize_role;
 use crate::safety;
+
+mod focus;
+mod unordered;
+
+use focus::{FocusRisk, PendingFocus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
@@ -77,6 +84,20 @@ pub struct Failure {
 }
 
 impl Failure {
+    fn from_step(item: &Item, step: Option<usize>, failure: StepFailure) -> Self {
+        Self {
+            id: item.id.clone(),
+            step,
+            op: step
+                .and_then(|i| item.steps.get(i))
+                .map(|step| step.op_name().to_owned()),
+            reason: failure.reason.to_owned(),
+            expected: failure.expected,
+            actual: failure.actual,
+            detail: failure.detail,
+        }
+    }
+
     fn to_json(&self) -> Value {
         let mut v = json!({ "id": self.id, "reason": self.reason });
         let obj = v.as_object_mut().expect("object");
@@ -113,12 +134,14 @@ pub struct RunReport {
     pub ms: u64,
     pub stopped: Option<Stopped>,
     pub warnings: Vec<String>,
+    /// The optional observation never changes the success of the plan itself.
+    pub observation: Option<Result<String, ToolError>>,
 }
 
 impl RunReport {
     fn new<E>(target: &Current<E>, total: usize) -> Self {
         Self {
-            window: target.window_id().map(|id| format!("w{id}")),
+            window: target.window_id().map(format_window_id),
             display: match target {
                 Current::Display(id) => Some(id.clone()),
                 Current::Window(..) => None,
@@ -130,6 +153,7 @@ impl RunReport {
             ms: 0,
             stopped: None,
             warnings: Vec::new(),
+            observation: None,
         }
     }
 
@@ -166,6 +190,15 @@ impl RunReport {
         }
         if !self.warnings.is_empty() {
             obj.insert("warnings".into(), json!(self.warnings));
+        }
+        match &self.observation {
+            Some(Ok(tree)) => {
+                obj.insert("observation".into(), json!(tree));
+            }
+            Some(Err(err)) => {
+                obj.insert("observationError".into(), err.to_json());
+            }
+            None => {}
         }
         v
     }
@@ -262,6 +295,32 @@ fn guarded<T>(
 
 /// Characters typed between two checks for user input or cancellation.
 pub(super) const TYPE_CHUNK_CHARS: usize = 16;
+
+const INPUT_DECLINED: &str = "keyboard input was declined by the plan";
+
+fn record_input_decline(declined: &mut Option<Flow>, flow: Flow) -> TakeoverError {
+    let kind = if matches!(flow, Flow::Stop(_)) {
+        TakeoverErrorKind::Stopped
+    } else {
+        TakeoverErrorKind::Failed
+    };
+    *declined = Some(flow);
+    TakeoverError::new(kind, INPUT_DECLINED)
+}
+
+fn keyboard_result<E>(
+    ctx: &mut RunCtx<'_, E>,
+    result: Result<(), TakeoverError>,
+    declined: Option<Flow>,
+) -> Result<(), Flow> {
+    if let Some(flow) = declined {
+        if let Some(e) = result.err().filter(|e| e.message != INPUT_DECLINED) {
+            ctx.warnings.push(e.message);
+        }
+        return Err(flow);
+    }
+    result.map_err(|e| takeover_flow(&e, "input"))
+}
 
 /// Failures that may clear up while a condition is being polled.
 fn is_transient(reason: &str) -> bool {
@@ -362,7 +421,7 @@ enum Route {
 }
 
 enum PreparedPoint<'a, E> {
-    Element(Resolved<E>),
+    Element(Resolved<E>, bool),
     Pixel(&'a Pixel),
 }
 
@@ -373,6 +432,7 @@ enum PreparedInput<'a, E> {
     Focus(Resolved<E>),
 }
 
+#[derive(Clone)]
 enum Current<E> {
     Window(u32, WindowInfo<E>),
     Display(String),
@@ -400,8 +460,9 @@ impl<E> Current<E> {
 struct RunCtx<'a, E> {
     current: Current<E>,
     tracked: Option<Tracked<E>>,
-    live: Option<Tree<E>>,
+    live: Option<Arc<Tree<E>>>,
     read_live: bool,
+    show_cursor: bool,
     cancel: &'a CancelToken,
     guard: Box<dyn InputGuard>,
     settle: Duration,
@@ -409,12 +470,22 @@ struct RunCtx<'a, E> {
     step: Option<usize>,
     takeover: SessionSlot,
     background: SessionSlot,
+    pending_focus: Option<PendingFocus<E>>,
+    window_focus: BTreeMap<u32, PendingFocus<E>>,
+    watch_focus: bool,
     used_fallback: bool,
     reads: BTreeMap<String, String>,
     warnings: Vec<String>,
 }
 
 impl<E> RunCtx<'_, E> {
+    fn input_slot(&mut self, route: Route) -> &mut SessionSlot {
+        match route {
+            Route::Background => &mut self.background,
+            Route::Takeover => &mut self.takeover,
+        }
+    }
+
     fn with_input<T>(
         &mut self,
         route: Route,
@@ -482,6 +553,8 @@ impl<B: Backend> Engine<B> {
     /// Executes a plan against a window. The returned report lists only the
     /// items that failed.
     pub fn run(&self, args: &RunArgs, cancel: &CancelToken) -> Result<RunReport, ToolError> {
+        args.validate_unordered()
+            .map_err(|e| ToolError::new("invalid_arguments", e))?;
         let started = Instant::now();
         let current = match &args.window {
             WindowRef::Id(id) => {
@@ -496,7 +569,7 @@ impl<B: Backend> Engine<B> {
         };
         let mut report = RunReport::new(&current, args.items.len());
         if args.items.is_empty() {
-            report.ms = started.elapsed().as_millis() as u64;
+            self.finish_run_report(&mut report, args.observe, started, cancel);
             return Ok(report);
         }
         // Refuse a plan that needs synthetic input before anything of it runs.
@@ -522,7 +595,7 @@ impl<B: Backend> Engine<B> {
                     item: None,
                     step: None,
                 });
-                report.ms = started.elapsed().as_millis() as u64;
+                self.finish_run_report(&mut report, args.observe, started, cancel);
                 return Ok(report);
             }
             Err(LockError::Io(e)) => {
@@ -536,6 +609,9 @@ impl<B: Backend> Engine<B> {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let releases = crate::backend::macos::release_guard::install(lock.raw_fd());
+        let _power_hold = self.backend.operation_power_hold();
         let app = current.window().ok().map(|(_, window)| &window.app);
         if let Some(app) = app {
             self.backend.prepare_app(app);
@@ -551,47 +627,44 @@ impl<B: Backend> Engine<B> {
             tracked: None,
             live: None,
             read_live: false,
+            show_cursor: self.overlay.cursor_requested(args.show_cursor),
             cancel,
             guard,
             settle,
             step: None,
             takeover: SessionSlot::NotStarted,
             background: SessionSlot::NotStarted,
+            pending_focus: None,
+            window_focus: BTreeMap::new(),
+            watch_focus: args.items.iter().flat_map(|item| &item.steps).any(|step| {
+                match &step.op {
+                    Op::Key { .. } | Op::Type(_) => true,
+                    Op::Click { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
+                    Op::Drag { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
+                    Op::Scroll { modifiers, .. } => !modifiers.is_empty(),
+                    _ => false,
+                }
+            }),
             used_fallback: false,
             reads: BTreeMap::new(),
             warnings,
         };
 
+        if args.unordered && args.items.len() > 1 {
+            self.run_unordered(args, ctx, &mut report);
+            #[cfg(target_os = "macos")]
+            drop(releases);
+            drop(lock);
+            self.finish_run_report(&mut report, args.observe, started, cancel);
+            return Ok(report);
+        }
         for item in &args.items {
             ctx.step = None;
-            match self.run_item(&mut ctx, item) {
-                Ok(()) => report.done += 1,
-                Err(Flow::Fail(f)) => {
-                    let op = ctx
-                        .step
-                        .and_then(|i| item.steps.get(i))
-                        .map(|s: &Step| s.op_name().to_string());
-                    report.failures.push(Failure {
-                        id: item.id.clone(),
-                        step: ctx.step,
-                        op,
-                        reason: f.reason.to_string(),
-                        expected: f.expected,
-                        actual: f.actual,
-                        detail: f.detail,
-                    });
-                    if args.stop_on_mismatch {
-                        break;
-                    }
-                }
-                Err(Flow::Stop(reason)) => {
-                    report.stopped = Some(Stopped {
-                        reason,
-                        item: Some(item.id.clone()),
-                        step: ctx.step,
-                    });
-                    break;
-                }
+            let result = self.run_item(&mut ctx, item);
+            if record_item(&mut report, item, ctx.step, result)
+                && (args.stop_on_mismatch || report.stopped.is_some())
+            {
+                break;
             }
         }
         // Restore the desktop before releasing the input lock.
@@ -600,14 +673,50 @@ impl<B: Backend> Engine<B> {
             self.put_tracked(id, tree);
         }
         if let Some(id) = ctx.current.window_id() {
-            report.window = Some(format!("w{id}"));
+            report.window = Some(format_window_id(id));
             report.display = None;
         }
-        report.reads = ctx.reads;
-        report.warnings = ctx.warnings;
+        report.reads = std::mem::take(&mut ctx.reads);
+        report.warnings = std::mem::take(&mut ctx.warnings);
+        drop(ctx);
+        #[cfg(target_os = "macos")]
+        drop(releases);
         drop(lock);
-        report.ms = started.elapsed().as_millis() as u64;
+        self.finish_run_report(&mut report, args.observe, started, cancel);
         Ok(report)
+    }
+
+    fn finish_run_report(
+        &self,
+        report: &mut RunReport,
+        mode: Option<RunObserve>,
+        started: Instant,
+        cancel: &CancelToken,
+    ) {
+        report.warnings.extend(
+            self.backend
+                .operation_state_notes()
+                .into_iter()
+                .map(str::to_owned),
+        );
+        if let Some(mode) = mode.filter(|_| !cancel.is_cancelled()) {
+            report.observation = Some((|| {
+                let window = report.window.as_deref().ok_or_else(|| {
+                    ToolError::new("no_window", "the plan ended on a display, not a window")
+                })?;
+                let (id, info) = self.resolve_window(window)?;
+                let opts = ObserveOptions {
+                    diff: matches!(mode, RunObserve::Diff),
+                    ..ObserveOptions::default()
+                };
+                self.observe_window(id, &info, &opts, &|| cancel.is_cancelled())
+            })());
+        }
+        #[cfg(not(test))]
+        if !cancel.is_cancelled() {
+            crate::banner::Banner::prewarm();
+        }
+        report.ms = started.elapsed().as_millis() as u64;
     }
 
     fn begin_session(&self, ctx: &mut RunCtx<'_, B::Element>, route: Route) -> Result<(), Flow> {
@@ -678,16 +787,54 @@ impl<B: Backend> Engine<B> {
                 ctx.current.window()?;
                 self.begin_session(ctx, Route::Takeover)?;
                 ctx.takeover.active().keep_in_front();
+                if ctx.pending_focus.is_none() {
+                    self.focus_window_changed(ctx);
+                }
                 Ok(())
+            }
+            Op::BringHere => {
+                self.check_stop(ctx)?;
+                ctx.end_sessions();
+                let (id, win) = ctx.current.window()?;
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .invalidate(&FrameTarget::Window(id));
+                self.backend
+                    .bring_here(win)
+                    .map_err(|e| backend_flow(e, "moving the window"))
             }
             Op::Menu(path) => {
                 let (_, win) = ctx.current.window()?;
-                let root = self
-                    .backend
-                    .menu_bar(win)
+                let win = win.clone();
+                self.backend
+                    .with_menu_window(&win, || {
+                        if let Some(root) = self.backend.menu_bar(&win)? {
+                            return Ok(self.press_menu_item(ctx, &[root], path));
+                        }
+                        if let Err(stop) = self.check_stop(ctx) {
+                            return Ok(Err(stop));
+                        }
+                        let pending = self.before_focus_change(ctx, FocusRisk::Possible);
+                        let menu = self.backend.exported_menu(&win, path, true);
+                        if !matches!(
+                            &menu,
+                            Ok(None)
+                                | Err(BackendError {
+                                    kind: ErrorKind::Unsupported,
+                                    ..
+                                })
+                        ) {
+                            self.focus_changed(ctx, pending);
+                        }
+                        Ok(menu?.map(|_| ()).ok_or_else(|| {
+                            fail(
+                                "no_menu",
+                                "this window has no accessible or exported menu bar",
+                            )
+                        }))
+                    })
                     .map_err(|e| backend_flow(e, "menu bar"))?
-                    .ok_or_else(|| fail("no_menu", "this window has no accessible menu bar"))?;
-                self.press_menu_item(ctx, &[root], path)
             }
             Op::Click { .. }
             | Op::Move(_)
@@ -717,6 +864,13 @@ impl<B: Backend> Engine<B> {
                     .ok_or_else(|| fail("invalid_step", "step has no target"))?;
                 let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
                 if !matches!(op, Op::Read(_)) {
+                    if ctx
+                        .current
+                        .window()
+                        .is_ok_and(|(_, win)| self.backend.window_minimized(win))
+                    {
+                        return Err(fail("window_unavailable", "minimized window references can be inspected, not acted on; restore and observe the exact window"));
+                    }
                     check_enabled(&resolved, &info)?;
                 }
                 if ctx.cancel.is_cancelled() {
@@ -724,6 +878,24 @@ impl<B: Backend> Engine<B> {
                 }
                 match op {
                     Op::Press | Op::Perform(_) => {
+                        check_not_secure(&resolved, &info)?;
+                        let pending = self.before_focus_change(ctx, FocusRisk::Possible);
+                        if let (Op::Press, Some(path)) = (op, step.menu.as_deref()) {
+                            match self.backend.press_choice(&resolved.element, path) {
+                                Ok(false) => {}
+                                result => {
+                                    if !result
+                                        .as_ref()
+                                        .is_err_and(|e| e.kind == ErrorKind::Unsupported)
+                                    {
+                                        self.focus_changed(ctx, pending);
+                                    }
+                                    return result
+                                        .map(|_| ())
+                                        .map_err(|e| backend_flow(e, &resolved.label));
+                                }
+                            }
+                        }
                         let before = step
                             .menu
                             .as_ref()
@@ -733,26 +905,54 @@ impl<B: Backend> Engine<B> {
                             Op::Perform(action) => ActionKind::Named(action),
                             _ => ActionKind::Press,
                         };
-                        self.check_cancel(ctx)?;
-                        self.backend.perform(&resolved.element, action).map_err(
-                            |e| match action {
-                                ActionKind::Press => press_flow(e, &resolved.label),
-                                ActionKind::Named(_) => backend_flow(e, &resolved.label),
-                            },
-                        )?;
+                        self.check_stop(ctx)?;
+                        let result = self.backend.perform_verified(
+                            &resolved.element,
+                            action,
+                            step.menu.is_some(),
+                            &info,
+                        );
+                        if !result
+                            .as_ref()
+                            .is_err_and(|e| e.kind == ErrorKind::Unsupported)
+                        {
+                            self.focus_changed(ctx, pending);
+                        }
+                        result.map_err(|e| match action {
+                            ActionKind::Press => press_flow(e, &resolved.label),
+                            ActionKind::Named(_) => backend_flow(e, &resolved.label),
+                        })?;
+                        if ctx.show_cursor && !info.secure && matches!(action, ActionKind::Press) {
+                            if let Ok((_, win)) = ctx.current.window() {
+                                self.overlay.press(win, &resolved.element);
+                            }
+                        }
                         if let Some((path, before)) = step.menu.as_ref().zip(before) {
                             self.finish_menu(ctx, path, &before, None, step.delivery)?;
                         }
                         Ok(())
                     }
-                    Op::Focus => self
-                        .backend
-                        .focus(&resolved.element)
-                        .map_err(|e| backend_flow(e, &resolved.label)),
+                    Op::Focus => {
+                        let risk = if info.secure {
+                            FocusRisk::Secure(resolved.element.clone())
+                        } else {
+                            FocusRisk::Explicit(resolved.element.clone())
+                        };
+                        let pending = self.before_focus_change(ctx, risk);
+                        let result = self.backend.focus(&resolved.element);
+                        if !result
+                            .as_ref()
+                            .is_err_and(|e| e.kind == ErrorKind::Unsupported)
+                        {
+                            self.focus_changed(ctx, pending);
+                        }
+                        result.map_err(|e| backend_flow(e, &resolved.label))
+                    }
                     Op::SetValue(value) => {
                         check_not_secure(&resolved, &info)?;
+                        self.check_stop(ctx)?;
                         self.backend
-                            .set_value(&resolved.element, value)
+                            .set_value_verified(&resolved.element, value, &info)
                             .map_err(|e| backend_flow(e, &resolved.label))
                     }
                     Op::InsertText { text, at } => {
@@ -817,6 +1017,7 @@ impl<B: Backend> Engine<B> {
                 }
                 self.check_stop(ctx)?;
                 if ctx.current.window_id() != Some(id) {
+                    self.rebind_focus(ctx, id, &win);
                     ctx.end_sessions();
                     if let (Some(old), Some(tree)) = (ctx.current.window_id(), ctx.tracked.take()) {
                         self.put_tracked(old, tree);
@@ -841,7 +1042,9 @@ impl<B: Backend> Engine<B> {
                 let candidates = windows
                     .iter()
                     .take(6)
-                    .map(|(id, w)| format!("w{id} {} {:?}", w.app.name, w.title))
+                    .map(|(id, w)| {
+                        format!("{} {:?} {:?}", format_window_id(*id), w.app.name, w.title)
+                    })
                     .collect::<Vec<_>>();
                 return Err(fail(
                     "ambiguous_window",
@@ -902,7 +1105,7 @@ impl<B: Backend> Engine<B> {
             Point::Element(target) => {
                 let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
                 check_enabled(&resolved, &info)?;
-                Ok(PreparedPoint::Element(resolved))
+                Ok(PreparedPoint::Element(resolved, info.secure))
             }
         };
         match &step.op {
@@ -939,22 +1142,87 @@ impl<B: Backend> Engine<B> {
         let mut frame = None;
         match (&step.op, input) {
             (Op::Click { opts, .. }, PreparedInput::Point(point)) => {
-                let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
-                self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, stop| s.click(x, y, opts, stop))
+                // The takeover helper may scroll an element into view. A
+                // background refusal must precede any such side effect.
+                let (x, y) = if let (Route::Takeover, PreparedPoint::Element(resolved, _)) =
+                    (route, point)
+                {
+                    let (_, win) = ctx.current.window()?;
+                    let point = self
+                        .backend
+                        .click_point(win, &resolved.element)
+                        .map_err(|e| backend_flow(e, &resolved.label))?
+                        .ok_or_else(|| {
+                            fail(
+                                "offscreen",
+                                format!(
+                                    "{} has no reachable click point; nothing was clicked",
+                                    resolved.label
+                                ),
+                            )
+                        })?;
+                    let info = verify_read(
+                        resolved,
+                        self.read_node(&resolved.element, ReadOpts::IDENTITY),
+                    )?;
+                    check_enabled(resolved, &info)?;
+                    point
+                } else {
+                    self.resolve_point(ctx, point, &mut frame)?
+                };
+                let held = !opts.keys.is_empty() || !opts.modifiers.is_empty();
+                let plain = opts.button == crate::backend::Button::Left
+                    && opts.count == 1
+                    && opts.hold.is_zero()
+                    && !opts.opens_menu
+                    && !held;
+                let risk = self.pointer_focus_risk(ctx, point, x, y, plain);
+                if held {
+                    self.check_pointer_keys(ctx, &risk)?;
+                }
+                let pending = self.before_focus_change(ctx, risk);
+                self.check_stop(ctx)?;
+                let result = ctx.with_input(route, |s, stop| s.click(x, y, opts, stop));
+                self.pointer_focus_changed(ctx, pending, &result, opts.count == 1 && !held);
+                result?;
+                if ctx.show_cursor {
+                    self.overlay.cursor((x, y), true);
+                }
+                Ok(())
             }
             (Op::Move(_), PreparedInput::Point(point)) => {
                 let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
                 self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, _| s.move_to(x, y))
+                ctx.with_input(route, |s, stop| s.move_to(x, y, stop))?;
+                if ctx.show_cursor {
+                    self.overlay.cursor((x, y), false);
+                }
+                Ok(())
             }
             (Op::Drag { opts, .. }, PreparedInput::Path(path)) => {
                 let points = path
                     .iter()
                     .map(|point| self.resolve_point(ctx, point, &mut frame))
                     .collect::<Result<Vec<_>, _>>()?;
+                let risk = self.pointer_focus_risk(ctx, &path[0], points[0].0, points[0].1, false);
+                if !opts.keys.is_empty() || !opts.modifiers.is_empty() {
+                    self.check_pointer_keys(ctx, &risk)?;
+                }
+                let pending = self.before_focus_change(ctx, risk);
                 self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, stop| s.drag(&points, opts, stop))
+                if ctx.show_cursor {
+                    self.overlay.drag(&points, opts.duration);
+                }
+                let result = ctx.with_input(route, |s, stop| s.drag(&points, opts, stop));
+                self.pointer_focus_changed(ctx, pending, &result, false);
+                if ctx.show_cursor {
+                    if let (Ok(()), Some(&last)) = (&result, points.last()) {
+                        self.overlay.cursor(last, false);
+                    } else {
+                        self.overlay.cancel_cursor();
+                    }
+                }
+                result
             }
             (
                 Op::Scroll {
@@ -963,46 +1231,209 @@ impl<B: Backend> Engine<B> {
                 PreparedInput::Point(point),
             ) => {
                 let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
+                let pending = if modifiers.is_empty() {
+                    None
+                } else {
+                    let risk = self.pointer_focus_risk(ctx, point, x, y, false);
+                    self.check_pointer_keys(ctx, &risk)?;
+                    self.before_focus_change(ctx, risk)
+                };
                 self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, _| s.scroll(x, y, *dx, *dy, *modifiers))
-            }
-            (Op::Key { combo, hold }, input) => {
-                self.focus_for_input(ctx, input)?;
-                self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, stop| s.key(combo, *hold, stop))
-            }
-            (Op::Type(text), input) => {
-                self.focus_for_input(ctx, input)?;
-                self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, _| s.check_text(text))?;
-                let mut remaining = text.as_str();
-                let mut sent = false;
-                while !remaining.is_empty() {
-                    if sent {
-                        self.check_stop(ctx)?;
-                    }
-                    let end = remaining
-                        .char_indices()
-                        .nth(TYPE_CHUNK_CHARS)
-                        .map_or(remaining.len(), |(i, _)| i);
-                    let (piece, rest) = remaining.split_at(end);
-                    match ctx.with_input(route, |s, _| s.type_text(piece)) {
-                        Err(Flow::Fail(f))
-                            if sent
-                                && f.reason
-                                    == TakeoverErrorKind::BackgroundUnavailable.reason() =>
-                        {
-                            return Err(fail("input_failed", "background delivery became unavailable after typing began; the step was not replayed"));
-                        }
-                        result => result?,
-                    }
-                    remaining = rest;
-                    sent = true;
+                let result =
+                    ctx.with_input(route, |s, stop| s.scroll(x, y, *dx, *dy, *modifiers, stop));
+                if !modifiers.is_empty() {
+                    self.pointer_focus_changed(ctx, pending, &result, false);
+                }
+                result?;
+                if ctx.show_cursor {
+                    self.overlay.cursor((x, y), false);
                 }
                 Ok(())
             }
+            (Op::Key { combo, hold }, input) => self.key_step(ctx, route, combo, *hold, input),
+            (Op::Type(text), input) => self.type_step(ctx, route, text, input),
             _ => unreachable!("not a synthetic step"),
         }
+    }
+
+    fn key_step(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        route: Route,
+        combo: &KeyCombo,
+        hold: Duration,
+        input: &PreparedInput<'_, B::Element>,
+    ) -> Result<(), Flow> {
+        self.check_stop(ctx)?;
+        let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
+        let mut declined = None;
+        let mut pending = None;
+        let result = session.active().key_transaction(combo, hold, &mut |send| {
+            let direct = self
+                .focus_for_input(ctx, input, route)
+                .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            if !direct {
+                self.confirm_focus(ctx)
+                    .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            }
+            let shifts_focus = !direct
+                && (!combo.modifiers.is_empty()
+                    || !matches!(
+                        combo.key,
+                        Key::Char(_)
+                            | Key::Backspace
+                            | Key::ForwardDelete
+                            | Key::Left
+                            | Key::Right
+                            | Key::Up
+                            | Key::Down
+                            | Key::Home
+                            | Key::End
+                            | Key::PageUp
+                            | Key::PageDown
+                    ));
+            let next = shifts_focus.then(|| self.before_focus_change(ctx, FocusRisk::Possible));
+            self.check_stop(ctx)
+                .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            pending = next;
+            let mut reason = None;
+            let result = send(&mut || {
+                reason = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut()));
+                reason.is_some()
+            });
+            if let Some(reason) = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut())) {
+                return Err(record_input_decline(&mut declined, Flow::Stop(reason)));
+            }
+            result
+        });
+        *ctx.input_slot(route) = session;
+        let result = keyboard_result(ctx, result, declined);
+        if let Some(pending) = pending {
+            self.pointer_focus_changed(ctx, pending, &result, false);
+        }
+        result
+    }
+
+    fn type_step(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        route: Route,
+        text: &str,
+        input: &PreparedInput<'_, B::Element>,
+    ) -> Result<(), Flow> {
+        self.check_stop(ctx)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        ctx.with_input(route, |s, _| s.check_text(text))?;
+        // Keep one process-local key window prepared while checking live focus
+        // before focusing the target and before each permitted piece.
+        let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
+        let mut declined = None;
+        let result = session.active().type_transaction(&mut |send| {
+            let direct = self
+                .focus_for_input(ctx, input, route)
+                .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            self.type_pieces(ctx, text, direct, send, &mut declined)
+        });
+        *ctx.input_slot(route) = session;
+        keyboard_result(ctx, result, declined)
+    }
+
+    fn type_pieces(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        mut remaining: &str,
+        direct: bool,
+        send: &mut TextSender<'_>,
+        declined: &mut Option<Flow>,
+    ) -> Result<(), TakeoverError> {
+        let mut sent = false;
+        let has_return = !direct && remaining.contains(['\r', '\n']);
+        let mut editor = None;
+        let mut decline = |flow| record_input_decline(declined, flow);
+        let control = |c| matches!(c, '\t' | '\r' | '\n');
+        while !remaining.is_empty() {
+            let end = remaining
+                .char_indices()
+                .nth(TYPE_CHUNK_CHARS)
+                .map_or(remaining.len(), |(i, _)| i);
+            let end = if direct {
+                end
+            } else {
+                remaining[..end].find(control).map_or(end, |i| i.max(1))
+            };
+            let (piece, rest) = remaining.split_at(end);
+            if !direct {
+                self.confirm_focus(ctx).map_err(&mut decline)?;
+            }
+            if !sent && has_return {
+                editor = self.typed_editor(ctx);
+            }
+            let shifts_focus = !direct && piece.starts_with(control);
+            let pending = if shifts_focus {
+                // The earlier pieces must all have landed before Return can be
+                // distinguished from any of them arriving late.
+                let tracked = if matches!(piece, "\r" | "\n") {
+                    match &editor {
+                        Some(editor)
+                            if self
+                                .wait_for_typed_length(ctx, editor)
+                                .map_err(&mut decline)? =>
+                        {
+                            Some(editor.before_return())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if tracked.is_none() {
+                    editor = None;
+                }
+                tracked.or_else(|| self.before_focus_change(ctx, FocusRisk::Possible))
+            } else {
+                None
+            };
+            self.check_stop(ctx).map_err(&mut decline)?;
+            let result = send(piece);
+            if shifts_focus
+                && !matches!(&result, Err(e) if e.kind == TakeoverErrorKind::BackgroundUnavailable)
+            {
+                self.focus_changed(ctx, pending);
+            }
+            if let Some(reason) = poll_stop(ctx.cancel, ctx.guard.as_mut()) {
+                return Err(decline(Flow::Stop(reason)));
+            }
+            if let Err(e) = result {
+                return Err(
+                    if sent && e.kind == TakeoverErrorKind::BackgroundUnavailable {
+                        TakeoverError::failed("background delivery became unavailable after typing began; the step was not replayed")
+                    } else {
+                        e
+                    },
+                );
+            }
+            if let Some(tracked) = &mut editor {
+                if !tracked.advance(piece) {
+                    editor = None;
+                } else if shifts_focus {
+                    // Only the same live editor at exactly the expected count
+                    // can confirm a Return. Any mismatch keeps the normal guard.
+                    if self
+                        .wait_for_typed_length(ctx, tracked)
+                        .map_err(&mut decline)?
+                    {
+                        self.focus_changed(ctx, None);
+                    } else {
+                        editor = None;
+                    }
+                }
+            }
+            remaining = rest;
+            sent = true;
+        }
+        Ok(())
     }
 
     fn check_cancel(&self, ctx: &RunCtx<'_, B::Element>) -> Result<(), Flow> {
@@ -1019,7 +1450,7 @@ impl<B: Backend> Engine<B> {
         frame: &mut Option<(FrameTarget, Option<Rect>)>,
     ) -> Result<(f64, f64), Flow> {
         match point {
-            PreparedPoint::Element(resolved) => {
+            PreparedPoint::Element(resolved, _) => {
                 let (_, win) = ctx.current.window()?;
                 self.backend
                     .frame(win, &resolved.element)
@@ -1060,9 +1491,16 @@ impl<B: Backend> Engine<B> {
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
         input: &PreparedInput<'_, B::Element>,
-    ) -> Result<(), Flow> {
+        route: Route,
+    ) -> Result<bool, Flow> {
         let PreparedInput::Focus(resolved) = input else {
-            return Ok(());
+            if matches!(route, Route::Background) {
+                let (_, win) = ctx.current.window()?;
+                self.backend
+                    .background_target(win, None)
+                    .map_err(|e| takeover_flow(&e, "input"))?;
+            }
+            return Ok(false);
         };
         let info = verify_read(
             resolved,
@@ -1070,8 +1508,19 @@ impl<B: Backend> Engine<B> {
         )?;
         check_not_secure(resolved, &info)?;
         check_enabled(resolved, &info)?;
+        if matches!(route, Route::Background) {
+            self.check_cancel(ctx)?;
+            let (_, win) = ctx.current.window()?;
+            if self
+                .backend
+                .background_target(win, Some(&resolved.element))
+                .map_err(|e| takeover_flow(&e, &resolved.label))?
+            {
+                return Ok(true);
+            }
+        }
         if info.states.focused {
-            return Ok(());
+            return Ok(false);
         }
         self.check_cancel(ctx)?;
         let focus_error = |e: BackendError| {
@@ -1080,7 +1529,17 @@ impl<B: Backend> Engine<B> {
                 format!("{}: {}; nothing was sent", resolved.label, e.message),
             )
         };
-        self.backend.focus(&resolved.element).map_err(focus_error)?;
+        self.confirm_before_target_focus(ctx)?;
+        let pending = self.before_focus_change(ctx, FocusRisk::Explicit(resolved.element.clone()));
+        self.check_stop(ctx)?;
+        let result = self.backend.focus(&resolved.element);
+        if !result
+            .as_ref()
+            .is_err_and(|e| e.kind == ErrorKind::Unsupported)
+        {
+            self.focus_changed(ctx, pending);
+        }
+        result.map_err(focus_error)?;
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
             self.check_stop(ctx)?;
@@ -1100,7 +1559,7 @@ impl<B: Backend> Engine<B> {
             check_not_secure(resolved, &info)?;
             if info.states.focused {
                 check_enabled(resolved, &info)?;
-                return Ok(());
+                return Ok(false);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1133,9 +1592,15 @@ impl<B: Backend> Engine<B> {
             .find_menu_item(roots, path)
             .map_err(|(reason, detail)| fail(reason, detail))?;
         self.check_stop(ctx)?;
-        self.backend
-            .perform(&item, ActionKind::Press)
-            .map_err(|e| press_flow(e, "menu item"))
+        let pending = self.before_focus_change(ctx, FocusRisk::Possible);
+        let result = self.backend.activate_menu_item(&item);
+        if !result
+            .as_ref()
+            .is_err_and(|e| e.kind == ErrorKind::Unsupported)
+        {
+            self.focus_changed(ctx, pending);
+        }
+        result.map_err(|e| press_flow(e, "menu item"))
     }
 
     fn finish_menu(
@@ -1172,7 +1637,7 @@ impl<B: Backend> Engine<B> {
                     if let Ok(item) = self.find_menu_item(&roots, path) {
                         break self.check_stop(ctx).and_then(|()| {
                             self.backend
-                                .perform(&item, ActionKind::Press)
+                                .activate_menu_item(&item)
                                 .map_err(|e| press_flow(e, "menu item"))
                         });
                     }
@@ -1250,6 +1715,14 @@ impl<B: Backend> Engine<B> {
         let deadline = Instant::now() + timeout;
         loop {
             self.check_stop(ctx)?;
+            // Take the cursor before the read so a change during it can wake us.
+            let cursor = match (&ctx.current, expect) {
+                (Current::Window(_, win), Expect::Element { .. }) => self
+                    .backend
+                    .event_cursor(&win.element)
+                    .map(|cursor| (win.element.clone(), cursor)),
+                _ => None,
+            };
             let last = match self.eval_expect(ctx, expect) {
                 Ok(Eval::Match) => return Ok(()),
                 Ok(Eval::Mismatch(actual)) => StepFailure {
@@ -1261,10 +1734,18 @@ impl<B: Backend> Engine<B> {
                 Err(Flow::Fail(f)) if is_transient(f.reason) => f,
                 Err(other) => return Err(other),
             };
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(Flow::Fail(last));
             }
-            thread::sleep(self.cfg.poll_interval);
+            let wait = remaining.min(self.cfg.poll_interval);
+            // GTK and other apps can omit events; still poll at the existing
+            // cadence when no event arrives, including to check cancellation.
+            if !cursor
+                .is_some_and(|(window, cursor)| self.backend.wait_for_event(&window, cursor, wait))
+            {
+                thread::sleep(wait);
+            }
         }
     }
 
@@ -1277,9 +1758,9 @@ impl<B: Backend> Engine<B> {
             Expect::Element { target, condition } => (target, condition),
         };
         if let Condition::Present(exists) = condition {
-            // Absence must be established against the live window, not a
-            // cached walk that might still contain a removed element.
-            return match self.resolve_target(ctx, target, ReadOpts::IDENTITY, true) {
+            // Verifying a candidate live suffices for presence. A cached miss
+            // however is not evidence of absence.
+            return match self.resolve_target(ctx, target, ReadOpts::IDENTITY, !*exists) {
                 Ok(_) => Ok(present(true, *exists)),
                 Err(Flow::Fail(f))
                     if f.reason == "not_found"
@@ -1411,8 +1892,9 @@ impl<B: Backend> Engine<B> {
                     return Err(fail(
                         "wrong_window",
                         format!(
-                            "{label} belongs to window w{}, not w{}",
-                            entry.window, window_id
+                            "{label} belongs to window {}, not {}",
+                            format_window_id(entry.window),
+                            format_window_id(window_id)
                         ),
                     ));
                 }
@@ -1422,7 +1904,35 @@ impl<B: Backend> Engine<B> {
                     name: entry.name,
                     label,
                 };
-                let info = verify_read(&resolved, self.read_node(&resolved.element, opts))?;
+                let read = self.read_node(&resolved.element, opts);
+                if cfg!(target_os = "macos") {
+                    if let Ok(info) = &read {
+                        if info.role != resolved.role || info.name != resolved.name {
+                            let new = self.refs.lock().unwrap().intern(
+                                &resolved.element,
+                                &info.role,
+                                info.name.as_deref(),
+                                window_id,
+                            );
+                            return Err(fail("stale_ref", format!(
+                                "{} now reads as {}; its new reference is {}; verify it before acting; nothing was sent",
+                                resolved.label, describe_identity(&info.role, info.name.as_deref()), format_ref(new)
+                            )));
+                        }
+                    } else if (entry.unique_in_full_window || entry.row.is_some())
+                        && read.as_ref().is_err_and(|e| e.kind == ErrorKind::Stale)
+                    {
+                        if let Some((replacement, basis)) =
+                            self.replacement_ref(ctx, window_id, &resolved, entry.row.as_ref())
+                        {
+                            return Err(fail("stale_ref", format!(
+                                "{} was removed; {} is the only currently observed control with {basis}. Verify it before acting; nothing was sent",
+                                resolved.label, replacement
+                            )));
+                        }
+                    }
+                }
+                let info = verify_read(&resolved, read)?;
                 Ok((resolved, info))
             }
             Target::Query {
@@ -1463,9 +1973,9 @@ impl<B: Backend> Engine<B> {
             let (id, win) = ctx.current.window()?;
             if let Some(mut tree) = self.take_tracked(id) {
                 let deadline = Instant::now() + self.cfg.walk_budget;
-                let checked = tree.sync(&self.backend, &win.element).is_some()
+                let checked = tree.sync(self.backend(), &win.element).is_some()
                     && tree
-                        .check_structure(&self.backend, &|| {
+                        .check_structure(self.backend(), &|| {
                             ctx.cancel.is_cancelled() || Instant::now() >= deadline
                         })
                         .is_some();
@@ -1552,7 +2062,8 @@ impl<B: Backend> Engine<B> {
             return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
         }
         let (window_id, win) = ctx.current.window().map_err(Lookup::Fail)?;
-        tree.sync(&self.backend, &win.element).ok_or_else(invalid)?;
+        tree.sync(self.backend(), &win.element)
+            .ok_or_else(invalid)?;
         if !tree.children.is_empty() {
             let deadline = Instant::now() + self.cfg.walk_budget;
             tree.apply_children(self, self.cfg.snapshot_max_nodes, &|| {
@@ -1657,7 +2168,9 @@ impl<B: Backend> Engine<B> {
             }
         }
         tree.remove_stale(&stale).ok_or_else(invalid)?;
-        let changed = tree.sync(&self.backend, &win.element).ok_or_else(invalid)?;
+        let changed = tree
+            .sync(self.backend(), &win.element)
+            .ok_or_else(invalid)?;
         if ctx.cancel.is_cancelled() {
             return Err(Lookup::Fail(Flow::Stop(StopReason::Cancelled)));
         }
@@ -1720,6 +2233,70 @@ impl<B: Backend> Engine<B> {
         )
     }
 
+    fn replacement_ref(
+        &self,
+        ctx: &RunCtx<'_, B::Element>,
+        wid: u32,
+        old: &Resolved<B::Element>,
+        row: Option<&super::refs::RowRef>,
+    ) -> Option<(String, &'static str)> {
+        let (_, window) = ctx.current.window().ok()?;
+        let opts = if row.is_some() {
+            super::tree::OBSERVE_READ
+        } else {
+            ReadOpts::IDENTITY
+        };
+        let collected = self
+            .collect_tree(
+                &window.element,
+                usize::MAX,
+                self.cfg.snapshot_max_nodes,
+                opts,
+                &|| ctx.cancel.is_cancelled(),
+            )
+            .ok()?;
+        let tree = collected.tree;
+        if !collected.reliable
+            || tree.stopped
+            || tree.truncated
+            || tree.nodes.iter().any(|node| node.hidden_children != 0)
+        {
+            return None;
+        }
+        let (replacement, basis) = if let Some(row) = row {
+            let mut matches = super::refs::row_signatures(&tree)
+                .filter(|(_, signature)| *signature == row.signature);
+            let (indexes, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            (
+                &tree.nodes[*indexes.get(row.offset)?],
+                "that position in a matching row",
+            )
+        } else {
+            let mut matches = tree
+                .nodes
+                .iter()
+                .filter(|node| node.info.role == old.role && node.info.name == old.name);
+            let item = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            (item, "that role and label")
+        };
+        if replacement.element == old.element {
+            return None;
+        }
+        let reference = self.refs.lock().unwrap().intern(
+            &replacement.element,
+            &replacement.info.role,
+            replacement.info.name.as_deref(),
+            wid,
+        );
+        Some((format_ref(reference), basis))
+    }
+
     fn intern_node(&self, window: u32, el: &B::Element, info: &NodeInfo) {
         self.refs
             .lock()
@@ -1764,14 +2341,44 @@ impl<B: Backend> Engine<B> {
         if let Some(position) =
             position.filter(|_| collected.tree.nodes.len() < self.cfg.snapshot_max_nodes)
         {
-            match Tracked::new(&self.backend, collected, position) {
+            match Tracked::new(self.backend(), collected, position) {
                 Ok(tree) => ctx.tracked = Some(tree),
-                Err(tree) => ctx.live = Some(tree),
+                Err(tree) => ctx.live = Some(Arc::new(tree)),
             }
         } else {
-            ctx.live = Some(collected.tree);
+            ctx.live = Some(Arc::new(collected.tree));
         }
         Ok(())
+    }
+}
+
+/// Returns whether this item failed or stopped. On concurrent runs keep the
+/// first stopped outcome in report order, with its original item and step.
+fn record_item(
+    report: &mut RunReport,
+    item: &Item,
+    step: Option<usize>,
+    result: Result<(), Flow>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            report.done += 1;
+            false
+        }
+        Err(Flow::Fail(failure)) => {
+            report
+                .failures
+                .push(Failure::from_step(item, step, failure));
+            true
+        }
+        Err(Flow::Stop(reason)) => {
+            report.stopped.get_or_insert_with(|| Stopped {
+                reason,
+                item: Some(item.id.clone()),
+                step,
+            });
+            true
+        }
     }
 }
 

@@ -10,9 +10,13 @@
 //! pointer input checks the window it would reach and keyboard input checks
 //! for passwords in the window with keyboard focus.
 
+pub(super) mod background;
 mod capture;
 mod guard;
 mod input;
+pub(super) mod keymap;
+mod transport;
+mod wayland;
 mod windows;
 
 use std::fmt::Display;
@@ -22,9 +26,15 @@ use super::password::{scan_password_fields, PasswordScan};
 use crate::backend::takeover::TakeoverError;
 
 pub use capture::capture;
+pub(super) use capture::stream;
 pub use guard::{input_guard, input_watch_support};
 pub use input::begin;
-pub use windows::{displays, native_frame, native_windows, window_states};
+pub(super) use transport::connect;
+pub(super) use wayland::XWaylandText;
+pub(super) use windows::screen_window_owner;
+pub use windows::{
+    bring_here, displays, menu_properties, native_frame, native_windows, window_states,
+};
 
 fn x<T, E: Display>(result: Result<T, E>, what: &str) -> Result<T, String> {
     result.map_err(|e| format!("{what}: {e}"))

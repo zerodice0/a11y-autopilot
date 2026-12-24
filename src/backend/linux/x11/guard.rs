@@ -24,7 +24,7 @@ use x11rb::rust_connection::RustConnection;
 
 use super::{windows::Xserver, x};
 use crate::backend::x11_logic::keysym;
-use crate::backend::{AppInfo, InputGuard, Interruption};
+use crate::backend::{AppInfo, InputGuard, Interruption, TakeoverError};
 use crate::keys::Key;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -44,10 +44,7 @@ fn require_xi2(conn: &RustConnection) -> Result<u16, String> {
 }
 
 pub fn input_watch_support() -> Result<(), String> {
-    let (conn, _) = x(
-        RustConnection::connect(None),
-        "cannot connect to the X server",
-    )?;
+    let (conn, _) = x(super::connect(), "cannot connect to the X server")?;
     require_xi2(&conn).map(|_| ())
 }
 
@@ -231,36 +228,44 @@ impl Watch {
         Ok(())
     }
 
-    fn fake(&mut self, kind: u8, detail: u8, at: (i16, i16)) -> Result<(), String> {
-        if !matches!(kind, xproto::KEY_PRESS_EVENT | xproto::BUTTON_PRESS_EVENT) {
+    fn fake(
+        &mut self,
+        kind: u8,
+        detail: u8,
+        at: (i16, i16),
+        check: Option<impl FnOnce(&Xserver) -> Result<(), TakeoverError>>,
+    ) -> Result<(), TakeoverError> {
+        let press = matches!(kind, xproto::KEY_PRESS_EVENT | xproto::BUTTON_PRESS_EVENT);
+        if !press && check.is_none() {
             let sent = send(&self.server, kind, detail, at);
             if kind == xproto::KEY_RELEASE_EVENT {
                 self.own_held_keys.remove(&detail);
             }
-            return sent;
+            return sent.map_err(TakeoverError::failed);
         }
-        x(
-            x(
-                self.server.conn.grab_server(),
-                "serializing the XTEST press",
-            )?
-            .check(),
-            "serializing the XTEST press",
-        )?;
+        grab(&self.server)?;
         let result = (|| {
-            self.drain(None)?;
-            send(&self.server, kind, detail, at)?;
-            self.drain(Some((kind, detail)))?;
+            self.drain(None).map_err(TakeoverError::failed)?;
+            if let Some(check) = check {
+                if self.interrupted.is_some() {
+                    return Err(TakeoverError::new(
+                        crate::backend::takeover::TakeoverErrorKind::Stopped,
+                        "user input interrupted the takeover",
+                    ));
+                }
+                check(&self.server)?;
+            }
+            send(&self.server, kind, detail, at).map_err(TakeoverError::failed)?;
+            if press {
+                self.drain(Some((kind, detail)))
+                    .map_err(TakeoverError::failed)?;
+            }
             if kind == xproto::KEY_PRESS_EVENT {
                 self.own_held_keys.insert(detail);
             }
             Ok(())
         })();
-        let ungrab = x(self.server.conn.ungrab_server(), "releasing the X server").and_then(|c| {
-            c.ignore_error();
-            x(self.server.conn.flush(), "releasing the X server")
-        });
-        result.and(ungrab)
+        result.and(ungrab(&self.server))
     }
 }
 
@@ -282,6 +287,20 @@ fn target_is_active(server: &Xserver, wanted: &AppInfo) -> bool {
     })
 }
 
+pub(super) type Feed = Weak<Mutex<Watch>>;
+
+pub(super) fn with_sender<T>(
+    server: &Xserver,
+    feed: &Feed,
+    action: impl FnOnce(&Xserver) -> T,
+) -> T {
+    if let Some(watch) = feed.upgrade() {
+        action(&watch.lock().unwrap().server)
+    } else {
+        action(server)
+    }
+}
+
 pub(super) fn current() -> Weak<Mutex<Watch>> {
     CURRENT.lock().unwrap().clone()
 }
@@ -299,30 +318,69 @@ pub(super) fn fake(
     at: (i16, i16),
 ) -> Result<(), String> {
     if let Some(watch) = feed.upgrade() {
-        watch.lock().unwrap().fake(kind, detail, at)
+        watch
+            .lock()
+            .unwrap()
+            .fake(
+                kind,
+                detail,
+                at,
+                None::<fn(&Xserver) -> Result<(), TakeoverError>>,
+            )
+            .map_err(|e| e.message)
     } else {
         send(server, kind, detail, at)
     }
 }
 
+/// Check the recipient and send on the same grabbed connection so another X
+/// client cannot change stacking or input shape between those requests.
+pub(super) fn fake_checked(
+    server: &Xserver,
+    feed: &Weak<Mutex<Watch>>,
+    kind: u8,
+    detail: u8,
+    at: (i16, i16),
+    check: impl FnOnce(&Xserver) -> Result<(), TakeoverError>,
+) -> Result<(), TakeoverError> {
+    if let Some(watch) = feed.upgrade() {
+        return watch.lock().unwrap().fake(kind, detail, at, Some(check));
+    }
+    grab(server)?;
+    let result =
+        check(server).and_then(|()| send(server, kind, detail, at).map_err(TakeoverError::failed));
+    result.and(ungrab(server))
+}
+
+fn grab(server: &Xserver) -> Result<(), TakeoverError> {
+    x(server.conn.grab_server(), "serializing XTEST input")
+        .and_then(|cookie| x(cookie.check(), "serializing XTEST input"))
+        .map_err(TakeoverError::failed)
+}
+
+fn ungrab(server: &Xserver) -> Result<(), TakeoverError> {
+    x(server.conn.ungrab_server(), "releasing the X server")
+        .and_then(|cookie| {
+            cookie.ignore_error();
+            x(server.conn.flush(), "releasing the X server")
+        })
+        .map_err(TakeoverError::failed)
+}
+
 fn send(server: &Xserver, kind: u8, detail: u8, at: (i16, i16)) -> Result<(), String> {
-    x(
-        x(
-            server
-                .conn
-                .xtest_fake_input(kind, detail, 0, server.root, at.0, at.1, 0),
-            "sending XTEST input",
-        )?
-        .check(),
+    let sent = x(
+        server
+            .conn
+            .xtest_fake_input(kind, detail, 0, server.root, at.0, at.1, 0),
         "sending XTEST input",
     )?;
-    // XTEST queues the device event separately from its request. Wait for the
-    // server to process input before reporting a release or inspecting a move.
+    // Use the same server round trip for device-event delivery and checking
+    // the preceding request's error; the check needs no second round trip.
     x(
         x(server.conn.get_input_focus(), "synchronizing XTEST input")?.reply(),
         "synchronizing XTEST input",
     )?;
-    Ok(())
+    x(sent.check(), "sending XTEST input")
 }
 
 struct Guard {

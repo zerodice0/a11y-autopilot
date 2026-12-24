@@ -1,19 +1,21 @@
 //! A non-interactive overlay on every Wayland output.
 
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 
 use ab_glyph::FontRef;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool,
     wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
 
-use super::super::banner::{banner_font, ready, render_text, BACKGROUND, STRIP_HEIGHT};
+use super::super::banner::{
+    answer, banner_font, ready, render_text, wait_command, BACKGROUND, STRIP_HEIGHT,
+};
 use super::umbriel::BANNER_NAMESPACE;
 use super::wire::{self, Sync};
 
@@ -150,7 +152,7 @@ fn prepare_font() -> Result<Buffer, String> {
     Ok(render_text(&font, text, u32::from(STRIP_HEIGHT)))
 }
 
-pub(in crate::backend::linux) fn show() -> Result<(), String> {
+fn prepare() -> Result<(Connection, EventQueue<Desktop>, Desktop), String> {
     let conn = Connection::connect_to_env()
         .map_err(|e| format!("cannot connect to Wayland for the takeover banner: {e}"))?;
     let mut queue = conn.new_event_queue();
@@ -161,22 +163,34 @@ pub(in crate::backend::linux) fn show() -> Result<(), String> {
         ..Desktop::default()
     };
     wire::roundtrip(&conn, &mut queue, &mut desktop)?;
+    Ok((conn, queue, desktop))
+}
+
+fn show_strips(queue: &mut EventQueue<Desktop>, desktop: &mut Desktop) -> Result<(), String> {
     if desktop.outputs.is_empty() {
         return Err("there are no Wayland outputs for the takeover banner".into());
     }
-    desktop.add_strips(&qh)?;
-    // A mapped surface must get a frame from every output before input begins.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while desktop.strips.iter().any(|strip| !strip.presented) {
+    loop {
+        desktop.add_strips(&queue.handle())?;
+        // An output can appear while the previous set is presenting frames.
+        wire::until(queue, desktop, |desktop| {
+            desktop.error.is_some()
+                || desktop.outputs.len() != desktop.strips.len()
+                || desktop.strips.iter().all(|strip| strip.presented)
+        })?;
         if let Some(error) = desktop.error.take() {
             return Err(error);
         }
-        if std::time::Instant::now() >= deadline {
-            return Err("the Wayland compositor did not display the banner on every output".into());
+        if desktop.outputs.len() == desktop.strips.len() {
+            return Ok(());
         }
-        wire::roundtrip(&conn, &mut queue, &mut desktop)?;
-        std::thread::sleep(std::time::Duration::from_millis(8));
     }
+}
+
+pub(in crate::backend::linux) fn show() -> Result<(), String> {
+    let (_conn, mut queue, mut desktop) = prepare()?;
+    show_strips(&mut queue, &mut desktop)?;
+    let qh = queue.handle();
     ready();
     loop {
         queue
@@ -189,6 +203,62 @@ pub(in crate::backend::linux) fn show() -> Result<(), String> {
         queue
             .flush()
             .map_err(|e| format!("cannot update the Wayland takeover banner: {e}"))?;
+    }
+}
+
+pub(in crate::backend::linux) fn worker() -> Result<(), String> {
+    let (conn, mut queue, mut desktop) = prepare()?;
+    answer("idle");
+    let mut showing = false;
+    let mut command = String::new();
+    loop {
+        queue
+            .dispatch_pending(&mut desktop)
+            .map_err(|e| format!("dispatching banner events: {e}"))?;
+        if showing {
+            if let Some(error) = desktop.error.take() {
+                return Err(error);
+            }
+            desktop.add_strips(&queue.handle())?;
+        }
+        queue
+            .flush()
+            .map_err(|e| format!("flushing banner requests: {e}"))?;
+        let Some(read) = queue.prepare_read() else {
+            continue;
+        };
+        if !wait_command(read.connection_fd().as_raw_fd())? {
+            read.read()
+                .map_err(|e| format!("reading banner events: {e}"))?;
+            continue;
+        }
+        drop(read);
+        command.clear();
+        if std::io::stdin()
+            .read_line(&mut command)
+            .map_err(|e| format!("reading a banner command: {e}"))?
+            == 0
+        {
+            return Ok(());
+        }
+        match command.trim() {
+            "show" if !showing => {
+                desktop.error = None;
+                show_strips(&mut queue, &mut desktop)?;
+                showing = true;
+                answer(crate::banner::READY_LINE);
+            }
+            "hide" if showing => {
+                for strip in desktop.strips.drain(..) {
+                    strip.layer.destroy();
+                    strip.surface.destroy();
+                }
+                wire::roundtrip(&conn, &mut queue, &mut desktop)?;
+                showing = false;
+                answer("hidden");
+            }
+            _ => return Err("unexpected banner command".into()),
+        }
     }
 }
 
@@ -250,13 +320,13 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, u32> for Desktop {
                 serial,
                 width,
                 height,
-            } => {
+            } if state.strips.iter().any(|strip| &strip.layer == layer) => {
                 layer.ack_configure(serial);
                 if let Err(error) = state.paint(*global, width, height, qh) {
                     state.error = Some(error);
                 }
             }
-            layer::Event::Closed if state.strips.iter().any(|strip| strip.global == *global) => {
+            layer::Event::Closed if state.strips.iter().any(|strip| &strip.layer == layer) => {
                 state.error = Some("the Wayland compositor closed a takeover banner".into());
             }
             _ => (),

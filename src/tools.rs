@@ -4,11 +4,14 @@ use serde_json::{json, Value};
 
 use crate::engine::ToolError;
 
+mod annotate;
 mod args;
 mod desktop;
 mod schema;
 
 pub use desktop::call;
+#[cfg(target_os = "linux")]
+pub(crate) use desktop::{private_windows_args, validate_private_open};
 pub use schema::definitions;
 
 pub enum Content {
@@ -251,6 +254,8 @@ mod tests {
                 "desktop_menu",
                 "desktop_run",
                 "desktop_screenshot",
+                "desktop_record",
+                "desktop_annotate",
                 "desktop_apps",
                 "desktop_open",
                 "desktop_clipboard",

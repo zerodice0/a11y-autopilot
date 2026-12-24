@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use futures_lite::future::{block_on, or};
@@ -12,7 +12,8 @@ use zbus::Connection;
 
 use super::{kwin, portal, umbriel, umbriel_capture, AtspiRef, SCREENSHOT_WAIT};
 use crate::backend::{
-    BackendError, BackendResult, Capture, CaptureRequest, CaptureTarget, DisplayInfo, Rect,
+    BackendError, BackendResult, Capture, CaptureRequest, CaptureStream, CaptureTarget,
+    DisplayInfo, Rect,
 };
 use crate::image::Pixels;
 
@@ -96,7 +97,7 @@ pub fn capture(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture>
             })?,
             None => bounds,
         };
-        match native_capture(source, bounds, area, request.region.is_some()) {
+        match native_capture(source, bounds, area, request.region.is_some(), None, None) {
             Ok(capture) => return Ok(capture),
             Err(e) => native_error = Some(e),
         }
@@ -114,6 +115,13 @@ pub fn capture(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture>
             .as_ref()
             .map_or_else(|_| Vec::new(), kwin::Snapshot::displays);
         if let Some(workspace) = workspace_bounds(&displays).filter(|workspace| {
+            // The portal image does not describe the per-output pixel transforms.
+            if displays
+                .windows(2)
+                .any(|pair| (pair[0].scale - pair[1].scale).abs() > f64::EPSILON)
+            {
+                return false;
+            }
             let sx = f64::from(pixels.width) / workspace.width;
             let sy = f64::from(pixels.height) / workspace.height;
             (sx - sy).abs() * workspace.width.min(workspace.height) < 1.0
@@ -175,6 +183,15 @@ fn capture_umbriel(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capt
             (pixels, bounds, scale)
         }
     };
+    map_umbriel(pixels, bounds, scale, request.region)
+}
+
+fn map_umbriel(
+    pixels: Pixels,
+    bounds: Rect,
+    scale: Option<f64>,
+    region: Option<Rect>,
+) -> BackendResult<Capture> {
     // Capture contains only the client surfaces. The protocol sends dimensions
     // but not the origin of a client shadow/subsurface outside window geometry.
     // Never issue a coordinate token if the published dimensions disagree.
@@ -184,7 +201,7 @@ fn capture_umbriel(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capt
                 && (f64::from(pixels.height) - bounds.height * scale).abs() <= 1.0
         });
     if !mapped {
-        if request.region.is_some() {
+        if region.is_some() {
             return Err(BackendError::unsupported(
                 "Umbriel did not give a capture with a verified origin for the requested region",
             ));
@@ -194,7 +211,7 @@ fn capture_umbriel(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capt
             note: Some("Umbriel captured the source without a verified screen origin; the image cannot be used as an input frame.".into()),
         });
     }
-    let (pixels, area) = if let Some(region) = request.region {
+    let (pixels, area) = if let Some(region) = region {
         crop(&pixels, bounds, region)?
     } else {
         (pixels, bounds)
@@ -204,6 +221,146 @@ fn capture_umbriel(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capt
         area: Some(area),
         note: None,
     })
+}
+
+pub fn stream_support() -> Result<(), String> {
+    if umbriel::session() {
+        Ok(())
+    } else {
+        kwin::KWin::connect().map(|_| ()).map_err(|error| {
+            format!("frame recording needs KWin ScreenShot2 or Umbriel image-copy capture: {error}")
+        })
+    }
+}
+
+pub fn stream<'a>(
+    request: CaptureRequest<'a, AtspiRef>,
+    cancelled: &'a dyn Fn() -> bool,
+) -> BackendResult<CaptureStream<'a>> {
+    if umbriel::session() {
+        return umbriel_stream(request, cancelled);
+    }
+    let desktop = kwin::KWin::connect().map_err(BackendError::unsupported)?;
+    let target_id = match request.target {
+        CaptureTarget::Window(window) => Some(
+            desktop
+                .snapshot()
+                .map_err(BackendError::failed)?
+                .pick(window)?
+                .id
+                .clone(),
+        ),
+        CaptureTarget::Display(_) => None,
+    };
+    Ok(Box::new(move || {
+        let snapshot = desktop.snapshot().map_err(BackendError::failed)?;
+        let (source, bounds, window) = match request.target {
+            CaptureTarget::Window(window) => {
+                let current = snapshot
+                    .window(target_id.as_deref().expect("a window source"))
+                    .filter(|w| window.app.pid == 0 || u32::try_from(w.pid) == Ok(window.app.pid))
+                    .ok_or_else(|| {
+                        BackendError::stale("the KWin window changed identity during recording")
+                    })?;
+                super::window_safety(current).map_err(|e| BackendError::failed(e.message))?;
+                let bounds = current.frame();
+                (Source::Window(current), bounds, Some(bounds))
+            }
+            CaptureTarget::Display(display) => {
+                verify_display(snapshot.displays(), display)?;
+                (Source::Display(display), display.bounds, None)
+            }
+        };
+        if !bounds.is_usable() {
+            return Err(BackendError::failed(
+                "the target has no visible screenshot area",
+            ));
+        }
+        let capture = native_capture(
+            source,
+            bounds,
+            bounds,
+            false,
+            Some(desktop.connection()),
+            Some(cancelled),
+        )
+        .map_err(BackendError::failed)?;
+        Ok((capture, window))
+    }))
+}
+
+fn umbriel_stream<'a>(
+    request: CaptureRequest<'a, AtspiRef>,
+    cancelled: &'a dyn Fn() -> bool,
+) -> BackendResult<CaptureStream<'a>> {
+    use umbriel_capture::{Stream, Target};
+    Ok(match request.target {
+        CaptureTarget::Window(window) => {
+            let snapshot = umbriel::snapshot().map_err(BackendError::failed)?;
+            let id = snapshot.pick(window)?.id.clone();
+            let mut stream =
+                Stream::open(Target::Window(&id), cancelled).map_err(BackendError::failed)?;
+            Box::new(move || {
+                let before = umbriel::snapshot().map_err(BackendError::failed)?;
+                let current = before
+                    .window(&id)
+                    .filter(|w| window.app.pid == 0 || u32::try_from(w.pid) == Ok(window.app.pid))
+                    .ok_or_else(|| {
+                        BackendError::stale("the Umbriel window changed identity during recording")
+                    })?;
+                super::window_safety(current).map_err(|e| BackendError::failed(e.message))?;
+                let bounds = current.frame();
+                let pixels = stream
+                    .next(cancelled)
+                    .map_err(BackendError::failed)?
+                    .clone();
+                let after = umbriel::snapshot().map_err(BackendError::failed)?;
+                let current_after = after.window(&id).ok_or_else(|| {
+                    BackendError::stale("the Umbriel window vanished during capture")
+                })?;
+                let scale =
+                    if current_after.frame() == bounds && current_after.output == current.output {
+                        umbriel::displays()
+                            .map_err(BackendError::failed)?
+                            .into_iter()
+                            .find(|d| d.id == current.output)
+                            .map(|d| d.scale)
+                    } else {
+                        None
+                    };
+                let capture = map_umbriel(pixels, bounds, scale, None)?;
+                Ok((capture, Some(bounds)))
+            })
+        }
+        CaptureTarget::Display(display) => {
+            let mut stream = Stream::open(Target::Display(&display.id), cancelled)
+                .map_err(BackendError::failed)?;
+            Box::new(move || {
+                verify_display(umbriel::displays().map_err(BackendError::failed)?, display)?;
+                let pixels = stream
+                    .next(cancelled)
+                    .map_err(BackendError::failed)?
+                    .clone();
+                Ok((
+                    map_umbriel(pixels, display.bounds, Some(display.scale), None)?,
+                    None,
+                ))
+            })
+        }
+    })
+}
+
+fn verify_display(live: Vec<DisplayInfo>, display: &DisplayInfo) -> BackendResult<()> {
+    if live
+        .iter()
+        .any(|d| d.id == display.id && d.bounds == display.bounds && d.scale == display.scale)
+    {
+        Ok(())
+    } else {
+        Err(BackendError::stale(
+            "the display moved, resized, or disconnected; list displays again",
+        ))
+    }
 }
 
 enum Source<'a> {
@@ -216,12 +373,21 @@ fn native_capture(
     bounds: Rect,
     area: Rect,
     region: bool,
+    connection: Option<&Connection>,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<Capture, String> {
     block_on(or(
         async {
-            let conn = Connection::session()
-                .await
-                .map_err(|e| format!("cannot connect to KWin ScreenShot2: {e}"))?;
+            let local;
+            let conn = match connection {
+                Some(conn) => conn,
+                None => {
+                    local = Connection::session()
+                        .await
+                        .map_err(|e| format!("cannot connect to KWin ScreenShot2: {e}"))?;
+                    &local
+                }
+            };
             let (reader, writer) = UnixStream::pair()
                 .map_err(|e| format!("cannot open a KWin screenshot stream: {e}"))?;
             let mut reader = Async::new(reader)
@@ -318,8 +484,22 @@ fn native_capture(
             })
         },
         async {
-            Timer::after(Duration::from_secs(4)).await;
-            Err("KWin ScreenShot2 did not return the screenshot in time".into())
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if cancelled.is_some_and(|check| check()) {
+                    return Err("capture was cancelled".into());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("KWin ScreenShot2 did not return the screenshot in time".into());
+                }
+                Timer::after(if cancelled.is_some() {
+                    left.min(Duration::from_millis(10))
+                } else {
+                    left
+                })
+                .await;
+            }
         },
     ))
 }

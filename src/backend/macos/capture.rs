@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::LazyLock;
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
@@ -22,8 +23,8 @@ use super::{
     synth::{CgPoint, CgRect, CgSize},
 };
 use crate::backend::{
-    BackendError, BackendResult, Capture, CaptureRequest, CaptureTarget, DisplayInfo, ErrorKind,
-    Rect,
+    BackendError, BackendResult, Capture, CaptureRequest, CaptureSample, CaptureTarget,
+    DisplayInfo, ErrorKind, Rect,
 };
 use crate::image::Pixels;
 
@@ -82,16 +83,18 @@ extern "C" {
         bitmap_info: u32,
     ) -> *mut c_void;
     fn CGContextSetBlendMode(context: *mut c_void, mode: i32);
+    fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
     fn CGContextDrawImage(context: *mut c_void, rect: CgRect, image: CgImage);
     fn CGContextRelease(context: *mut c_void);
 }
 
 fn window_capture() -> Option<WindowCapture> {
     // SAFETY: CoreGraphics is loaded; the dynamically resolved symbol has this C signature.
-    unsafe {
+    static SYMBOL: LazyLock<Option<WindowCapture>> = LazyLock::new(|| unsafe {
         let sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr());
         (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, WindowCapture>(sym))
-    }
+    });
+    *SYMBOL
 }
 
 fn window_group_capture() -> Option<WindowGroupCapture> {
@@ -107,10 +110,11 @@ fn window_group_capture() -> Option<WindowGroupCapture> {
 
 fn display_capture() -> Option<DisplayCapture> {
     // SAFETY: CoreGraphics is loaded; the dynamically resolved symbol has this C signature.
-    unsafe {
+    static SYMBOL: LazyLock<Option<DisplayCapture>> = LazyLock::new(|| unsafe {
         let sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGDisplayCreateImageForRect".as_ptr());
         (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, DisplayCapture>(sym))
-    }
+    });
+    *SYMBOL
 }
 
 pub fn support() -> Result<(), String> {
@@ -261,12 +265,15 @@ fn attached_sheets(window: &AxElement) -> Vec<AxElement> {
     window
         .element_list("AXChildren", 256)
         .map(|(children, _)| {
-            children
-                .into_iter()
-                .filter(|child| {
+            let is_sheet =
+                super::ordered_queries(&children, (children.len() / 24).min(8), |child| {
                     ax::text(&child.attribute("AXRole").ok().flatten()).as_deref()
                         == Some("AXSheet")
-                })
+                });
+            children
+                .into_iter()
+                .zip(is_sheet)
+                .filter_map(|(child, is_sheet)| is_sheet.then_some(child))
                 .collect()
         })
         .unwrap_or_default()
@@ -334,6 +341,10 @@ fn window_image(
 }
 
 pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture> {
+    sample(request).map(|(capture, _)| capture)
+}
+
+pub(super) fn sample(request: &CaptureRequest<'_, AxElement>) -> BackendResult<CaptureSample> {
     if !screen_recording_granted() {
         return Err(BackendError::new(ErrorKind::Permission,
             "enable Screen Recording for the app that launched this server (System Settings > Privacy & Security > Screen & System Audio Recording)"));
@@ -343,13 +354,13 @@ pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture
             || (f64::from(request.max_size.0) > area.width
                 && f64::from(request.max_size.1) > area.height)
     };
-    let (raw, area, use_native, note) = match request.target {
+    let (raw, area, use_native, note, window) = match request.target {
         CaptureTarget::Window(window) => {
-            let minimized = window
+            let geometry = window
                 .element
-                .attribute("AXMinimized")
-                .map_err(|err| ax::backend_error(err, "checking if the window is minimized"))?;
-            if flag(&minimized) == Some(true) {
+                .attributes(&["AXPosition", "AXSize", "AXMinimized"])
+                .map_err(|err| ax::backend_error(err, "reading the window's frame"))?;
+            if flag(&geometry[2]) == Some(true) {
                 return Err(BackendError::failed(
                     "the window is minimized; restore it before capturing",
                 ));
@@ -357,15 +368,17 @@ pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture
             let number = window.element.window_number().ok_or_else(|| {
                 BackendError::failed("cannot determine the window server id of this window")
             })?;
-            let bounds = rect_for(&window.element)
+            let bounds = ax::frame_from_attributes(&geometry)
+                .map(|(x, y, width, height)| Rect::new(x, y, width, height))
                 .ok_or_else(|| BackendError::failed("cannot determine the window's frame"))?;
             let area = capture_area(bounds, request.region)?;
             let use_native = native(area);
             let (raw, mut note) = window_image(&window.element, number, bounds, area, use_native)?;
-            if raw.is_null() && !apps::window_on_screen(number) {
+            let onscreen = apps::window_on_screen(number);
+            if raw.is_null() && !onscreen {
                 return Err(BackendError::failed("the window is hidden or on another Space and could not be captured there; show it on the current Space first"));
             }
-            if !apps::window_on_screen(number) {
+            if !onscreen {
                 // The window server keeps the contents of windows it does not show.
                 const OFF_SCREEN: &str =
                     "The window is hidden or on another Space; this is what it showed last.";
@@ -374,7 +387,7 @@ pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture
                     None => OFF_SCREEN.to_string(),
                 });
             }
-            (raw, area, use_native, note)
+            (raw, area, use_native, note, Some(bounds))
         }
         CaptureTarget::Display(display) => {
             let id: u32 = display
@@ -406,6 +419,7 @@ pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture
                 area,
                 native(area),
                 None,
+                None,
             )
         }
     };
@@ -413,12 +427,15 @@ pub fn capture(request: &CaptureRequest<'_, AxElement>) -> BackendResult<Capture
         return Err(BackendError::failed("the window server could not capture this target; check that it is still on screen and that screen capture is permitted"));
     }
     let image = OwnedImage(raw);
-    let pixels = to_rgba(&image, (!use_native).then_some(area))?;
-    Ok(Capture {
-        pixels,
-        area: Some(area),
-        note,
-    })
+    let pixels = to_rgba(&image, (!use_native).then_some(area), request.max_size)?;
+    Ok((
+        Capture {
+            pixels,
+            area: Some(area),
+            note,
+        },
+        window,
+    ))
 }
 
 struct OwnedImage(CgImage);
@@ -430,13 +447,23 @@ impl Drop for OwnedImage {
     }
 }
 
-fn to_rgba(image: &OwnedImage, nominal: Option<Rect>) -> BackendResult<Pixels> {
+fn to_rgba(
+    image: &OwnedImage,
+    nominal: Option<Rect>,
+    max_size: (u32, u32),
+) -> BackendResult<Pixels> {
     // SAFETY: image is owned; CoreGraphics writes only to the exact-size RGBA buffer.
     unsafe {
         let (mut width, mut height) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
         if let Some(area) = nominal {
             width = width.min(area.width.round() as usize);
             height = height.min(area.height.round() as usize);
+        }
+        let scale = (f64::from(max_size.0.max(1)) / width as f64)
+            .min(f64::from(max_size.1.max(1)) / height as f64);
+        if scale < 1.0 {
+            width = (width as f64 * scale).round().max(1.0) as usize;
+            height = (height as f64 * scale).round().max(1.0) as usize;
         }
         let size = width
             .checked_mul(height)
@@ -467,6 +494,11 @@ fn to_rgba(image: &OwnedImage, nominal: Option<Rect>) -> BackendResult<Pixels> {
             ));
         }
         CGContextSetBlendMode(context, 17); // kCGBlendModeCopy
+                                            // Resize in the color conversion instead of allocating a native RGBA
+                                            // buffer and making a separate scaling pass over it.
+        if scale < 1.0 {
+            CGContextSetInterpolationQuality(context, 4); // kCGInterpolationMedium
+        }
         CGContextDrawImage(
             context,
             Rect::new(0.0, 0.0, width as f64, height as f64).into(),

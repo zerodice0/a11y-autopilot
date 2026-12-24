@@ -18,6 +18,11 @@ pub mod image;
 pub mod keys;
 pub mod lock;
 pub mod mcp;
+#[doc(hidden)]
+pub mod overlay;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod private;
 pub mod roles;
 pub mod safety;
 pub mod setup;

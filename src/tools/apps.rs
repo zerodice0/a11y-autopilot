@@ -1,6 +1,6 @@
 //! Discovering and opening applications.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,12 +37,36 @@ pub(super) fn apps<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResul
     Ok(ToolOutput::json(json!({ "apps": apps }), false))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_private_open(value: &Value) -> Result<(), ToolError> {
+    let args = Args::parse(value, "arguments")?;
+    args.only(&["app", "item", "reveal", "activate", "waitMs", "private"])?;
+    if args.nonempty("app")?.is_none() || args.boolean("reveal")?.unwrap_or(false) {
+        return Err(invalid(
+            "private: true requires an explicit app and does not support reveal",
+        ));
+    }
+    if let Some(item) = args.nonempty("item")? {
+        let home = std::env::var("HOME").ok();
+        open_item(item, home.as_deref())?;
+    }
+    args.boolean("activate")?;
+    args.uint("waitMs", 0, 10_000)?;
+    Ok(())
+}
+
 pub(super) fn open<B: Backend>(
     engine: &Engine<B>,
     args: &Args<'_>,
     cancel: &CancelToken,
 ) -> ToolResult {
-    args.only(&["app", "item", "reveal", "activate", "waitMs"])?;
+    args.only(&["app", "item", "reveal", "activate", "waitMs", "private"])?;
+    if args.boolean("private")?.unwrap_or(false) {
+        return Err(ToolError::new(
+            "private_session_unavailable",
+            "private desktops require the Linux MCP server",
+        ));
+    }
     let app = args.nonempty("app")?;
     let raw_item = args.nonempty("item")?;
     let activate = args.boolean("activate")?.unwrap_or(false);
@@ -59,10 +83,18 @@ pub(super) fn open<B: Backend>(
             "reveal needs a file or folder in item and no app override",
         ));
     }
-    let _lock = input_lock(engine, cancel)?;
     let app = app
         .map(|q| {
             let q = expand_home(q, home, "app")?;
+            if Path::new(&q).is_absolute() {
+                if let Some(app) = engine.backend().installed_app_at_path(&q)? {
+                    return if forbidden(&app).is_some() {
+                        Err(forbidden_app(&q))
+                    } else {
+                        Ok(app)
+                    };
+                }
+            }
             choose_app(engine.backend().installed_apps()?, &q)
         })
         .transpose()?;
@@ -80,11 +112,16 @@ pub(super) fn open<B: Backend>(
         OpenRequest::App { app, .. } => Some(app),
         OpenRequest::Item { with, .. } => with.as_ref(),
     };
-    let filter = WindowFilter::default();
-    let before: HashSet<u32> = engine
-        .find_windows(&filter)?
+    let _lock = input_lock(engine, cancel)?;
+    let before_filter = WindowFilter {
+        #[cfg(target_os = "macos")]
+        app: app.map(|app| app.id.clone()),
+        ..WindowFilter::default()
+    };
+    let before: HashMap<_, _> = engine
+        .find_windows(&before_filter)?
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|(id, w)| (id, w.title))
         .collect();
     check_cancelled(cancel)?;
     let Opened {
@@ -98,12 +135,30 @@ pub(super) fn open<B: Backend>(
     }
     let named_id = app.map(|a| a.id.as_str());
     let known_app = opened.is_some() || named_id.is_some();
+    let after_filter = WindowFilter {
+        #[cfg(target_os = "macos")]
+        app: opened
+            .as_ref()
+            .map(|app| app.app_id().to_owned())
+            .or(before_filter.app),
+        ..WindowFilter::default()
+    };
     let windows = poll(Duration::from_millis(wait), cancel, |expired| {
-        let windows = engine.find_windows(&filter)?;
+        let windows = engine.find_windows(&after_filter)?;
         let same_app = |a: &AppInfo| -> bool {
             if let Some(actual) = &opened {
                 if actual.pid != 0 {
-                    actual.pid == a.pid
+                    if actual.pid == a.pid {
+                        return true;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if crate::backend::linux::shares_java_launch_group(actual.pid, a) {
+                        return true;
+                    }
+                    actual
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| a.matches_exact(id))
                 } else {
                     a.matches_exact(actual.app_id())
                 }
@@ -118,9 +173,9 @@ pub(super) fn open<B: Backend>(
         };
         let new: Vec<_> = windows
             .iter()
-            .filter(|(id, w)| !before.contains(id) && same_app(&w.app))
+            .filter(|(id, w)| known_app && !before.contains_key(id) && same_app(&w.app))
             .collect();
-        if new.is_empty() && !expired {
+        if new.is_empty() && !expired && known_app {
             return Ok(None);
         }
         // If the app was reused rather than creating a new window, report its
@@ -138,11 +193,21 @@ pub(super) fn open<B: Backend>(
         let rows = selected
             .into_iter()
             .zip(states)
-            .map(|((id, w), state)| WindowRow::from_info(*id, w, state).to_json())
+            .map(|((id, w), state)| {
+                let mut row = WindowRow::from_info(*id, w, state).to_json();
+                row["new"] = json!(!before.contains_key(id));
+                if before.get(id).is_some_and(|title| *title != w.title) {
+                    row["titleChanged"] = json!(true);
+                }
+                row
+            })
             .collect::<Vec<_>>();
         Ok(Some(rows))
     })?;
     let mut result = json!({ "windows": windows });
+    if crate::engine::handles::is_private() {
+        result["private"] = json!(true);
+    }
     if let Some(notice) = notice {
         result["note"] = json!(notice);
     }
@@ -222,10 +287,7 @@ fn choose_app(mut apps: Vec<InstalledApp>, query: &str) -> Result<InstalledApp, 
     }
     apps.retain(|a| score(a) == best);
     if apps.iter().any(|a| forbidden(a).is_some()) {
-        return Err(ToolError::new(
-            "forbidden_app",
-            format!("{query:?}: {}", safety::FORBIDDEN_REASON),
-        ));
+        return Err(forbidden_app(query));
     }
     if apps.len() != 1 {
         let labels: Vec<_> = apps
@@ -241,6 +303,13 @@ fn choose_app(mut apps: Vec<InstalledApp>, query: &str) -> Result<InstalledApp, 
         ));
     }
     Ok(apps.pop().unwrap())
+}
+
+fn forbidden_app(query: &str) -> ToolError {
+    ToolError::new(
+        "forbidden_app",
+        format!("{query:?}: {}", safety::FORBIDDEN_REASON),
+    )
 }
 
 fn expand_home(input: &str, home: Option<&str>, field: &str) -> Result<String, ToolError> {

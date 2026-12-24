@@ -34,12 +34,15 @@ const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(2);
 const INSTRUCTIONS: &str = "Operate desktop apps through accessibility first. If the target app has one window, name it directly; otherwise use desktop_windows and pass the window id. \
 Use desktop_observe for the tree, desktop_find for particular controls, and desktop_run to batch actions and verify their results. \
 When a control is not exposed, use desktop_screenshot and pass pixels of its frame to desktop_run. Real pointer and keyboard input always requires an explicit delivery mode. \
+Use desktop_record to sample changes over time, or to record system playback if enabled by the server operator. \
 Password managers, system security prompts and secure field values are off limits.";
 
 struct Shared<W> {
     out: Mutex<W>,
     inflight: Mutex<HashMap<String, CancelToken>>,
     idle: Condvar,
+    #[cfg(target_os = "linux")]
+    private: crate::private::Desktop,
 }
 
 impl<W: Write> Shared<W> {
@@ -121,6 +124,8 @@ where
         out: Mutex::new(output),
         inflight: Mutex::new(HashMap::new()),
         idle: Condvar::new(),
+        #[cfg(target_os = "linux")]
+        private: crate::private::Desktop::default(),
     });
 
     for line in input.lines() {
@@ -220,14 +225,27 @@ fn spawn_tool_call<B, W>(
         let key = key.clone();
         move || {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                tools::call(&engine, &name, &arguments, &token)
+                #[cfg(target_os = "linux")]
+                if let Some(result) = crate::private::route(
+                    &worker_shared.private,
+                    &engine,
+                    &name,
+                    &arguments,
+                    &token,
+                ) {
+                    return (None, Some(result));
+                }
+                (tools::call(&engine, &name, &arguments, &token), None)
             }));
             // A cancelled request gets no response. The request stays registered
             // until its response is written, so that end of input waits for it.
             if !token.is_cancelled() {
                 match outcome {
-                    Ok(Some(output)) => worker_shared.respond_output(&id, &output),
-                    Ok(None) => worker_shared.fail(id, -32602, format!("Unknown tool: {name}")),
+                    Ok((_, Some(result))) => worker_shared.respond(id, result),
+                    Ok((Some(output), None)) => worker_shared.respond_output(&id, &output),
+                    Ok((None, None)) => {
+                        worker_shared.fail(id, -32602, format!("Unknown tool: {name}"))
+                    }
                     Err(_) => worker_shared.respond_output(
                         &id,
                         &ToolOutput::error(&crate::engine::ToolError::new(
@@ -401,7 +419,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            14
+            16
         );
         assert_eq!(by_id(&m, 4).unwrap()["error"]["code"], -32601);
         assert_eq!(m.len(), 4, "the initialized notification gets no reply");

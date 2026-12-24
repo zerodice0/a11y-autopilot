@@ -5,7 +5,7 @@
 //! so clicks go through them, and they never take the keyboard focus. The app is
 //! an accessory app: no Dock icon, never frontmost.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};
 
 use crate::keys::Modifiers;
@@ -16,14 +16,41 @@ use core_foundation_sys::string::CFStringRef;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont, NSPanel,
-    NSScreen, NSScreenSaverWindowLevel, NSTextAlignment, NSTextField, NSWindowCollectionBehavior,
+    NSBackingStoreType, NSColor, NSFont, NSPanel, NSScreen, NSScreenSaverWindowLevel,
+    NSTextAlignment, NSTextField, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use crate::backend::takeover::BANNER_TEXT;
-use crate::banner::READY_LINE;
+mod worker;
+
+/// Runs the reusable `banner --worker` helper.
+pub fn run_worker() -> ExitCode {
+    worker::run(true)
+}
+
+#[path = "overlay.rs"]
+mod overlay;
+
+pub(crate) fn annotation_surfaces() -> Result<Box<dyn crate::overlay::child::Surfaces>, String> {
+    overlay::Mac::new().map(|surface| Box::new(surface) as _)
+}
+
+pub(crate) fn annotation_font(text: &str) -> Option<ab_glyph::FontVec> {
+    use ab_glyph::Font;
+    [
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ]
+    .into_iter()
+    .filter_map(|path| ab_glyph::FontVec::try_from_vec(std::fs::read(path).ok()?).ok())
+    .find(|font| {
+        text.chars()
+            .all(|c| c.is_whitespace() || font.glyph_id(c).0 != 0)
+    })
+}
 
 /// Height of the strip, in points.
 const STRIP_HEIGHT: f64 = 28.0;
@@ -44,8 +71,7 @@ fn strip_rect(screen: &NSScreen) -> NSRect {
     )
 }
 
-fn make_strip(mtm: MainThreadMarker, screen: &NSScreen) -> Retained<NSPanel> {
-    let rect = strip_rect(screen);
+fn make_panel(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSPanel> {
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         mtm.alloc::<NSPanel>(),
@@ -66,6 +92,7 @@ fn make_strip(mtm: MainThreadMarker, screen: &NSScreen) -> Retained<NSPanel> {
     // A floating panel would reset the level, so the level comes after.
     panel.setFloatingPanel(true);
     panel.setLevel(NSScreenSaverWindowLevel);
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
     panel.setIgnoresMouseEvents(true);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
@@ -73,7 +100,11 @@ fn make_strip(mtm: MainThreadMarker, screen: &NSScreen) -> Retained<NSPanel> {
     panel.setHasShadow(false);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel
+}
 
+fn make_strip(mtm: MainThreadMarker, screen: &NSScreen) -> Retained<NSPanel> {
+    let panel = make_panel(mtm, strip_rect(screen));
     // The label draws the whole strip: the colored background and the text,
     // centered in both directions.
     let label = NSTextField::labelWithString(&NSString::from_str(BANNER_TEXT), mtm);
@@ -99,45 +130,7 @@ pub fn run() -> ExitCode {
             }
         };
     }
-    let Some(mtm) = MainThreadMarker::new() else {
-        println!("error: the banner must run on the main thread");
-        return ExitCode::FAILURE;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-
-    let screens = NSScreen::screens(mtm);
-    if screens.is_empty() {
-        println!("error: there is no screen to show the banner on");
-        return ExitCode::FAILURE;
-    }
-    let strips: Vec<Retained<NSPanel>> = screens
-        .iter()
-        .map(|screen| make_strip(mtm, &screen))
-        .collect();
-
-    app.finishLaunching();
-    for strip in &strips {
-        strip.orderFrontRegardless();
-        strip.display();
-    }
-    println!("{READY_LINE}");
-    let _ = std::io::stdout().flush();
-
-    // The banner lives as long as its parent keeps our stdin open; end of file
-    // (also when the parent dies) ends the process, windows and all.
-    std::thread::spawn(|| {
-        let mut buffer = [0u8; 64];
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            match stdin.read(&mut buffer) {
-                Ok(0) | Err(_) => std::process::exit(0),
-                Ok(_) => {}
-            }
-        }
-    });
-    app.run();
-    ExitCode::SUCCESS
+    worker::run(false)
 }
 
 // Text Input Sources must run on the main thread. The internal banner command

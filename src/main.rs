@@ -12,7 +12,7 @@ use a11y_autopilot::setup::{self, Command};
 const USAGE: &str =
     "a11y-autopilot: MCP server (stdio) that drives desktop apps through accessibility APIs.
 
-Usage: a11y-autopilot [install [--allow-input] | uninstall | status | native-host | banner | --help | --version]
+Usage: a11y-autopilot [install [--allow-input | --java [--all-apps]] | uninstall [--java] | status [--java] | native-host | banner | --help | --version]
 
 Without arguments the server speaks MCP (JSON-RPC 2.0, one message per line) on
 stdin/stdout. Register it in an MCP client as a stdio server; see README.md.
@@ -25,9 +25,13 @@ Commands:
               --allow-input (Linux/KDE): also authorize keyboard and pointer takeover
               without a portal prompt. By default install does not authorize input;
               choose whether to allow it in the desktop prompt on first use.
-  uninstall   Linux: remove what install created. macOS: nothing to remove.
+              --java (Linux): install only the optional Swing/AWT accessibility bridge;
+              desktop_open enables it for Java apps. --all-apps enables it for all JVMs
+              at the next login (JVMs will print Picked up JAVA_TOOL_OPTIONS).
+  uninstall   Linux: remove what install created. --java removes only the Java bridge.
+              macOS: nothing to remove.
   status      Show what install sets up and whether it is in place. Exits with status 1 when
-              something is missing.
+              required desktop setup is missing. --java reports only on the Java bridge.
   native-host The browser relay: the process Chrome starts for the a11y-autopilot extension.
               Chrome runs it; there is no need to run it by hand. install and uninstall also
               register and remove it with Chrome (the native messaging host manifest).
@@ -36,10 +40,19 @@ Commands:
               closes. Not meant to be started by hand.
 
 Environment:
+  A11Y_AUTOPILOT_ALLOW_AUDIO          set to 1 to enable system playback recording (default off)
   A11Y_AUTOPILOT_LOCK_FILE            input lock path (default ~/.cache/a11y-autopilot/input.lock)
   A11Y_AUTOPILOT_RELAY_SOCKET         browser relay socket (default ~/.cache/a11y-autopilot/relay.sock)
   A11Y_AUTOPILOT_NATIVE_HOSTS_DIR     where install writes the native messaging host manifest
                                       (default: the Chrome profile directory of the user)";
+
+#[cfg(target_os = "linux")]
+fn private_generation(value: Option<String>) -> Option<u64> {
+    value?
+        .parse::<std::num::NonZeroU64>()
+        .ok()
+        .map(std::num::NonZeroU64::get)
+}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -64,7 +77,39 @@ fn main() -> ExitCode {
         Some("install") => Some(Command::Install),
         Some("uninstall") => Some(Command::Uninstall),
         Some("status") => Some(Command::Status),
-        Some(banner::SUBCOMMAND) => return banner::run_child(),
+        Some(banner::SUBCOMMAND) => {
+            return banner::run_child(args.next().as_deref() == Some("--worker"));
+        }
+        #[cfg(target_os = "macos")]
+        Some(a11y_autopilot::backend::macos::release_guard::SUBCOMMAND) => {
+            return a11y_autopilot::backend::macos::release_guard::run_child();
+        }
+        Some(a11y_autopilot::overlay::SUBCOMMAND) => return a11y_autopilot::overlay::run_child(),
+        #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::backend::linux::X11_KEYMAP_GUARD) => {
+            return a11y_autopilot::backend::linux::run_x11_keymap_guard();
+        }
+        #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::private::GUARDIAN) => {
+            return private_generation(args.next())
+                .map_or(ExitCode::FAILURE, a11y_autopilot::private::guard_session);
+        }
+        #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::private::SUPERVISOR) => {
+            let (Some(generation), Some(runtime)) = (private_generation(args.next()), args.next())
+            else {
+                return ExitCode::FAILURE;
+            };
+            return a11y_autopilot::private::supervise(generation, std::path::Path::new(&runtime));
+        }
+        #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::private::WORKER) => {
+            let Some(generation) = private_generation(args.next()) else {
+                return ExitCode::FAILURE;
+            };
+            a11y_autopilot::private::enter_worker(generation);
+            None
+        }
         Some(other) => {
             eprintln!("unknown argument '{other}'\n\n{USAGE}");
             return ExitCode::from(2);
@@ -72,6 +117,19 @@ fn main() -> ExitCode {
     };
     if let Some(command) = command {
         let mut extra = args.next();
+        #[cfg(target_os = "linux")]
+        if extra.as_deref() == Some("--java") {
+            extra = args.next();
+            let all_apps = command == Command::Install && extra.as_deref() == Some("--all-apps");
+            if all_apps {
+                extra = args.next();
+            }
+            if let Some(extra) = extra {
+                eprintln!("unexpected argument '{extra}'\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            return setup::run_java(command, all_apps);
+        }
         let allow_input = cfg!(target_os = "linux")
             && command == Command::Install
             && extra.as_deref() == Some("--allow-input");

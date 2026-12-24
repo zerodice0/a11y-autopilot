@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
+use objc2_app_kit::NSPopUpMenuWindowLevel;
 
 use super::apps;
 use super::ax::{self, scalar, text, AxElement, AxError, Scalar};
+use super::background::{banner_visible, current_window, pointer_window_at};
 use super::input::{frontmost_pid, register_process};
 use super::synth::{self, CgPoint, Route, Synth};
 use crate::backend::takeover::{
@@ -50,6 +52,8 @@ const KEY_WINDOW_POLL: Duration = Duration::from_millis(25);
 /// How far the pointer may be from where the takeover left it and still be
 /// taken for untouched, in points.
 const CURSOR_TOLERANCE: f64 = 3.0;
+const POINTER_WINDOW_WAIT: Duration = Duration::from_millis(500);
+const POINTER_WINDOW_POLL: Duration = Duration::from_millis(5);
 
 /// Whether synthetic input can work for this process at all.
 pub fn support() -> Result<(), TakeoverError> {
@@ -88,7 +92,7 @@ fn wait_until_frontmost(pid: u32, limit: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -210,6 +214,7 @@ struct PreviousApp {
 
 struct TargetWindow {
     pid: u32,
+    number: Option<u32>,
     name: String,
     app: AxElement,
     window: AxElement,
@@ -237,19 +242,22 @@ pub fn begin(target: SessionTarget<'_, AxElement>) -> Result<MacTakeover, Takeov
     if synth::secure_input_enabled() {
         return Err(secure_input_error());
     }
-    let synth = Synth::new().map_err(TakeoverError::failed)?;
+    let mut synth = Synth::new().map_err(TakeoverError::failed)?;
     let front = frontmost_pid().ok_or_else(|| {
         TakeoverError::failed("the frontmost app cannot be determined; nothing was sent")
     })?;
     let target = match target {
         SessionTarget::Window(window) => {
+            synth.remote = super::remote_screen::RemoteScreen::for_app(&window.app);
             if safety::forbidden_reason(&window.app).is_some() {
                 return Err(obstructed(&window.app.name, "is the target"));
             }
+            synth.remote.check(&window.element)?;
             let app = AxElement::application(window.app.pid);
             app.set_timeout(0.25);
             Some(TargetWindow {
                 pid: window.app.pid,
+                number: window.element.window_number(),
                 name: window.app.name.clone(),
                 app,
                 window: window.element.clone(),
@@ -286,6 +294,14 @@ pub fn begin(target: SessionTarget<'_, AxElement>) -> Result<MacTakeover, Takeov
     if let Some(target) = &takeover.guard.target {
         target.bring_to_front(&mut takeover.guard.notes)?;
     }
+    let deadline = Instant::now() + POINTER_WINDOW_WAIT;
+    while !takeover.guard.visible_banner() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(hidden_banner());
+        }
+        thread::sleep(left.min(POINTER_WINDOW_POLL));
+    }
     Ok(takeover)
 }
 
@@ -295,6 +311,12 @@ impl TargetWindow {
     /// go to another window, so this fails, and nothing is sent, unless the app
     /// makes the window its key window.
     fn bring_to_front(&self, notes: &mut Vec<String>) -> Result<(), TakeoverError> {
+        if frontmost_pid() == Some(self.pid)
+            && key_window(&self.app, &self.window) == KeyWindow::Target
+            && self.front_window()
+        {
+            return Ok(());
+        }
         // A minimized window has to come back before it can be raised.
         if let Ok(Some(cf)) = self.window.attribute("AXMinimized") {
             let minimized = match scalar(&cf) {
@@ -312,6 +334,9 @@ impl TargetWindow {
         // app whose last key window was another one.
         raise_window(&self.window);
         bring_to_front(self.pid).map_err(|m| TakeoverError::new(Kind::Activation, m))?;
+        if key_window(&self.app, &self.window) == KeyWindow::Target && self.front_window() {
+            return Ok(());
+        }
         raise_window(&self.window);
         let reading = wait_for_key_window(
             KEY_WINDOW_WAIT,
@@ -350,13 +375,21 @@ impl TargetWindow {
                 ))
             }
         }
-        // Let the window server finish reordering before the first event.
-        thread::sleep(Duration::from_millis(30));
+        // AX can report a key window before WindowServer has reordered it.
+        // Skip the grace period only after WindowServer also sees it in front.
+        let deadline = Instant::now() + Duration::from_millis(30);
+        while !self.front_window() && Instant::now() < deadline {
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+            );
+        }
         Ok(())
     }
 
     fn front_window(&self) -> bool {
-        self.window.window_number().is_some_and(|number| {
+        self.number.is_some_and(|number| {
             super::background::onscreen_windows().is_some_and(|windows| {
                 windows
                     .iter()
@@ -394,9 +427,10 @@ pub(super) fn check_focused_element(app: &AxElement) -> Result<(), TakeoverError
             "cannot tell which element has the keyboard focus (AXError {code}); nothing was sent"
         ))
         })?;
-    let Some(focused) = focused else {
-        return Ok(());
-    };
+    focused.as_ref().map_or(Ok(()), check_focus)
+}
+
+pub(super) fn check_focus(focused: &AxElement) -> Result<(), TakeoverError> {
     let subrole = focused.attribute("AXSubrole").map_err(|code| {
         TakeoverError::failed(format!(
             "cannot read the focused element (AXError {code}); nothing was sent"
@@ -425,13 +459,92 @@ pub(super) fn on_screen(displays: &[synth::CgRect], at: CgPoint) -> Result<(), T
     }
 }
 
+enum PointerHit {
+    Target,
+    Covered(u32),
+    Empty,
+}
+
+fn ax_hit(at: CgPoint) -> Option<AxElement> {
+    register_process();
+    let system = AxElement::system_wide();
+    system.set_timeout(0.2);
+    system.element_at(at.x, at.y).ok().flatten()
+}
+
+fn own_popup(mut hit: AxElement, pid: u32) -> bool {
+    for _ in 0..12 {
+        if hit.pid() != Some(pid) {
+            return false;
+        }
+        let role = text(&hit.attribute("AXRole").ok().flatten());
+        if matches!(
+            role.as_deref(),
+            Some("AXMenu" | "AXMenuItem" | "AXPopover" | "AXSheet")
+        ) {
+            return true;
+        }
+        let Some(parent) = hit.element_attribute("AXParent").ok().flatten() else {
+            return false;
+        };
+        hit = parent;
+    }
+    false
+}
+
+impl TargetWindow {
+    fn pointer_hit(&self, at: CgPoint) -> Result<PointerHit, TakeoverError> {
+        let Some((number, pid)) = pointer_window_at(at)? else {
+            return Ok(PointerHit::Empty);
+        };
+        if pid == self.pid
+            && (Some(number) == self.number
+                || current_window(number).is_some_and(|w| w.layer == NSPopUpMenuWindowLevel as i32)
+                || ax_hit(at).is_some_and(|hit| own_popup(hit, pid)))
+        {
+            Ok(PointerHit::Target)
+        } else {
+            Ok(PointerHit::Covered(pid))
+        }
+    }
+
+    fn require_pointer_hit(&self, at: CgPoint, hit: PointerHit) -> Result<(), TakeoverError> {
+        let message = match hit {
+            PointerHit::Target => return Ok(()),
+            PointerHit::Covered(pid) => {
+                check_app(pid, "has a window under the pointer")?;
+                let cover = app_name(pid);
+                format!(
+                    "{cover} covers the target window of {} at ({:.0}, {:.0}); no input was sent to that window",
+                    self.name, at.x, at.y
+                )
+            }
+            PointerHit::Empty => format!(
+                "the target window of {} is not at ({:.0}, {:.0}); no pointer input was sent there",
+                self.name, at.x, at.y
+            ),
+        };
+        Err(TakeoverError::new(Kind::Occluded, message))
+    }
+}
+
+fn hidden_banner() -> TakeoverError {
+    TakeoverError::new(
+        Kind::Banner,
+        "the takeover banner is not visible on every screen; nothing is sent without it",
+    )
+}
+
 impl Guard {
+    fn visible_banner(&mut self) -> bool {
+        self.banner
+            .as_mut()
+            .is_some_and(|banner| banner.is_running() && banner.pid().is_some_and(banner_visible))
+    }
+
     fn ready(&mut self, expected_front: Option<u32>, keyboard: bool) -> Result<u32, TakeoverError> {
-        if !self.banner.as_mut().is_some_and(Banner::is_running) {
-            return Err(TakeoverError::new(
-                Kind::Banner,
-                "the takeover banner is not on screen any more; nothing is sent without it",
-            ));
+        if !self.visible_banner() {
+            return Err(hidden_banner());
         }
         if synth::secure_input_enabled() {
             return Err(secure_input_error());
@@ -481,15 +594,28 @@ impl Guard {
         Ok(keyboard_app)
     }
 
+    fn wait_for_pointer_window(
+        &self,
+        at: CgPoint,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        let Some(target) = &self.target else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + POINTER_WINDOW_WAIT;
+        loop {
+            synth::check_stop(stop)?;
+            let hit = target.pointer_hit(at)?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if matches!(hit, PointerHit::Target) || left.is_zero() {
+                return target.require_pointer_hit(at, hit);
+            }
+            thread::sleep(left.min(POINTER_WINDOW_POLL));
+        }
+    }
+
     fn pointer(&mut self, at: CgPoint, warn: bool) -> Result<(), TakeoverError> {
-        register_process();
-        let system = AxElement::system_wide();
-        system.set_timeout(0.2);
-        let hit = system
-            .element_at(at.x, at.y)
-            .ok()
-            .flatten()
-            .and_then(|hit| hit.pid());
+        let hit = ax_hit(at).and_then(|hit| hit.pid());
         if let Some(pid) = hit {
             check_app(pid, "is under the pointer")?;
             if warn {
@@ -525,11 +651,15 @@ impl Guard {
         at: Option<CgPoint>,
         displays: &[synth::CgRect],
         front: Option<u32>,
+        require_target: bool,
     ) -> Result<(), TakeoverError> {
         self.ready(front, at.is_none())?;
         if let Some(at) = at {
             on_screen(displays, at)?;
-            self.pointer(at, self.last_cursor != Some(at))?;
+            self.pointer(at, !require_target && self.last_cursor != Some(at))?;
+            if let Some(target) = self.target.as_ref().filter(|_| require_target) {
+                target.require_pointer_hit(at, target.pointer_hit(at)?)?;
+            }
             self.last_cursor = Some(at);
         }
         Ok(())
@@ -548,17 +678,29 @@ impl InputSession for MacTakeover {
         let displays = synth::display_bounds();
         on_screen(&displays, at)?;
         let front = self.guard.ready(None, !opts.keys.is_empty())?;
-        self.guard.pointer(at, false)?;
-        self.synth.click(Route::Hid, at, opts, stop, &mut |at| {
-            self.guard
-                .before(at, &displays, at.is_none().then_some(front))
-        })
+        self.guard.wait_for_pointer_window(at, stop)?;
+        if !opts.keys.is_empty() {
+            self.guard.pointer(at, false)?;
+        }
+        self.synth.click(
+            Route::Hid,
+            at,
+            opts,
+            self.guard.target.is_some(),
+            stop,
+            &mut |at| {
+                self.guard
+                    .before(at, &displays, at.is_none().then_some(front), true)
+            },
+        )
     }
 
-    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+    fn move_to(&mut self, x: f64, y: f64, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
         let at = CgPoint { x, y };
-        self.guard
-            .before(Some(at), &synth::display_bounds(), None)?;
+        let displays = synth::display_bounds();
+        on_screen(&displays, at)?;
+        self.guard.wait_for_pointer_window(at, stop)?;
+        self.guard.before(Some(at), &displays, None, true)?;
         self.synth.move_to(Route::Hid, at)
     }
 
@@ -570,6 +712,11 @@ impl InputSession for MacTakeover {
     ) -> Result<(), TakeoverError> {
         let displays = synth::display_bounds();
         let front = self.guard.ready(None, !opts.keys.is_empty())?;
+        let first = path.first().map(|&(x, y)| CgPoint { x, y });
+        if let Some(first) = first {
+            on_screen(&displays, first)?;
+            self.guard.wait_for_pointer_window(first, stop)?;
+        }
         for &(x, y) in path {
             let at = CgPoint { x, y };
             on_screen(&displays, at)?;
@@ -577,7 +724,7 @@ impl InputSession for MacTakeover {
         }
         self.synth.drag(Route::Hid, path, opts, stop, &mut |at| {
             self.guard
-                .before(at, &displays, at.is_none().then_some(front))
+                .before(at, &displays, at.is_none().then_some(front), at == first)
         })
     }
 
@@ -588,11 +735,15 @@ impl InputSession for MacTakeover {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
+        stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
         let displays = synth::display_bounds();
+        let at = CgPoint { x, y };
+        on_screen(&displays, at)?;
+        self.guard.wait_for_pointer_window(at, stop)?;
         self.synth
-            .scroll(Route::Hid, CgPoint { x, y }, dx, dy, modifiers, &mut |at| {
-                self.guard.before(at, &displays, None)
+            .scroll(Route::Hid, at, dx, dy, modifiers, &mut |at| {
+                self.guard.before(at, &displays, None, true)
             })
     }
 
@@ -604,14 +755,14 @@ impl InputSession for MacTakeover {
     ) -> Result<(), TakeoverError> {
         let front = self.guard.ready(None, true)?;
         self.synth.press(Route::Hid, combo, hold, stop, &mut |at| {
-            self.guard.before(at, &[], Some(front))
+            self.guard.before(at, &[], Some(front), false)
         })
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         let front = self.guard.ready(None, true)?;
         self.synth.type_text(Route::Hid, text, &mut |at| {
-            self.guard.before(at, &[], Some(front))
+            self.guard.before(at, &[], Some(front), false)
         })
     }
 

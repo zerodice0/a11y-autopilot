@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+pub(super) use crate::setup::java::Launch as JavaLaunch;
+
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedValue, Value};
 

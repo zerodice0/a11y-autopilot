@@ -12,11 +12,13 @@ use core_foundation::base::{CFType, TCFType};
 use core_foundation_sys::array::CFArrayRef;
 use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
 use core_foundation_sys::string::CFStringRef;
+use objc2_app_kit::NSScreenSaverWindowLevel;
 
 use super::ax::{scalar, text, AxElement, Scalar};
+use super::remote_screen::RemoteScreen;
 use super::synth::{self, CgEventRef, CgPoint, CgRect, Route, Synth, WindowRoute};
 use super::takeover::{self, check_focused_element, key_window, KeyWindow};
-use crate::backend::takeover::{Button, ClickOpts, DragOpts, StopCheck};
+use crate::backend::takeover::{Button, ClickOpts, DragOpts, StopCheck, TextTransaction};
 use crate::backend::{
     Backend, InputSession, Rect, TakeoverError, TakeoverErrorKind as Kind, WindowInfo,
 };
@@ -30,6 +32,7 @@ extern "C" {
     static kCGWindowOwnerPID: CFStringRef;
     static kCGWindowBounds: CFStringRef;
     static kCGWindowLayer: CFStringRef;
+    static kCGWindowIsOnscreen: CFStringRef;
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CgRect) -> bool;
     fn CGEventSourceCounterForEventType(state: i32, event: u32) -> u32;
 }
@@ -41,6 +44,24 @@ type FrontPsn = unsafe extern "C" fn(*mut Psn) -> i32;
 type KeyboardPsn = unsafe extern "C" fn(*mut Psn, *mut u8) -> i32;
 type PostRecord = unsafe extern "C" fn(*const Psn, *const u8) -> i32;
 type SetFront = unsafe extern "C" fn(*const Psn, u32, u32) -> i32;
+type FindPointerWindow =
+    unsafe extern "C" fn(i32, i32, i32, i32, *mut CgPoint, *mut CgPoint, *mut u32, *mut i32) -> i32;
+type ConnectionPid = unsafe extern "C" fn(i32, *mut i32) -> i32;
+type WindowTags = unsafe extern "C" fn(u32, u32, *mut u32, usize) -> i32;
+
+struct PointerHitApi {
+    connection: unsafe extern "C" fn() -> i32,
+    window_at: FindPointerWindow,
+    owner_pid: ConnectionPid,
+}
+
+static POINTER_HIT: LazyLock<Option<PointerHitApi>> = LazyLock::new(|| {
+    Some(PointerHitApi {
+        connection: symbol(c"SLSMainConnectionID")?,
+        window_at: symbol(c"SLSFindWindowAndOwner")?,
+        owner_pid: symbol(c"SLSConnectionGetPID")?,
+    })
+});
 
 struct Foreground {
     front: FrontPsn,
@@ -57,7 +78,7 @@ struct SkyLight {
     set_front: SetFront,
 }
 
-fn symbol<T: Copy>(name: &CStr) -> Option<T> {
+pub(super) fn symbol<T: Copy>(name: &CStr) -> Option<T> {
     // SAFETY: the framework path is static; its handle is intentionally kept
     // for the life of the process. Each caller supplies the symbol's exact ABI.
     static LOADED: LazyLock<bool> = LazyLock::new(|| unsafe {
@@ -134,7 +155,104 @@ pub(super) fn onscreen_windows() -> Option<Vec<OnscreenWindow>> {
     )
 }
 
-fn current_window(number: u32) -> Option<OnscreenWindow> {
+/// Returns the window number and PID that receive the pointer event.
+pub(super) fn pointer_window_at(mut at: CgPoint) -> Result<Option<(u32, u32)>, TakeoverError> {
+    if let Some(api) = POINTER_HIT.as_ref() {
+        let (mut number, mut owner, mut pid) = (0, 0, 0);
+        let mut local = CgPoint::default();
+        // SAFETY: these read-only WindowServer calls receive live out pointers.
+        // The search starts at the front and follows the native hit regions,
+        // including windows that are visually opaque but ignore mouse input.
+        let status = unsafe {
+            (api.window_at)(
+                (api.connection)(),
+                0,
+                1,
+                0,
+                &mut at,
+                &mut local,
+                &mut number,
+                &mut owner,
+            )
+        };
+        if status == 0 {
+            if number == 0 {
+                return Ok(None);
+            }
+            if unsafe { (api.owner_pid)(owner, &mut pid) } == 0 && pid > 0 {
+                return Ok(Some((number, pid as u32)));
+            }
+        }
+    }
+    // A rectangle or its compositing alpha does not prove that mouse input
+    // passes through. Without native hit regions, skip only explicit tags.
+    static GET_TAGS: LazyLock<Option<WindowTags>> = LazyLock::new(|| symbol(c"SLSGetWindowTags"));
+    let tag_query = GET_TAGS.zip(SKY.as_ref()).map(|(get, sky)| {
+        // SAFETY: the connection query has no inputs.
+        (get, unsafe { (sky.connection)() })
+    });
+    let windows = window_list(1 | 16, 0)
+        .ok_or_else(|| TakeoverError::failed("cannot read the WindowServer stacking order"))?;
+    Ok(windows.iter().find_map(|entry| {
+        let window = window_info(&entry).filter(|window| window.rect.contains(at.x, at.y))?;
+        let ignores = tag_query.is_some_and(|(get, connection)| {
+            let mut tags = [0u32; 2];
+            // SAFETY: the getter writes at most the two supplied 32-bit words.
+            let status = unsafe { get(connection, window.number, tags.as_mut_ptr(), 64) };
+            const IGNORE_FOR_EVENTS: u32 = 1 << 9;
+            const OPAQUE_FOR_EVENTS: u32 = 1 << 10;
+            status == 0 && tags[0] & (IGNORE_FOR_EVENTS | OPAQUE_FOR_EVENTS) == IGNORE_FOR_EVENTS
+        });
+        (!ignores).then_some((window.number, window.pid))
+    }))
+}
+
+/// Activation may switch Spaces after the banner confirmed its first draw.
+pub(super) fn banner_visible(pid: u32) -> bool {
+    let displays = synth::display_bounds();
+    if displays.is_empty() {
+        return false;
+    }
+    let Some(windows) = window_list(1, 0) else {
+        return false;
+    };
+    let mut covered = 0u32;
+    for entry in windows.iter() {
+        let dict = entry.as_CFTypeRef() as CFDictionaryRef;
+        // SAFETY: both immutable keys and the dictionary from the snapshot are live.
+        if !matches!(
+            window_field(dict, unsafe { kCGWindowOwnerPID }).as_ref().and_then(scalar),
+            Some(Scalar::Number(owner)) if owner == f64::from(pid)
+        ) || !matches!(
+            window_field(dict, unsafe { kCGWindowIsOnscreen })
+                .as_ref()
+                .and_then(scalar),
+            Some(Scalar::Bool(true))
+        ) {
+            continue;
+        }
+        let Some(window) = window_info(&entry) else {
+            continue;
+        };
+        if window.layer != NSScreenSaverWindowLevel as i32 {
+            continue;
+        }
+        for (i, display) in displays.iter().enumerate() {
+            let rect = window.rect;
+            if (rect.x - display.origin.x).abs() <= 1.0
+                && (rect.width - display.size.width).abs() <= 1.0
+                && rect.y >= display.origin.y - 1.0
+                && rect.y + rect.height <= display.origin.y + display.size.height + 1.0
+                && rect.height > 0.0
+            {
+                covered |= 1 << i;
+            }
+        }
+    }
+    covered.count_ones() as usize == displays.len()
+}
+
+pub(super) fn current_window(number: u32) -> Option<OnscreenWindow> {
     // kCGWindowListOptionIncludingWindow names one window, regardless of Space.
     let windows = window_list(8, number)?;
     windows
@@ -151,6 +269,12 @@ fn window_list(flags: u32, number: u32) -> Option<CFArray<CFType>> {
     }
     // SAFETY: the Copy result is owned and contains window dictionaries.
     Some(unsafe { CFArray::wrap_under_create_rule(raw) })
+}
+
+fn window_field(dict: CFDictionaryRef, key: CFStringRef) -> Option<CFType> {
+    // SAFETY: the snapshot keeps the borrowed property valid.
+    let raw = unsafe { CFDictionaryGetValue(dict, key.cast()) };
+    (!raw.is_null()).then(|| unsafe { CFType::wrap_under_get_rule(raw.cast()) })
 }
 
 fn window_info(entry: &CFType) -> Option<OnscreenWindow> {
@@ -343,6 +467,99 @@ struct MacBackground {
 }
 
 pub fn begin(window: &WindowInfo<AxElement>) -> Result<Box<dyn InputSession>, TakeoverError> {
+    Ok(Box::new(session(window)?))
+}
+
+pub(super) fn in_key_window<T>(
+    window: &WindowInfo<AxElement>,
+    close_popup: bool,
+    work: impl FnOnce() -> crate::backend::BackendResult<T>,
+) -> crate::backend::BackendResult<T> {
+    use crate::backend::BackendError;
+    let to_backend = |e: TakeoverError| BackendError::failed(e.message);
+    let session = session(window).map_err(to_backend)?;
+    let mut result = None;
+    session
+        .run(&[], true, false, Menu::None, |_| {
+            let choice = Choice::now();
+            let before = if close_popup {
+                session.menus()
+            } else {
+                Vec::new()
+            };
+            result = Some(work());
+            if close_popup
+                && before.is_empty()
+                && !session.menus().is_empty()
+                && (!session.close_menus(choice) || !session.menus().is_empty())
+            {
+                return Err(TakeoverError::failed(
+                    "the popup may still be open after cancellation; inspect the target",
+                ));
+            }
+            Ok(())
+        })
+        .map_err(to_backend)?;
+    result.expect("the focus operation ran")
+}
+
+pub(super) fn menu_titles(menus: &[AxElement]) -> String {
+    let mut titles = Vec::new();
+    for menu in menus {
+        let Ok((children, _)) = menu.element_list("AXChildren", 30) else {
+            continue;
+        };
+        for child in children {
+            if child.pid() != menu.pid() {
+                continue;
+            }
+            let Ok(fields) = child.attributes(&["AXRole", "AXTitle", "AXDescription", "AXSubrole"])
+            else {
+                continue;
+            };
+            if matches!(text(&fields[0]).as_deref(), Some("AXMenuItem" | "AXOption"))
+                && text(&fields[3]).as_deref() != Some("AXSecureTextField")
+            {
+                let label = fields[1..=2]
+                    .iter()
+                    .find_map(|v| super::non_empty(text(v)))
+                    .or_else(|| super::non_empty(text(&child.attribute("AXValue").ok().flatten())));
+                if let Some(label) = label {
+                    titles.push(label);
+                }
+            }
+        }
+    }
+    if titles.is_empty() {
+        "no readable options".into()
+    } else {
+        titles.join(", ")
+    }
+}
+
+pub(super) fn is_chromium(pid: u32) -> bool {
+    super::apps::app_info(pid, String::new()).is_some_and(|app| chromium_app(&app))
+}
+
+fn chromium_app(app: &crate::backend::AppInfo) -> bool {
+    [
+        "com.google.Chrome",
+        "com.microsoft.edgemac",
+        "org.chromium.Chromium",
+        "com.brave.Browser",
+        "com.vivaldi.Vivaldi",
+        "com.operasoftware.Opera",
+    ]
+    .iter()
+    .any(|prefix| app.app_id().starts_with(prefix))
+        || super::apps::bundle_path(app.pid).is_some_and(|bundle| {
+            bundle
+                .join("Contents/Frameworks/Electron Framework.framework")
+                .is_dir()
+        })
+}
+
+fn session(window: &WindowInfo<AxElement>) -> Result<MacBackground, TakeoverError> {
     support()?;
     if safety::forbidden_reason(&window.app).is_some() {
         return Err(TakeoverError::new(
@@ -350,14 +567,7 @@ pub fn begin(window: &WindowInfo<AxElement>) -> Result<Box<dyn InputSession>, Ta
             safety::FORBIDDEN_REASON,
         ));
     }
-    if matches!(
-        window.app.app_id(),
-        "com.apple.ScreenSharing" | "com.apple.ScreenContinuity" | "com.apple.iphonemirroring"
-    ) {
-        return Err(unavailable(
-            "remote-screen apps need takeover to sample the real pointer and keyboard",
-        ));
-    }
+    let remote = RemoteScreen::for_app(&window.app);
     if window.app.process.eq_ignore_ascii_case("wish")
         || window.app.process.eq_ignore_ascii_case("tk")
     {
@@ -374,35 +584,22 @@ pub fn begin(window: &WindowInfo<AxElement>) -> Result<Box<dyn InputSession>, Ta
         .ok_or_else(|| unavailable("the target does not have a WindowServer window number"))?;
     let app = AxElement::application(window.app.pid);
     app.set_timeout(0.15);
-    let id = window.app.app_id();
-    let chromium = [
-        "com.google.Chrome",
-        "com.microsoft.edgemac",
-        "org.chromium.Chromium",
-        "com.brave.Browser",
-        "com.vivaldi.Vivaldi",
-        "com.operasoftware.Opera",
-    ]
-    .iter()
-    .any(|prefix| id.starts_with(prefix))
-        || super::apps::bundle_path(window.app.pid).is_some_and(|bundle| {
-            bundle
-                .join("Contents/Frameworks/Electron Framework.framework")
-                .is_dir()
-        });
+    let chromium = chromium_app(&window.app);
+    let mut synth = Synth::new().map_err(unavailable)?;
+    synth.remote = remote;
     let session = MacBackground {
         window: window.clone(),
         app,
         pid: window.app.pid,
         number,
         sky,
-        synth: Synth::new().map_err(unavailable)?,
+        synth,
         chromium,
         pending: RefCell::new(None),
         notes: RefCell::new(Vec::new()),
     };
     session.route()?;
-    Ok(Box::new(session))
+    Ok(session)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -491,6 +688,10 @@ impl MacBackground {
     }
 
     fn role_at(&self, at: CgPoint, roles: &[&str]) -> bool {
+        self.control_at(at, roles).is_some()
+    }
+
+    fn control_at(&self, at: CgPoint, roles: &[&str]) -> Option<AxElement> {
         let mut current = self
             .window
             .element
@@ -506,11 +707,200 @@ impl MacBackground {
             }
             let role = text(&element.attribute("AXRole").ok().flatten());
             if role.as_deref().is_some_and(|role| roles.contains(&role)) {
-                return true;
+                return Some(element);
             }
             current = element.element_attribute("AXParent").ok().flatten();
         }
+        None
+    }
+
+    fn select_drag(&self, from: CgPoint, to: CgPoint) -> Result<bool, TakeoverError> {
+        let roles = &["AXTextField", "AXTextArea"];
+        let Some(start) = self.control_at(from, roles) else {
+            return Ok(false);
+        };
+        if self.control_at(to, roles).as_ref() != Some(&start)
+            || self.role_at(from, &["AXLink", "AXAttachment"])
+            || self.role_at(to, &["AXLink", "AXAttachment"])
+            || !super::value::native_text_target(&start, self.pid)
+        {
+            return Ok(false);
+        }
+        let Some(content) = start
+            .attribute("AXValue")
+            .ok()
+            .flatten()
+            .and_then(|v| super::value::display(&v))
+        else {
+            return Ok(false);
+        };
+        // AX gives a glyph range, not a caret's logical side for a bidi run.
+        if content.chars().any(|c| matches!(c as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc | 0x10800..=0x10fff | 0x1e800..=0x1eeff)) {
+            return Ok(false);
+        }
+        let caret = |point: CgPoint| {
+            let parameter = super::ax::point_value(point.x, point.y)?;
+            let range = start.parameterized("AXRangeForPosition", &parameter)?;
+            let (offset, length) = super::ax::value_range(&range)?;
+            let bounds = start.parameterized("AXBoundsForRange", &range)?;
+            let [x, y, width, height] = super::ax::value_rect(&bounds)?;
+            if height <= 0.0
+                || point.y < y
+                || point.y >= y + height
+                || point.x < x - 2.0
+                || point.x > x + width + 2.0
+            {
+                return None;
+            }
+            Some((
+                offset,
+                offset + if point.x > x + width / 2.0 { length } else { 0 },
+            ))
+        };
+        let selection = || {
+            start
+                .attribute("AXSelectedTextRange")
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(super::ax::value_range)
+        };
+        let (Some((glyph, a)), Some((_, b)), Some((old, count))) =
+            (caret(from), caret(to), selection())
+        else {
+            return Ok(false);
+        };
+        if (old..old + count).contains(&glyph)
+            || !start.settable("AXSelectedTextRange").unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let length = (a - b).abs();
+        let offset = a.min(b);
+        super::set_range(&start, offset, length).map_err(|e| TakeoverError::failed(e.message))?;
+        if selection() != Some((offset, length)) {
+            return Err(TakeoverError::failed(
+                "the native text selection did not read back; inspect before retrying",
+            ));
+        }
+        self.notes.borrow_mut().push(format!(
+            "selected {length} UTF-16 units starting at {offset} without sending a pointer event"
+        ));
+        Ok(true)
+    }
+
+    fn attached_to_target(&self, element: &AxElement) -> bool {
+        let mut current = Some(element.clone());
+        for _ in 0..32 {
+            let Some(el) = current else {
+                break;
+            };
+            if el.pid() != Some(self.pid) {
+                break;
+            }
+            if super::same_window(&el, &self.window.element) {
+                return true;
+            }
+            current = el.element_attribute("AXParent").ok().flatten();
+        }
         false
+    }
+
+    fn attached_focus(&self) -> bool {
+        let focus = self
+            .app
+            .element_attribute("AXFocusedUIElement")
+            .ok()
+            .flatten();
+        let key = focused_window(&self.app);
+        key.into_iter().chain(focus).any(|mut item| {
+            for _ in 0..32 {
+                if super::same_window(&item, &self.window.element) {
+                    break;
+                }
+                let role = text(&item.attribute("AXRole").ok().flatten());
+                if matches!(role.as_deref(), Some("AXSheet" | "AXPopover")) {
+                    return self.attached_to_target(&item);
+                }
+                let Some(parent) = item.element_attribute("AXParent").ok().flatten() else {
+                    break;
+                };
+                item = parent;
+            }
+            false
+        })
+    }
+
+    fn target_is_key(&self) -> bool {
+        match key_window(&self.app, &self.window.element) {
+            KeyWindow::Target => true,
+            KeyWindow::Missing => {
+                self.app
+                    .element_list("AXWindows", 2)
+                    .is_ok_and(|(windows, total)| {
+                        total == 1
+                            && windows
+                                .first()
+                                .is_some_and(|el| super::same_window(el, &self.window.element))
+                    })
+                    || self.attached_focus()
+            }
+            _ => self.attached_focus(),
+        }
+    }
+
+    fn panel_service(&self, pid: u32) -> bool {
+        if !self.attached_focus() {
+            return false;
+        }
+        super::apps::app_info(pid, String::new()).is_some_and(|app| {
+            app.process == "openAndSavePanelService"
+                && app.app_id().ends_with("openAndSavePanelService")
+                && safety::forbidden_reason(&app).is_none()
+        })
+    }
+
+    fn key_receiver(&self, normal: WindowRoute) -> Result<WindowRoute, TakeoverError> {
+        let Some(pid) = keyboard_pid().filter(|&pid| pid != self.pid) else {
+            return Ok(normal);
+        };
+        if !self.panel_service(pid) {
+            return Ok(normal);
+        }
+        let service = AxElement::application(pid);
+        service.set_timeout(0.15);
+        check_password(&service)?;
+        let focused = focused_window(&service)
+            .and_then(|w| w.window_number())
+            .and_then(current_window)
+            .filter(|w| w.pid == pid)
+            .ok_or_else(|| {
+                unavailable("the open/save panel service does not expose its focused window")
+            })?;
+        if !self
+            .window
+            .element
+            .frame()
+            .ok()
+            .flatten()
+            .is_some_and(|(x, y, w, h)| {
+                let (fx, fy) = focused.rect.center();
+                Rect::new(x, y, w, h).contains(fx, fy)
+            })
+        {
+            return Err(unavailable(
+                "the open/save service's focused panel cannot be attributed to this window",
+            ));
+        }
+        Ok(WindowRoute {
+            pid: pid as i32,
+            number: focused.number,
+            origin: CgPoint {
+                x: focused.rect.x,
+                y: focused.rect.y,
+            },
+            ..normal
+        })
     }
 
     fn route(&self) -> Result<(WindowRoute, Rect, Vec<OnscreenWindow>), TakeoverError> {
@@ -554,14 +944,15 @@ impl MacBackground {
         input: impl FnOnce(&mut Delivery<'_>) -> Result<(), TakeoverError>,
     ) -> Result<(), TakeoverError> {
         self.finish_menu()?;
+        self.synth.remote.check(&self.window.element)?;
         let (route, bounds, windows) = self.route()?;
         let front = native_front_pid().ok_or_else(|| {
             unavailable("WindowServer did not identify the frontmost application")
         })?;
         let keyboard_owner = keyboard_pid();
         if front == self.pid
-            && (keyboard_owner.is_some_and(|owner| owner != self.pid)
-                || key_window(&self.app, &self.window.element) != KeyWindow::Target)
+            && (keyboard_owner.is_some_and(|owner| owner != self.pid && !self.panel_service(owner))
+                || !self.target_is_key())
         {
             return Err(unavailable(
                 "the target app is frontmost but another window has the user's keyboard",
@@ -570,13 +961,15 @@ impl MacBackground {
         check_password(&self.app)?;
         let front_app = AxElement::application(front);
         front_app.set_timeout(0.15);
-        let key_app = keyboard_owner
-            .filter(|&pid| pid != front)
-            .map(AxElement::application);
-        if let Some(app) = &key_app {
-            app.set_timeout(0.15);
-        }
-        if front != self.pid {
+        // Direct key events go only to the checked receiver PID, not the front
+        // app. An unresponsive front app must not veto that delivery.
+        if front != self.pid && (!keyboard || menu != Menu::None) {
+            let key_app = keyboard_owner
+                .filter(|&pid| pid != front)
+                .map(AxElement::application);
+            if let Some(app) = &key_app {
+                app.set_timeout(0.15);
+            }
             check_password(key_app.as_ref().unwrap_or(&front_app))?;
         }
         let front_window = focused_window(&front_app);
@@ -639,11 +1032,12 @@ impl MacBackground {
                 if keyboard_changed || new_popup {
                     if let Some(handback) = &delivery.handback {
                         if handback.user_choice == Choice::now() {
+                            let titles = menu_titles(&self.menus());
                             let closed = self.close_menus(handback.user_choice);
                             self.notes.borrow_mut().push(if closed {
-                                "a background click opened a menu; cancellation was sent. Pass menu: [...] to choose an item.".into()
+                                format!("background input opened a menu and cancellation was sent; pass menu: [...] to choose from: {titles}")
                             } else {
-                                "a background click may have opened a menu that could not be cancelled safely.".into()
+                                format!("background input may have opened a menu that could not be cancelled safely; options: {titles}")
                             });
                         }
                     }
@@ -712,9 +1106,7 @@ impl Delivery<'_> {
             ));
         }
         check_password(&self.session.app)?;
-        if keyboard
-            && key_window(&self.session.app, &self.session.window.element) != KeyWindow::Target
-        {
+        if keyboard && !self.session.target_is_key() {
             return Err(unavailable(format!(
                 "{} does not report the target window as its focused window",
                 self.session.window.app.name
@@ -759,8 +1151,8 @@ impl Delivery<'_> {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        if (!keyboard && session.chromium)
-            || key_window(&session.app, &session.window.element) != KeyWindow::Target
+        if !session.attached_focus()
+            && ((!keyboard && session.chromium) || !session.target_is_key())
         {
             self.recheck(false)?;
             self.handback
@@ -780,13 +1172,15 @@ impl Delivery<'_> {
                     ));
                 }
             } else {
-                session.synth.make_key(self.route, context)?;
+                session
+                    .synth
+                    .make_key(self.route, context, &mut |_| self.recheck(false))?;
             }
         }
         let limit = Instant::now() + Duration::from_millis(250);
         loop {
             self.recheck(false)?;
-            if key_window(&session.app, &session.window.element) == KeyWindow::Target {
+            if session.target_is_key() {
                 return Ok(());
             }
             if Instant::now() >= limit {
@@ -846,56 +1240,118 @@ impl Handback {
             && front == Some(self.front)
             && self.keyboard == Some(self.front)
             && keyboard_pid() == Some(session.pid);
-        if (front == Some(session.pid) && self.front != session.pid) || displaced_keyboard {
-            if user_chose {
-                return Ok(());
-            }
+        let front_result = if !user_chose
+            && ((front == Some(session.pid) && self.front != session.pid) || displaced_keyboard)
+        {
             session
                 .sky
-                .restore_front(self.front, self.front_window.as_ref())?;
-        } else if front == Some(self.front) && self.keep_stack && !user_chose {
-            if let Some(window) = &self.front_window {
-                let number = window.window_number();
-                let front_app = AxElement::application(self.front);
-                front_app.set_timeout(0.15);
-                if key_window(&front_app, window) == KeyWindow::Target
-                    && onscreen_windows().is_some_and(|windows| {
-                        windows
-                            .iter()
-                            .find(|w| {
-                                Some(w.number) == number || w.pid == session.pid && w.layer == 0
-                            })
-                            .is_some_and(|w| w.pid == session.pid)
-                    })
-                {
-                    let _ = window.perform("AXRaise");
-                }
-            }
-        }
-        if (self.changed_key || self.deactivate.is_some())
-            && !user_chose
-            && native_front_pid() != Some(session.pid)
-        {
-            if let Some(previous_key) = self.target_key.as_ref().and_then(AxElement::window_number)
-            {
-                if previous_key != session.number
-                    && key_window(&session.app, &session.window.element) == KeyWindow::Target
-                {
-                    let psn = session.sky.psn(session.pid).ok_or_else(|| {
-                        TakeoverError::failed("cannot recover the target app's previous key window")
-                    })?;
-                    if !session.sky.restore_key(psn, previous_key) {
-                        return Err(TakeoverError::failed(
-                            "cannot recover the target app's previous key window",
-                        ));
+                .restore_front(self.front, self.front_window.as_ref())
+        } else {
+            if front == Some(self.front) && self.keep_stack && !user_chose {
+                if let Some(window) = &self.front_window {
+                    let number = window.window_number();
+                    let front_app = AxElement::application(self.front);
+                    front_app.set_timeout(0.15);
+                    if key_window(&front_app, window) == KeyWindow::Target
+                        && onscreen_windows().is_some_and(|windows| {
+                            windows
+                                .iter()
+                                .find(|w| {
+                                    Some(w.number) == number || w.pid == session.pid && w.layer == 0
+                                })
+                                .is_some_and(|w| w.pid == session.pid)
+                        })
+                    {
+                        let _ = window.perform("AXRaise");
                     }
                 }
             }
-            if let Some((route, context)) = self.deactivate {
-                session
-                    .synth
-                    .set_application_active(route, context, false)?;
+            Ok(())
+        };
+        let key_result = front_result.and_then(|()| self.restore_target_key(session));
+        // Balance the local activation even after the user chose another
+        // window. This does not restore focus or touch the now-frontmost app.
+        if let Some((route, context)) = self.deactivate.filter(|(route, _)| {
+            current_window(route.number).is_some_and(|window| window.pid == session.pid)
+                && native_front_pid().is_some_and(|pid| pid != session.pid)
+        }) {
+            let deactivate = session.synth.set_application_active(route, context, false);
+            return key_result.and(deactivate);
+        }
+        key_result
+    }
+
+    fn restore_target_key(&self, session: &MacBackground) -> Result<(), TakeoverError> {
+        let Some(previous) = self.target_key.as_ref() else {
+            return Ok(());
+        };
+        let fail_restore =
+            || TakeoverError::failed("cannot recover the target app's previous key window");
+        let unchanged = || {
+            Choice::now() == self.user_choice
+                && native_front_pid() == Some(self.front)
+                && self.front != session.pid
+        };
+        if !(self.changed_key || self.deactivate.is_some())
+            || !unchanged()
+            || key_window(&session.app, &session.window.element) != KeyWindow::Target
+        {
+            return Ok(());
+        }
+        let number = previous.window_number().ok_or_else(fail_restore)?;
+        if number == session.number {
+            return Ok(());
+        }
+        if session.chromium {
+            let psn = session.sky.psn(session.pid).ok_or_else(fail_restore)?;
+            if !session.sky.restore_key(psn, number) {
+                return Err(fail_restore());
             }
+        } else {
+            // AppKit may ignore SkyLight's key-window records even when they
+            // were accepted. Use the same window-local event as preparation.
+            let bounds = current_window(number)
+                .filter(|w| w.pid == session.pid && w.rect.is_usable())
+                .ok_or_else(fail_restore)?
+                .rect;
+            // SAFETY: this returns the sender's WindowServer connection.
+            let context = unsafe { (session.sky.connection)() };
+            if context == 0 {
+                return Err(fail_restore());
+            }
+            let route = WindowRoute {
+                pid: session.pid as i32,
+                number,
+                origin: CgPoint {
+                    x: bounds.x,
+                    y: bounds.y,
+                },
+                set_local: session.sky.set_local,
+                set_field: session.sky.set_field,
+            };
+            session.synth.make_key(route, context, &mut |_| {
+                if !unchanged()
+                    || !current_window(number)
+                        .is_some_and(|w| w.pid == session.pid && w.rect == bounds)
+                    || key_window(&session.app, &session.window.element) != KeyWindow::Target
+                {
+                    return Err(fail_restore());
+                }
+                if synth::secure_input_enabled() {
+                    return Err(takeover::secure_input_error());
+                }
+                session.synth.remote.check(previous)
+            })?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while unchanged() {
+            if key_window(&session.app, previous) == KeyWindow::Target {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(fail_restore());
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         Ok(())
     }
@@ -946,15 +1402,19 @@ impl InputSession for MacBackground {
             keyboard,
             menu,
             |delivery| {
-                self.synth
-                    .click(Route::Window(delivery.route), at, opts, stop, &mut |at| {
-                        delivery.before(at)
-                    })
+                self.synth.click(
+                    Route::Window(delivery.route),
+                    at,
+                    opts,
+                    false,
+                    stop,
+                    &mut |at| delivery.before(at),
+                )
             },
         )
     }
 
-    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+    fn move_to(&mut self, x: f64, y: f64, _stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
         let at = CgPoint { x, y };
         if self.chromium || self.role_at(at, &["AXWebArea"]) {
             return Err(unavailable(
@@ -982,13 +1442,51 @@ impl InputSession for MacBackground {
                 "a secondary-button drag can start a context menu",
             ));
         }
-        if self.chromium {
+        if self.synth.remote == RemoteScreen::ScreenSharing
+            && (!opts.keys.is_empty() || opts.modifiers != Modifiers::default())
+        {
             return Err(unavailable(
-                "Chromium does not reliably take background drags; use takeover: true",
+                "modified Screen Sharing gestures need takeover",
             ));
         }
-        self.drag_control(CgPoint { x: *x, y: *y })?;
+        let from = CgPoint { x: *x, y: *y };
+        let &(x, y) = path.last().expect("a drag has an end point");
+        let to = CgPoint { x, y };
         let keyboard = !opts.keys.is_empty();
+        if opts.button == Button::Left
+            && !keyboard
+            && opts.modifiers == Modifiers::default()
+            && self.role_at(from, &["AXTextField", "AXTextArea"])
+        {
+            let mut selected = false;
+            self.run(path, false, false, Menu::None, |delivery| {
+                synth::check_stop(stop)?;
+                delivery.recheck(false)?;
+                selected = self.select_drag(from, to)?;
+                Ok(())
+            })?;
+            if selected {
+                return Ok(());
+            }
+        }
+        let slider = self.control_at(from, &["AXSlider", "AXScrollBar"]);
+        if self.chromium && slider.is_none() {
+            return Err(unavailable(
+                "Chromium background drags are limited to accessibility sliders and scroll bars",
+            ));
+        }
+        if opts.button == Button::Left {
+            self.drag_control(from)?;
+        }
+        let slider_value = |element: &AxElement| {
+            element
+                .attribute("AXValue")
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(super::value::display)
+        };
+        let before = slider.as_ref().and_then(slider_value);
         self.run(
             path,
             keyboard || opts.button == Button::Left,
@@ -1000,7 +1498,38 @@ impl InputSession for MacBackground {
                         delivery.before(at)
                     })
             },
-        )
+        )?;
+        if let Some(slider) = slider {
+            if self.chromium {
+                let _ = self.control_at(to, &["AXSlider", "AXScrollBar"]);
+            }
+            let after = slider_value(&slider);
+            let along = slider.frame().ok().flatten().map_or(
+                (to.x - from.x).hypot(to.y - from.y),
+                |(_, _, w, h)| {
+                    if w >= h {
+                        (to.x - from.x).abs()
+                    } else {
+                        (to.y - from.y).abs()
+                    }
+                },
+            );
+            if after == before && along >= 1.0 {
+                return Err(TakeoverError::failed(format!(
+                    "the drag was sent, but the slider reads unchanged ({}); use AXIncrement/AXDecrement or arrow keys after inspecting it",
+                    after.as_deref().unwrap_or("value unavailable")
+                )));
+            }
+            self.notes.borrow_mut().push(format!(
+                "slider after drag: {}",
+                after.as_deref().unwrap_or("value unavailable")
+            ));
+        } else {
+            self.notes
+                .borrow_mut()
+                .push("no accessibility value was read back for this drag".into());
+        }
+        Ok(())
     }
 
     fn scroll(
@@ -1010,6 +1539,7 @@ impl InputSession for MacBackground {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
+        _stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
         self.run(&[(x, y)], false, false, Menu::None, |delivery| {
             self.synth.scroll(
@@ -1030,6 +1560,15 @@ impl InputSession for MacBackground {
         stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
         synth::check_stop(stop)?;
+        self.key_transaction(combo, hold, &mut |send| send(stop))
+    }
+
+    fn key_transaction(
+        &mut self,
+        combo: &KeyCombo,
+        hold: Duration,
+        run: &mut crate::backend::takeover::KeyTransaction<'_>,
+    ) -> Result<(), TakeoverError> {
         if combo.key == Key::Escape
             && self.pending.borrow().is_some()
             && keyboard_pid() == Some(self.pid)
@@ -1039,24 +1578,59 @@ impl InputSession for MacBackground {
             }
             check_focused_element(&self.app)?;
             let (route, _, _) = self.route()?;
-            return self
-                .synth
-                .press(Route::Window(route), combo, hold, stop, &mut |_| {
-                    if keyboard_pid() != Some(self.pid) {
-                        return Err(unavailable("the menu no longer has the keyboard"));
-                    }
-                    Ok(())
-                });
+            return run(&mut |stop| {
+                self.synth
+                    .press(Route::Window(route), combo, hold, stop, &mut |_| {
+                        if keyboard_pid() != Some(self.pid) {
+                            return Err(unavailable("the menu no longer has the keyboard"));
+                        }
+                        Ok(())
+                    })
+            });
         }
-        self.run(&[], true, true, Menu::None, |delivery| {
-            self.synth.press(
-                Route::Window(delivery.route),
-                combo,
-                hold,
-                stop,
-                &mut |at| delivery.before(at),
-            )
-        })
+        let may_open = matches!(combo.key, Key::Space | Key::Up | Key::Down)
+            && self
+                .app
+                .element_attribute("AXFocusedUIElement")
+                .ok()
+                .flatten()
+                .is_some_and(|el| {
+                    matches!(
+                        text(&el.attribute("AXRole").ok().flatten()).as_deref(),
+                        Some("AXPopUpButton" | "AXMenuButton")
+                    )
+                });
+        if may_open && !hold.is_zero() {
+            return Err(unavailable(
+                "holding that key may keep a popup open; use setValue or a menu path",
+            ));
+        }
+        self.run(
+            &[],
+            true,
+            true,
+            if may_open {
+                Menu::CancelUnexpected
+            } else {
+                Menu::None
+            },
+            |delivery| {
+                let route = self.key_receiver(delivery.route)?;
+                run(&mut |stop| {
+                    self.synth
+                        .press(Route::Window(route), combo, hold, stop, &mut |at| {
+                            delivery.before(at)?;
+                            let receiver = self.key_receiver(delivery.route)?;
+                            if receiver.pid != route.pid || receiver.number != route.number {
+                                return Err(unavailable(
+                                    "the key receiver changed while sending input",
+                                ));
+                            }
+                            Ok(())
+                        })
+                })
+            },
+        )
     }
 
     fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
@@ -1072,11 +1646,22 @@ impl InputSession for MacBackground {
         if text.is_empty() {
             return Ok(());
         }
+        self.type_transaction(&mut |send| send(text))
+    }
+
+    fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Result<(), TakeoverError> {
         self.run(&[], true, true, Menu::None, |delivery| {
-            self.synth
-                .type_text(Route::Window(delivery.route), text, &mut |at| {
-                    delivery.before(at)
+            let route = self.key_receiver(delivery.route)?;
+            run(&mut |text| {
+                self.synth.type_text(Route::Window(route), text, &mut |at| {
+                    delivery.before(at)?;
+                    let receiver = self.key_receiver(delivery.route)?;
+                    if receiver.pid != route.pid || receiver.number != route.number {
+                        return Err(unavailable("the key receiver changed while sending text"));
+                    }
+                    Ok(())
                 })
+            })
         })
     }
 

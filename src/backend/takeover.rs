@@ -82,6 +82,8 @@ pub enum TakeoverErrorKind {
     FocusLost,
     /// A password manager or a system security prompt is where the click would land.
     Obstructed,
+    /// The requested pointer target is covered or not visible at the point.
+    Occluded,
     /// The point to click is not on any screen.
     Offscreen,
     /// This input has no background route; nothing was sent, so it can be sent
@@ -104,6 +106,7 @@ impl TakeoverErrorKind {
             TakeoverErrorKind::SecureField => "secure_field",
             TakeoverErrorKind::FocusLost => "focus_lost",
             TakeoverErrorKind::Obstructed => "obstructed",
+            TakeoverErrorKind::Occluded => "occluded",
             TakeoverErrorKind::Offscreen => "offscreen",
             TakeoverErrorKind::BackgroundUnavailable => "background_unavailable",
             TakeoverErrorKind::Stopped => "stopped",
@@ -197,6 +200,12 @@ pub struct DragOpts {
 /// release everything that is held and return [`TakeoverErrorKind::Stopped`].
 pub type StopCheck<'a> = dyn FnMut() -> bool + 'a;
 
+pub type KeySender<'a> = dyn FnMut(&mut StopCheck<'_>) -> Result<(), TakeoverError> + 'a;
+pub type KeyTransaction<'a> = dyn FnMut(&mut KeySender<'_>) -> Result<(), TakeoverError> + 'a;
+
+pub type TextSender<'a> = dyn FnMut(&str) -> Result<(), TakeoverError> + 'a;
+pub type TextTransaction<'a> = dyn FnMut(&mut TextSender<'_>) -> Result<(), TakeoverError> + 'a;
+
 /// Where a takeover works.
 #[derive(Clone, Copy, Debug)]
 pub enum SessionTarget<'a, E> {
@@ -224,7 +233,7 @@ pub trait InputSession: Send {
     ) -> Result<(), TakeoverError>;
 
     /// Moves the pointer without pressing anything (hover).
-    fn move_to(&mut self, x: f64, y: f64) -> Result<(), TakeoverError>;
+    fn move_to(&mut self, x: f64, y: f64, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError>;
 
     /// Presses the button at the first point, moves through the others and
     /// releases it at the last one. `path` has at least two points.
@@ -245,6 +254,7 @@ pub trait InputSession: Send {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
+        stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError>;
 
     /// Presses a key combination: all its keys down, `hold` long, then up.
@@ -255,6 +265,16 @@ pub trait InputSession: Send {
         stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError>;
 
+    /// Defers sending a key until the plan checks the prepared delivery's focus.
+    fn key_transaction(
+        &mut self,
+        combo: &KeyCombo,
+        hold: Duration,
+        run: &mut KeyTransaction<'_>,
+    ) -> Result<(), TakeoverError> {
+        run(&mut |stop| self.key(combo, hold, stop))
+    }
+
     /// Refuses text the route cannot type completely. Called with a step's whole
     /// text before its first piece is typed, so that nothing arrives in part.
     fn check_text(&mut self, _text: &str) -> Result<(), TakeoverError> {
@@ -264,6 +284,12 @@ pub trait InputSession: Send {
     /// Types `text` as keyboard events. Any Unicode text is accepted unless
     /// [`check_text`](Self::check_text) refuses it.
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError>;
+
+    /// Keeps delivery prepared while the engine checks focus between pieces
+    /// of a single type step. A piece is sent only when the callback requests it.
+    fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Result<(), TakeoverError> {
+        run(&mut |piece| self.type_text(piece))
+    }
 
     /// Leaves the target in front when the session ends instead of putting the
     /// previous app back (the `activate` step).

@@ -9,13 +9,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use super::process_names;
+use super::{process_names, wake::JavaLaunch};
 use crate::backend::x11_logic::{session_kind, SessionKind};
 use crate::backend::{
     AppInfo, BackendError, BackendResult, ErrorKind, InstalledApp, OpenRequest, Opened,
@@ -295,6 +296,155 @@ fn chromium(args: &[String]) -> bool {
         return !is_script && chromium_files(&path);
     }
     false
+}
+
+fn java_launcher(path: &str) -> bool {
+    matches!(
+        Path::new(path).file_name().and_then(OsStr::to_str),
+        Some("java" | "jconsole")
+    )
+}
+
+pub(crate) fn shares_java_launch_group(launcher: u32, candidate: &AppInfo) -> bool {
+    let (Ok(launcher), Ok(pid)) = (i32::try_from(launcher), i32::try_from(candidate.pid)) else {
+        return false;
+    };
+    if launcher <= 1 || pid <= 1 || !java_launcher(&candidate.process) {
+        return false;
+    }
+    // Detached JVMs can outlive their shell launcher but still belong to the
+    // private group assigned at spawn. Group IDs are not reused while it exists.
+    unsafe { libc::getpgid(pid) == launcher && libc::getsid(pid) == libc::getsid(0) }
+}
+
+fn java_script(path: &Path, depth: u8) -> bool {
+    if depth == 0
+        || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024)
+    {
+        return false;
+    }
+    let Ok(script) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(shebang) = script.lines().next().and_then(|s| s.strip_prefix("#!")) else {
+        return false;
+    };
+    if !shebang.split_whitespace().any(|word| {
+        matches!(
+            Path::new(word).file_name().and_then(OsStr::to_str),
+            Some("sh" | "bash" | "dash" | "ksh" | "zsh")
+        )
+    }) {
+        return false;
+    }
+
+    let mut java_variables = HashSet::new();
+    for line in script.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if !key.is_empty()
+                && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && java_launcher(value.trim_matches(['"', '\'']))
+            {
+                java_variables.insert(key);
+            }
+        }
+        let Some(args) = parse_exec(line) else {
+            continue;
+        };
+        let args = if matches!(args.first().map(String::as_str), Some("exec" | "nohup")) {
+            &args[1..]
+        } else {
+            &args
+        };
+        let Some(command) = program_index(args).and_then(|i| args.get(i)) else {
+            continue;
+        };
+        let command = command.trim_matches('\'');
+        let variable = command
+            .strip_prefix("${")
+            .and_then(|var| var.strip_suffix('}'))
+            .or_else(|| command.strip_prefix('$'));
+        if java_launcher(command) || variable.is_some_and(|var| java_variables.contains(var)) {
+            return true;
+        }
+        // Follow literal shell wrapper paths and the script-relative form used by
+        // Ghidra. Never evaluate a command substitution or execute a probe.
+        let relative = ["${SCRIPT_DIR}/", "$SCRIPT_DIR/", "${HERE}/", "$HERE/"]
+            .iter()
+            .find_map(|prefix| command.strip_prefix(prefix));
+        let target = match relative {
+            Some(relative) if !relative.contains(['$', '`']) => {
+                path.parent().map(|p| p.join(relative))
+            }
+            _ if !command.contains(['$', '`']) => resolve_program(command),
+            _ => None,
+        };
+        if let Some(target) = target.and_then(|p| p.canonicalize().ok()) {
+            if target != path && java_script(&target, depth - 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn java_app(args: &[String]) -> bool {
+    program_index(args).is_some_and(|i| {
+        let path = &args[i];
+        java_launcher(path)
+            || resolve_program(path)
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p.to_str().is_some_and(java_launcher) || java_script(&p, 4))
+    })
+}
+
+fn java_command_args(command: &mut Command, args: &[String], java: &JavaLaunch) {
+    let index = program_index(args).unwrap_or(0);
+    if index == 0 {
+        command
+            .envs(java.environment(|key| env::var_os(key)))
+            .args(&args[1..]);
+        return;
+    }
+    // `env` can clear or replace inherited values. Merge with the environment
+    // that the inner executable actually receives, not the MCP server's.
+    let overrides = java.environment(|key| {
+        let mut value = env::var_os(key);
+        let mut args = args[1..index].iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-i" | "--ignore-environment" | "-" => value = None,
+                "-u" | "--unset" if args.next().is_some_and(|name| name == key) => value = None,
+                "-u" | "--unset" => (),
+                "-C" | "--chdir" => {
+                    args.next();
+                }
+                s if s.strip_prefix("--unset=") == Some(key) => value = None,
+                s => {
+                    if let Some((name, assigned)) = s.split_once('=') {
+                        if key == name {
+                            value = Some(assigned.into());
+                        }
+                    }
+                }
+            }
+        }
+        value
+    });
+    command
+        .args(&args[1..index])
+        .args(overrides.map(|(key, value)| {
+            let mut assignment = std::ffi::OsString::from(key);
+            assignment.push("=");
+            assignment.push(value);
+            assignment
+        }))
+        .args(&args[index..]);
 }
 
 fn active_locales() -> Vec<String> {
@@ -701,10 +851,15 @@ fn launch(mut entry: Entry, item: Option<&Item<'_>>, activate: bool) -> BackendR
     let installed = app_info(&entry, 0);
     check_app(&installed)?;
     let chromium_app = chromium(&entry.exec);
+    let java = JavaLaunch::installed().filter(|_| java_app(&entry.exec));
     entry.chromium = chromium_app && entry.app.pid.is_none();
-    let existing = (chromium_app && entry.app.pid.is_some()).then_some(
-        "This Chromium or Electron app was already running. If web controls are missing, reopen it with --force-renderer-accessibility; a second launch does not change the running process.",
-    );
+    let existing = if chromium_app && entry.app.pid.is_some() {
+        Some("This Chromium or Electron app was already running. If web controls are missing, reopen it with --force-renderer-accessibility; a second launch does not change the running process.")
+    } else if java.is_some() && entry.app.pid.is_some() {
+        Some("This Java app was already running. If Swing controls are missing, quit it and reopen it with desktop_open; a second launch does not change the running process.")
+    } else {
+        None
+    };
     let focus = (activate && session_kind() == SessionKind::Wayland).then_some(
         "Wayland leaves focus to the compositor; opening the app does not guarantee it will come to the front.",
     );
@@ -712,8 +867,14 @@ fn launch(mut entry: Entry, item: Option<&Item<'_>>, activate: bool) -> BackendR
         (Some(existing), Some(focus)) => Some(format!("{existing} {focus}")),
         (existing, focus) => existing.or(focus).map(str::to_string),
     };
-    if entry.dbus && !chromium_app {
+    if entry.dbus
+        && !chromium_app
+        && java.is_none()
+        && (!crate::private::in_worker() || entry.exec.is_empty())
+    {
         // D-Bus application activation is by desktop id, not the executable's name.
+        // A private bus gives its services separate XDG roots; Exec keeps the
+        // user's configuration for the app itself.
         let path = format!("/{}", entry.app.id.replace('.', "/").replace('-', "_"));
         let conn = session_connection(Duration::from_secs(5)).map_err(|e| {
             BackendError::failed(format!(
@@ -748,17 +909,18 @@ fn launch(mut entry: Entry, item: Option<&Item<'_>>, activate: bool) -> BackendR
         });
     }
     let args = launch_argv(&entry, item)?;
-    let Some((program, args)) = args
-        .split_first()
-        .filter(|(program, _)| !program.is_empty())
-    else {
+    let Some(program) = args.first().filter(|program| !program.is_empty()) else {
         return Err(BackendError::failed(
             "the desktop entry does not have an executable Exec field",
         ));
     };
     let mut command = Command::new(program);
+    if let Some(java) = &java {
+        java_command_args(&mut command, &args, java);
+    } else {
+        command.args(&args[1..]);
+    }
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -869,7 +1031,7 @@ fn xdg_query(operation: &str, arg: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn reveal(item: &Item<'_>) -> BackendResult<()> {
+fn reveal(item: &Item<'_>) -> BackendResult<Opened> {
     const SERVICE: &str = "org.freedesktop.FileManager1";
     if item.local.is_none() {
         return Err(BackendError::unsupported(
@@ -891,7 +1053,7 @@ fn reveal(item: &Item<'_>) -> BackendResult<()> {
         .deserialize::<String>()
         .ok()
     };
-    let destination = if let Some(owner) = owner() {
+    let (destination, mut app) = if let Some(owner) = owner() {
         let pid = bus_pid(&conn, &owner).ok_or_else(|| {
             BackendError::failed("cannot identify the running desktop file manager")
         })?;
@@ -901,24 +1063,51 @@ fn reveal(item: &Item<'_>) -> BackendResult<()> {
                 "cannot identify the running desktop file manager",
             ));
         }
-        check_app(&AppInfo {
-            name: SERVICE.to_string(),
+        let app = AppInfo {
+            name: process.clone(),
             bundle_id: None,
             process,
             pid,
             aliases,
             handle: String::new(),
-        })?;
-        owner
+        };
+        check_app(&app)?;
+        (owner, app)
     } else {
         // Inspect the service that D-Bus would activate before sending ShowItems.
         let runtime = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .into_iter();
-        let name = format!("dbus-1/services/{SERVICE}.service");
-        let contents = runtime
+        let dirs: Vec<_> = runtime
             .chain(data_dirs())
+            .map(|dir| dir.join("dbus-1/services"))
+            .collect();
+        let name = format!("{SERVICE}.service");
+        let contents = dirs
+            .iter()
             .find_map(|dir| fs::read_to_string(dir.join(&name)).ok())
+            .or_else(|| {
+                // For example Dolphin advertises FileManager1 under its own service filename.
+                for dir in dirs {
+                    let Ok(files) = fs::read_dir(dir) else {
+                        continue;
+                    };
+                    let mut matches = files.flatten().filter_map(|file| {
+                        let path = file.path();
+                        if path.extension().and_then(OsStr::to_str) != Some("service") {
+                            return None;
+                        }
+                        let content = fs::read_to_string(path).ok()?;
+                        let is_provider = group(&content, "D-BUS Service")
+                            .any(|(key, value)| key == "Name" && value == SERVICE);
+                        is_provider.then_some(content)
+                    });
+                    if let Some(service) = matches.next() {
+                        return matches.next().is_none().then_some(service);
+                    }
+                }
+                None
+            })
             .ok_or_else(|| {
                 BackendError::unsupported(
                     "no desktop file manager advertises org.freedesktop.FileManager1.ShowItems",
@@ -942,15 +1131,16 @@ fn reveal(item: &Item<'_>) -> BackendResult<()> {
                     "cannot identify the file manager's D-Bus activation executable",
                 )
             })?;
-        check_app(&AppInfo {
-            name: SERVICE.to_string(),
+        let app = AppInfo {
+            name: program.to_string(),
             bundle_id: None,
             process: program.to_string(),
             pid: 0,
             aliases: args,
             handle: String::new(),
-        })?;
-        SERVICE.to_string()
+        };
+        check_app(&app)?;
+        (SERVICE.to_string(), app)
     };
     conn.call_method(
         Some(destination.as_str()),
@@ -964,7 +1154,13 @@ fn reveal(item: &Item<'_>) -> BackendResult<()> {
             "the desktop file manager could not reveal the item: {e}"
         ))
     })?;
-    Ok(())
+    if app.pid == 0 {
+        app.pid = bus_pid(&conn, SERVICE).unwrap_or(0);
+    }
+    Ok(Opened {
+        app: Some(app),
+        notice: None,
+    })
 }
 
 pub fn open(request: &OpenRequest) -> BackendResult<Opened> {
@@ -984,8 +1180,7 @@ pub fn open(request: &OpenRequest) -> BackendResult<Opened> {
         } => {
             let item = Item::new(item)?;
             if *show {
-                reveal(&item)?;
-                return Ok(Opened::default());
+                return reveal(&item);
             }
             let entry = if let Some(app) = with {
                 let mut entry =
@@ -1010,17 +1205,88 @@ pub fn open(request: &OpenRequest) -> BackendResult<Opened> {
     }
 }
 
+const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_PATHS: [&str; 2] = ["/ScreenSaver", "/org/freedesktop/ScreenSaver"];
+
+struct IdleGuard {
+    conn: Connection,
+    owner: String,
+    path: &'static str,
+    cookie: u32,
+}
+
+impl Drop for IdleGuard {
+    fn drop(&mut self) {
+        let _ = self.conn.call_method(
+            Some(self.owner.as_str()),
+            self.path,
+            Some(SCREENSAVER),
+            "UnInhibit",
+            &(self.cookie,),
+        );
+    }
+}
+
+/// Keeps the screen awake for as long as the returned value lives. Plans that
+/// end within two seconds cannot outlast an idle timeout, so they skip the calls.
+pub(super) fn hold_idle() -> Box<dyn Send> {
+    let (held, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(Duration::from_secs(2)) == Err(RecvTimeoutError::Timeout) {
+            let _guard = inhibit_idle();
+            let _ = ended.recv();
+        }
+    });
+    Box::new(held)
+}
+
+fn inhibit_idle() -> Option<IdleGuard> {
+    let conn = session_connection(Duration::from_millis(150)).ok()?;
+    // Use only an already running screensaver service for this session.
+    let owner: String = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(SCREENSAVER,),
+        )
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()?;
+    for path in SCREENSAVER_PATHS {
+        let inhibit = conn.call_method(
+            Some(owner.as_str()),
+            path,
+            Some(SCREENSAVER),
+            "Inhibit",
+            &(
+                "a11y-autopilot",
+                "An accessibility plan is operating the desktop",
+            ),
+        );
+        if let Some(cookie) = inhibit
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<u32>().ok())
+        {
+            return Some(IdleGuard {
+                conn,
+                owner,
+                path,
+                cookie,
+            });
+        }
+    }
+    None
+}
+
 pub fn screen_locked() -> Option<bool> {
     let timeout = Duration::from_millis(150);
     if let Ok(conn) = session_connection(timeout) {
-        for path in ["/ScreenSaver", "/org/freedesktop/ScreenSaver"] {
-            let active = conn.call_method(
-                Some("org.freedesktop.ScreenSaver"),
-                path,
-                Some("org.freedesktop.ScreenSaver"),
-                "GetActive",
-                &(),
-            );
+        for path in SCREENSAVER_PATHS {
+            let active =
+                conn.call_method(Some(SCREENSAVER), path, Some(SCREENSAVER), "GetActive", &());
             if let Ok(reply) = active {
                 if let Ok(locked) = reply.body().deserialize::<bool>() {
                     return Some(locked);

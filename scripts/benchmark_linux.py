@@ -311,7 +311,7 @@ def check_run(data, ep, items, missing=False):
         raise BenchError(f"{ep.label}: the run used window {data.get('window')!r}, not {ep.window!r}")
     done = len(items) - int(missing)
     if data.get("total") != len(items) or data.get("done") != done:
-        raise BenchError(f"{ep.label}: done {data.get('done')} of {data.get('total')}, expected {done} of {len(items)}")
+        raise BenchError(f"{ep.label}: done {data.get('done')} of {data.get('total')}, expected {done} of {len(items)}: {data}")
     for key in ("stopped", "notRun"):
         if key in data:
             raise BenchError(f"{ep.label}: the run reports {key}: {data[key]}")
@@ -527,6 +527,82 @@ def m_screenshot(ep, app, large):
     return ep.screenshot(app)
 
 
+def query(ep, tool, **arguments):
+    result, seconds, text = call(ep.client, tool, arguments)
+    if result.get("isError"):
+        raise BenchError(f"{ep.label}: {tool}: {text}")
+    return seconds, text
+
+
+def m_windows(ep, app, large):
+    seconds, text = query(ep, "desktop_windows")
+    if not any(row["id"] == ep.window for row in json.loads(text)["windows"]):
+        raise BenchError(f"{ep.label}: desktop_windows omitted the fixture")
+    return seconds, None
+
+
+def m_find(ep, app, large):
+    seconds, text = query(ep, "desktop_find", window=ep.window, role="checkbox", name=large_name(large))
+    if f"[ref={ep.last_ref(large)}]" not in text:
+        raise BenchError(f"{ep.label}: desktop_find did not find the last row")
+    return seconds, None
+
+
+def m_inspect(ep, app, large):
+    seconds, text = query(ep, "desktop_inspect", ref=ep.last_ref(large))
+    if json.loads(text).get("name") != large_name(large):
+        raise BenchError(f"{ep.label}: desktop_inspect did not read the last row")
+    return seconds, None
+
+
+def m_start(ep, app, large):
+    cold = Endpoint(ep.label, ep.path)
+    started = time.perf_counter()
+    try:
+        cold.connect()
+        return time.perf_counter() - started, None
+    finally:
+        cold.close()
+
+
+NOTES = {"role": "textfield", "name": "Notes"}
+
+
+def m_text(ep, app, op, expected_text, **arguments):
+    step = {"op": op, **arguments}
+    expected = {"target": NOTES, "equals": expected_text}
+    seconds, ms = ep.run(app, [{"id": op, "steps": [step], "expect": expected}], {"notes": expected_text})
+    ep.run(app, [{"id": "clear", "steps": [{"op": "setValue", "target": NOTES, "value": ""}]}], {})
+    return seconds, ms
+
+
+def m_set_value(ep, app, large):
+    return m_text(ep, app, "setValue", "Benchmark", target=NOTES, value="Benchmark")
+
+
+def m_insert_text(ep, app, large):
+    return m_text(ep, app, "insertText", "Benchmark", target=NOTES, text="Benchmark")
+
+
+def m_type(ep, app, large):
+    ep.run(app, [{"id": "focus", "steps": [{"op": "focus", "target": NOTES}]}], {})
+    text = "Ab3Def012 " * 9 + "Ab3Def012."
+    return m_text(ep, app, "type", text, text=text, takeover=True)
+
+
+def m_takeover_move(ep, app, large):
+    return ep.run(app, [{"id": "move", "steps": [
+        {"op": "move", "target": {"role": "checkbox", "name": "Item 1"}, "takeover": True},
+    ]}], {})
+
+
+def m_takeover_click(ep, app, large):
+    target = {"role": "checkbox", "name": "Item 1"}
+    item = {"id": "click", "steps": [{"op": "click", "target": target, "takeover": True}],
+            "expect": {"target": target, "state": "checked"}}
+    return ep.run(app, [item], {"checked": [1]})
+
+
 # (key, description, phase, measure); the report lists them in this order.
 MEASUREMENTS = [
     ("odd-20", "20 checkboxes: press the 10 odd ones by role+name, one desktop_run", "small", m_odd),
@@ -540,13 +616,31 @@ MEASUREMENTS = [
     ("run-20-names", "press twenty distinct checkboxes by role+name in one desktop_run", "large", m_run_20_names),
     ("expect-only", "check that the last row is enabled by role+name without an action", "large", m_expect_only),
     ("not-found", "look up a missing checkbox by role+name without changing the app", "large", m_not_found),
-    ("screenshot", "desktop_screenshot: complete PNG response (small window)", "small", m_screenshot),
+    ("windows", "desktop_windows: fixture and other windows", "large", m_windows),
+    ("find", "desktop_find: search for the last row", "large", m_find),
+    ("inspect", "desktop_inspect: inspect the last row", "large", m_inspect),
+    ("startup", "start the MCP process and initialize the connection", "small", m_start),
+    ("set-value", "set the Notes field and check its value", "small", m_set_value),
+    ("insert-text", "insert into Notes and check its value", "small", m_insert_text),
+    ("screenshot", "desktop_screenshot: complete PNG response (small window)", "capture", m_screenshot),
+    ("takeover-move", "start and finish takeover with one pointer move", "input", m_takeover_move),
+    ("takeover-click", "start and finish takeover with one mouse click and check its effect", "input", m_takeover_click),
+    ("type-100", "start and finish takeover with 100 ASCII characters and verify the field", "input", m_type),
 ]
+
+
+def enabled(measurement, args):
+    key, _, phase, _ = measurement
+    return (
+        (args.phase is None or args.phase == phase)
+        and (args.takeover or phase != "input")
+        and not (args.skip_screenshot and key == "screenshot")
+    )
 
 
 def run_phase(phase, rows, args, endpoints):
     """One fixture copy for all warm-up and measured rounds of `phase`."""
-    plan = [m for m in MEASUREMENTS if m[2] == phase and not (args.skip_screenshot and m[0] == "screenshot")]
+    plan = [m for m in MEASUREMENTS if m[2] == phase and enabled(m, args)]
     app = App(rows)
     try:
         # A fixture window left over from elsewhere would make the window ambiguous.
@@ -593,14 +687,15 @@ def report(base, cand, args):
     rows = []
     log("")
     log(f"rounds: {args.rounds}  large list: {args.large} rows")
-    for phase in ("small", "large"):
+    for phase in base.nodes:
         log(f"nodes in {phase} tree: baseline {base.nodes[phase]}, candidate {cand.nodes[phase]}")
     log("client time = MCP request round trip in ms; speedup = baseline / candidate")
     log(f"{'measurement':<16} {'base med':>9} {'base mean':>9} {'base min':>9} "
         f"{'cand med':>9} {'cand mean':>9} {'cand min':>9} {'x median':>9}")
-    for key, description, _, _ in MEASUREMENTS:
-        if args.skip_screenshot and key == "screenshot":
+    for measurement in MEASUREMENTS:
+        if not enabled(measurement, args):
             continue
+        key, description, _, _ = measurement
         b, c = summarize(base.client_s[key]), summarize(cand.client_s[key])
         row = {
             "measurement": key,
@@ -671,13 +766,19 @@ def main():
     parser.add_argument("--large", type=large_count, default=600, help="rows in the scrolled list (default 600)")
     parser.add_argument("--warmup", type=int, default=1, help="unrecorded rounds first (default 1)")
     parser.add_argument("--skip-screenshot", action="store_true", help="skip PNG capture and validation")
+    parser.add_argument("--takeover", action="store_true", help="include synthetic input; only on an isolated desktop")
+    parser.add_argument("--phase", choices=("small", "large", "capture", "input"), help="measure only one phase")
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON")
     args = parser.parse_args()
     if args.rounds < 1 or args.warmup < 0:
         parser.error("--rounds must be at least 1 and --warmup at least 0")
     if platform.system() != "Linux":
         parser.error("this benchmark needs Linux (GTK3 fixture and AT-SPI)")
-    if not args.skip_screenshot and GdkPixbuf is None:
+    if args.phase == "input" and not args.takeover:
+        parser.error("--phase input requires --takeover and an isolated desktop")
+    if args.phase == "capture" and args.skip_screenshot:
+        parser.error("--phase capture conflicts with --skip-screenshot")
+    if any(enabled(m, args) and m[0] == "screenshot" for m in MEASUREMENTS) and GdkPixbuf is None:
         parser.error("PNG decoding needs python-gobject with GdkPixbuf 2.0 (run this script with the system python3)")
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # still run the cleanup below
@@ -686,8 +787,8 @@ def main():
     try:
         for ep in endpoints:
             ep.connect()
-        run_phase("small", 0, args, endpoints)
-        run_phase("large", args.large, args, endpoints)
+        for phase in dict.fromkeys(m[2] for m in MEASUREMENTS if enabled(m, args)):
+            run_phase(phase, args.large if phase == "large" else 0, args, endpoints)
         report(base, cand, args)
     except Exception as e:  # noqa: BLE001 - every failure must end the run with a non-zero status
         print(f"FAIL: {type(e).__name__}: {e}", file=sys.stderr)

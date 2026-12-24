@@ -35,6 +35,8 @@ if [[ ${A11Y_ISOLATED_PORTALS:-0} == 1 ]]; then
     export XDG_CONFIG_HOME="$runtime/config" XDG_DATA_HOME="$runtime/data"
     export XDG_STATE_HOME="$runtime/state" XDG_CACHE_HOME="$runtime/cache"
     mkdir -p -- "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+    # Do not inherit KWin's system input method in seat-delivery tests.
+    printf '[Wayland]\nInputMethod=\n' >"$XDG_CONFIG_HOME/kwinrc"
 fi
 session_pid=
 session_done=0
@@ -75,6 +77,10 @@ chmod 700 -- "$runtime" || exit 1
 run_desktop() {
     if [[ ${A11Y_ISOLATED_PORTALS:-0} == 1 ]]; then
         local entry="$XDG_RUNTIME_DIR/start" pipewire_pid
+        local input_method=()
+        if [[ -n ${A11Y_ISOLATED_INPUT_METHOD:-} ]]; then
+            input_method=(--inputmethod "$A11Y_ISOLATED_INPUT_METHOD")
+        fi
         {
             printf '#!/usr/bin/env bash\n'
             printf 'export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland\n'
@@ -89,6 +95,7 @@ run_desktop() {
         trap "kill $pipewire_pid 2>/dev/null || :; wait $pipewire_pid 2>/dev/null || :" EXIT
         kwin_wayland --virtual --width 1920 --height 1080 --no-lockscreen --socket wlb \
             --xwayland --scale "${A11Y_ISOLATED_SCALE:-1}" \
+            "${input_method[@]}" \
             --output-count "${A11Y_ISOLATED_OUTPUTS:-1}" --exit-with-session "$entry" \
             5>&1 >"$XDG_RUNTIME_DIR/kwin.log" 2>&1 || {
                 cat -- "$XDG_RUNTIME_DIR/kwin.log" >&3

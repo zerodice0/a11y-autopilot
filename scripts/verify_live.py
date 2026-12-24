@@ -6,11 +6,18 @@ Scenarios (all run a whole plan with one desktop_run call):
   calculator   macOS only. Opens Calculator in the background and runs ten
                multiplications (a = i*137, b = i+3, i = 1..10), pressing one
                button per digit and checking the display after each.
+  calculator-background
+               macOS only, opt-in. Sends ten expressions to Calculator in one
+               batch while the owned front app is stopped, checking every result.
   checkboxes   Builds and starts a test app with 20 checkboxes (AppKit on macOS,
                GTK3 on Linux), turns on the odd ones and checks each, then
                compares the app's own state file with what was requested.
   extras       Same test app: setValue / insertText / focus on a text field,
                refusal of a password field, observe diff and a screenshot.
+  mac-parity   macOS only. Verifies popup selection, numeric and date values,
+               long text, stale/disabled controls, and menu shortcuts.
+  mac-release  macOS only. Kills its own server mid-hold and checks that the
+               fixture receives the pending key and mouse releases.
   guard        macOS only, not part of the default run. Checks the user input
                guard with synthetic key presses: input in another app does not
                stop a run, input in the target app does (user_intervened), Esc
@@ -62,7 +69,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
-from mcp_client import McpClient  # noqa: E402
+from mcp_client import McpClient, McpError  # noqa: E402
 
 IS_MAC = platform.system() == "Darwin"
 FIXTURE_TITLE = "AX Checkbox Fixture"
@@ -164,9 +171,24 @@ def kill(pid):
         pass
 
 
-def pids_named(pattern):
-    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split()
-    return [int(p) for p in out]
+def banner_children(server_pid):
+    out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+    children = []
+    for row in out.splitlines():
+        pid, parent, command = row.strip().split(maxsplit=2)
+        if int(parent) == server_pid and command.endswith(" banner --worker"):
+            children.append(int(pid))
+    return children
+
+
+def running_processes(pids):
+    if not pids:
+        return []
+    out = subprocess.run(
+        ["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))],
+        capture_output=True, text=True,
+    )
+    return [int(pid) for pid, state in map(str.split, out.stdout.splitlines()) if not state.startswith("Z")]
 
 
 def build_screen_probe():
@@ -198,7 +220,7 @@ def banner_windows():
     """The takeover banner windows on screen: a list, or None where they cannot be listed.
 
     macOS: windows of the server's banner process at the screen saver level.
-    Linux: X windows named like the banner (needs xdotool)."""
+    Linux: visible X windows named like the banner (needs xdotool)."""
     if IS_MAC:
         rows = []
         for line in screen_probe("windows", "a11y-autopilot").splitlines():
@@ -207,7 +229,10 @@ def banner_windows():
                 rows.append(row)
         return rows
     if shutil.which("xdotool"):
-        out = subprocess.run(["xdotool", "search", "--name", "a11y-autopilot takeover banner"], capture_output=True, text=True)
+        out = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "^a11y-autopilot takeover banner$"],
+            capture_output=True, text=True,
+        )
         return out.stdout.split()
     return None
 
@@ -278,6 +303,73 @@ def scenario_calculator(client, report):
         kill(pid)
 
 
+def scenario_calculator_background(client, report):
+    """An unresponsive front app must not prevent input to a checked receiver."""
+    running = subprocess.run(["pgrep", "-x", "Calculator"], stdout=subprocess.DEVNULL)
+    if running.returncode != 1:
+        raise RuntimeError("Calculator is already running; nothing was sent")
+    probe = build_screen_probe()
+    with Fixture(client) as fx:
+        subprocess.run(["open", "-g", "-a", "Calculator"], check=True)
+        calc = find_window(client, lambda row: row["appId"] == "com.apple.calculator")
+        try:
+            bundle = os.path.join(ROOT, "target", "fixtures", "AXCheckboxFixture.app")
+            subprocess.run(["open", "-a", bundle], check=True)
+            deadline = time.monotonic() + 3
+            while int(screen_probe("front-pid")) != fx.pid:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("the owned fixture did not become frontmost")
+                time.sleep(0.025)
+            notes = {"role": "textfield", "name": "Notes"}
+            focused, _, error = run_plan(client, fx.window, [
+                {"id": "focus", "steps": [{"op": "focus", "target": notes}],
+                 "expect": {"target": notes, "state": "focused"}},
+            ])
+            if error or focused.get("done") != 1:
+                raise RuntimeError("the owned foreground fixture did not focus its text field")
+            before = fx.state()
+            # Start from zero without sending input to the front app.
+            tree = list(parse_tree(observe(client, calc["id"])))
+            keypad = [name for _, role, name, _, _ in tree if role == "button" and name]
+            clear = keypad[keypad.index("7") - 3]
+            run_plan(client, calc["id"], [{"id": "clear", "steps": [
+                {"op": "press", "target": {"role": "button", "name": clear}},
+            ]}])
+            pairs = [(i * 137, i + 3) for i in range(1, 11)]
+            expected = [f"{left * right:,}" for left, right in pairs]
+            text = "".join(f"{left}*{right}\n" for left, right in pairs)
+            with subprocess.Popen([probe, "watch-calculator", str(calc["pid"]), *expected],
+                                  text=True, stdout=subprocess.PIPE) as watcher:
+                try:
+                    if watcher.stdout.readline().strip() != "ready":
+                        raise RuntimeError("the calculator display was not ready")
+                    os.kill(fx.pid, signal.SIGSTOP)
+                    try:
+                        data, seconds, is_error = run_plan(client, calc["id"], [
+                            {"id": "type", "steps": [{"op": "type", "text": text, "background": True}]},
+                        ])
+                        still_front = int(screen_probe("front-pid")) == fx.pid
+                    finally:
+                        os.kill(fx.pid, signal.SIGCONT)
+                    out, _ = watcher.communicate(timeout=7)
+                    observed = out.splitlines()
+                finally:
+                    if watcher.poll() is None:
+                        watcher.kill()
+                        watcher.wait()
+            unchanged, _, error = run_plan(client, fx.window, [
+                {"id": "unchanged", "expect": {"target": notes, "equals": before["notes"]}},
+            ])
+            front_untouched = still_front and not error and unchanged.get("done") == 1
+            ok = not is_error and data.get("done") == 1 and observed == expected and front_untouched
+            report.results.append({"name": "calculator-background", "ok": ok, "result": data,
+                                   "observed": observed, "expected": expected,
+                                   "front_untouched": front_untouched, "client_ms": seconds * 1000})
+            log(f"  calculator-background: {len(observed)}/10 results, front untouched={front_untouched}: {data}")
+        finally:
+            kill(calc["pid"])
+
+
 def build_macos_fixture():
     bundle = os.path.join(ROOT, "target", "fixtures", "AXCheckboxFixture.app")
     exe_dir = os.path.join(bundle, "Contents", "MacOS")
@@ -309,7 +401,9 @@ class Fixture:
 
     def __init__(self, client):
         self.client = client
-        self.state_path = os.path.join(tempfile.mkdtemp(prefix="dax-fixture-"), "state.json")
+        base = os.path.join(ROOT, "target")
+        os.makedirs(base, exist_ok=True)
+        self.state_path = os.path.join(tempfile.mkdtemp(prefix="dax-fixture-", dir=base), "state.json")
         self.proc = None
         self.window = None
         self.pid = None
@@ -323,7 +417,7 @@ class Fixture:
             python = os.environ.get("FIXTURE_PYTHON", "/usr/bin/python3")
             self.proc = subprocess.Popen([python, script, self.state_path], stderr=subprocess.PIPE, text=True)
         try:
-            row = find_window(self.client, lambda r: r["title"] == FIXTURE_TITLE)
+            row = find_window(self.client, lambda r: r["title"] == FIXTURE_TITLE and self.owns(r["pid"]))
         except RuntimeError:
             if self.proc and self.proc.poll() is not None:
                 raise RuntimeError(f"fixture exited early: {self.proc.stderr.read()}")
@@ -331,6 +425,13 @@ class Fixture:
         self.window = row["id"]
         self.pid = self.proc.pid if self.proc else row["pid"]
         return self
+
+    def owns(self, pid):
+        """Another test may show a window with the same title."""
+        if self.proc:
+            return pid == self.proc.pid
+        command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return self.state_path in command
 
     def state(self):
         with open(self.state_path, encoding="utf-8") as f:
@@ -468,6 +569,211 @@ def scenario_extras(client, report):
     report.results.append({"name": "extras", "ok": ok, "problems": problems})
 
 
+def scenario_mac_parity(client, report):
+    problems = []
+
+    def check(condition, message):
+        if not condition:
+            problems.append(message)
+
+    def target(name):
+        return {"name": name}
+
+    def step(op, name, **params):
+        return {"op": op, "target": target(name), **params}
+
+    with Fixture(client) as fx:
+        window = fx.window
+        before = list(parse_tree(observe(client, window)))
+        rebuilt = next(ref for _, _, name, ref, _ in before if name == "Rebuilt Button")
+        names = {name for _, role, name, _, _ in before if role == "button" and name}
+        check({"close", "minimize"} <= names, f"title bar buttons have names: {sorted(names)}")
+        long_text = "한🍎é" * 140 + " end"
+        items = [
+            {"id": "popup", "steps": [step("setValue", "Fixture Choice", value="Choice Two")]},
+            {"id": "popup-no-match", "steps": [step("setValue", "Fixture Choice", value="Not an option")]},
+            {"id": "slider", "steps": [step("setValue", "Fixture Slider", value="7.5")]},
+            {"id": "slider-bound", "steps": [step("setValue", "Fixture Slider", value="19")]},
+            {"id": "stepper-read-only", "steps": [step("setValue", "Fixture Stepper", value="6")]},
+            {"id": "stepper-increment", "steps": [step("perform", "Fixture Stepper", action="AXIncrement")]},
+            {"id": "date", "steps": [step("setValue", "Fixture Date", value="2025-01-05T10:30:00+09:00")]},
+            {"id": "long", "steps": [step("setValue", "Notes", value=long_text)]},
+            {"id": "disabled", "steps": [step("press", "Disabled Control")]},
+            {"id": "covered", "steps": [step("press", "Covered Control")]},
+            {"id": "rebuild", "steps": [
+                step("press", "Rebuild Control"),
+                {"op": "press", "target": {"ref": rebuilt}},
+            ]},
+        ]
+        data, seconds, is_error = run_plan(client, window, items, settleMs=300)
+        failures = {f["id"]: f for f in data.get("failures", [])}
+        log(f"  parity operations: {data.get('done')}/{len(items)}, {seconds:.3f}s, {failures}")
+        check(not is_error, f"plan did not finish: {data}")
+        for name in ("popup", "slider", "stepper-increment", "date", "long"):
+            check(name not in failures, f"{name}: {failures.get(name)}")
+        check("Choice One" in failures.get("popup-no-match", {}).get("detail", ""), "popup failure lists choices")
+        check("range bound 10" in failures.get("slider-bound", {}).get("detail", ""), "out-of-range slider reports range")
+        check(failures.get("disabled", {}).get("reason") == "disabled", "disabled control not pressed")
+        check("covers this control" in failures.get("covered", {}).get("detail", ""), "a control covered by a sibling was not pressed")
+        check(failures.get("rebuild", {}).get("reason") == "stale_ref", "stale references do not press a replacement")
+        check("only currently observed" in failures.get("rebuild", {}).get("detail", ""), "refusal provides a new ref")
+        check("AXIncrement or AXDecrement" in failures.get("stepper-read-only", {}).get("detail", ""), "stepper reports its advertised alternatives")
+        state = fx.wait_state(lambda s: s["notes"] == long_text)
+        check(state["popup"] == "Choice Two" and state["stepper"] == 5, f"fixture popup/stepper state: {state['popup']}, {state['stepper']}")
+        check(state["date"] == 1736040600, f"fixture date held {state['date']}")
+        check(state["resetPresses"] == 0, "refused presses did not call the app's action")
+        notes = next(ref for _, _, name, ref, _ in before if name == "Notes")
+        item, _, failed = client.call_json("desktop_inspect", {"ref": notes})
+        check(not failed and item.get("value") == long_text, "desktop_inspect returned the entire UTF-8 text")
+        menu, _, failed = client.call_json("desktop_menu", {"window": window, "path": ["Fixture"]})
+        check(not failed and any(item.get("shortcut") == "⌘Y" and item["enabled"] for item in menu.get("items", [])),
+              f"validated menu with shortcut: {menu}")
+        swift_controls = [(role, name, ref, value) for _, role, name, ref, value in before
+                          if role == "popupbutton" and name == "Swift Choice"]
+        if swift_controls:
+            _, _, ref, _ = swift_controls[0]
+            swift, _, _ = run_plan(client, window, [{"id": "swift", "steps": [
+                {"op": "setValue", "target": {"ref": ref}, "value": "Swift Two"},
+            ]}])
+            check(swift.get("done") == 1, f"SwiftUI picker {swift_controls}: {swift}")
+        else:
+            check(False, "SwiftUI picker did not expose an accessibility control")
+
+        sheet, _, _ = run_plan(client, window, [
+            {"id": "open-sheet", "steps": [step("press", "Open Sheet")],
+             "expect": {"target": target("Sheet Field"), "state": "exists"}},
+            {"id": "blocked", "steps": [step("press", "Reset")]},
+            {"id": "sheet-type", "steps": [{"op": "type", "text": "panel text", "background": True}],
+             "expect": {"target": target("Sheet Field"), "equals": "panel text"}},
+            {"id": "close-sheet", "steps": [step("press", "Close Sheet")]},
+        ], settleMs=800)
+        log(f"  sheet actions: {sheet}")
+        check(any(f["id"] == "blocked" and "sheet" in f.get("detail", "") for f in sheet.get("failures", [])),
+              "sheet blocks presses on its parent")
+        check(not any(f["id"] == "sheet-type" for f in sheet.get("failures", [])), "typing reaches the sheet field")
+        if not report.skip_screenshot:
+            row = find_window(client, lambda r: r["id"] == window)
+            shot, _ = client.call("desktop_screenshot", {"window": window})
+            status = next(c["text"] for c in shot["content"] if c["type"] == "text")
+            frame, width, height = re.search(r"frame (f\d+) · (\d+)x(\d+) px", status).groups()
+
+            def point(name, dx, dy):
+                ref = next(r for _, _, n, r, _ in before if n == name)
+                item, _, failed = client.call_json("desktop_inspect", {"ref": ref})
+                if failed:
+                    raise RuntimeError(f"missing {name} frame: {item}")
+                bounds = item["frame"]
+                x = bounds["x"] + dx(bounds["width"])
+                y = bounds["y"] + dy(bounds["height"])
+                return {"frame": frame, "x": (x - row["x"]) * int(width) / row["width"],
+                        "y": (y - row["y"]) * int(height) / row["height"]}
+
+            editor_start = point("Fixture Editor", lambda _: 8, lambda _: 10)
+            editor_end = point("Fixture Editor", lambda _: 60, lambda _: 10)
+            slider_start = point("Fixture Slider", lambda w: w - 10, lambda h: h / 2)
+            slider_end = point("Fixture Slider", lambda w: w / 2, lambda h: h / 2)
+            drags, _, _ = run_plan(client, window, [
+                {"id": "editor-drag", "steps": [{"op": "drag", "path": [editor_start, editor_end], "background": True}]},
+                {"id": "slider-drag", "steps": [{"op": "drag", "path": [slider_start, slider_end], "background": True}]},
+            ])
+            log(f"  background drags: {drags}")
+            check(drags.get("done") == 2, "native text and slider drags are delivered")
+            state = fx.wait_state(lambda s: s["selectionLength"] > 0 and s["slider"] < 10)
+            check(state["selectionLength"] > 0 and state["slider"] < 10,
+                  f"fixture observes range selection and slider change: {state['selectionLength']}, {state['slider']}")
+        minimize, _, _ = run_plan(client, window, [
+            {"id": "minimize", "steps": [step("press", "Minimize Fixture")]},
+        ])
+        check(minimize.get("done") == 1, f"minimize action delivered: {minimize}")
+        minimized = observe(client, window)
+        menu, _, menu_failed = client.call_json("desktop_menu", {"window": window})
+        check("(minimized)" in minimized and "Notes" in minimized, "the same minimized window stays readable")
+        check(menu_failed and "minimized" in menu.get("message", ""), f"minimized menu is not operated: {menu}")
+
+
+    log(f"[{'PASS' if not problems else 'FAIL'}] mac-parity")
+    for problem in problems:
+        log(f"  - {problem}")
+    report.results.append({"name": "mac-parity", "ok": not problems, "problems": problems})
+
+
+def scenario_mac_release(client, report):
+    problems = []
+    name = {"role": "slider", "name": "Release Test Pad"}
+    mouse_repeats = int(os.environ.get("A11Y_MAC_RELEASE_REPEATS", "1"))
+    if not 1 <= mouse_repeats <= 20:
+        raise ValueError("A11Y_MAC_RELEASE_REPEATS must be between 1 and 20")
+    build_screen_probe()
+    cases = [
+        ("mouse", {"op": "click", "target": name, "background": True, "holdMs": 5000}, "click", "mouse-up 0", mouse_repeats),
+        ("key", {"op": "key", "key": "space", "background": True, "holdMs": 5000}, "key-down", "key-up 49", 1),
+    ]
+    for device, step, down, released, repeats in cases:
+        passes = 0
+        with Fixture(client) as fx:
+            for iteration in range(1, repeats + 1):
+                case = f"{device} {iteration}/{repeats}"
+                if device == "mouse" and screen_probe("left-button").strip() != "0 0":
+                    problems.append(f"{case}: button already down; stopping before sending input")
+                    break
+                child = McpClient(binary=client.proc.args[0], stderr=sys.stderr)
+                try:
+                    child.initialize()
+                    rows, _, failed = child.call_json("desktop_windows", {
+                        "app": FIXTURE_BUNDLE_ID, "title": FIXTURE_TITLE,
+                    })
+                    row = next((r for r in rows.get("windows", []) if r["pid"] == fx.pid), None)
+                    if failed or row is None:
+                        problems.append(f"{case}: the exact release fixture window is unavailable: {rows}")
+                        continue
+                    window = row["id"]
+                    if device == "key":
+                        data, _, failed = run_plan(child, window, [{"id": "focus", "steps": [
+                            {"op": "click", "target": name, "background": True},
+                        ]}])
+                        if failed or data.get("done") != 1:
+                            problems.append(f"{case}: could not focus the release pad: {data}")
+                            continue
+                    before = fx.wait_state(lambda _: True)
+                    request = child.send_request("tools/call", {"name": "desktop_run", "arguments": {
+                        "window": window, "items": [{"id": device, "steps": [step]}],
+                    }})
+                    held = lambda s: s["releasePadDowns"] > before["releasePadDowns"] and s["event"].startswith(down)
+                    state = fx.wait_state(held, timeout=3)
+                    if not state or not held(state):
+                        try:
+                            response = child.wait_response(request, timeout=3)
+                        except McpError as error:
+                            response = str(error)
+                        problems.append(f"{case}: no held input before SIGKILL: fixture={state}, response={response}")
+                        continue
+                    quartz_held = state["releasePadButtons"]
+                    child.proc.kill()
+                    child.proc.wait(timeout=5)
+                    started = time.monotonic()
+                    observed = lambda s: s["releasePadUps"] > before["releasePadUps"] and s["release"] == released
+                    state = fx.wait_state(observed, timeout=3)
+                    elapsed = 1000 * (time.monotonic() - started)
+                    if device == "mouse":
+                        quartz_after = list(map(int, screen_probe("left-button").split()))
+                        local_up = state and state["localMouseUps"] > before["localMouseUps"]
+                        log(f"  {case}: CG combined/HID {quartz_held} -> {quartz_after}; AppKit monitor up: {bool(local_up)}")
+                        if any(quartz_held) or any(quartz_after):
+                            problems.append(f"{case}: physical or combined button state changed unexpectedly")
+                            break
+                    if state and observed(state):
+                        passes += 1
+                        log(f"  {case}: fixture observed {released} {elapsed:.0f} ms after the server died")
+                    else:
+                        problems.append(f"{case}: fixture did not see {released} after server death: {state}")
+                finally:
+                    child.close()
+        log(f"  {device}: {passes}/{repeats} observed releases")
+    for problem in problems:
+        log(f"  - {problem}")
+    report.results.append({"name": "mac-release", "ok": not problems, "problems": problems})
+
+
 def build_post_key():
     exe = os.path.join(ROOT, "target", "fixtures", "post_key")
     source = os.path.join(ROOT, "tests", "fixtures", "post_key.swift")
@@ -562,6 +868,34 @@ def scenario_guard(client, report):
     report.results.append({"name": "guard", "ok": ok, "problems": problems})
 
 
+def verify_banner_shutdown(binary, fixture_pid, check):
+    for forced in (False, True):
+        label = "SIGKILL" if forced else "normal shutdown"
+        client = McpClient(binary=binary, stderr=sys.stderr)
+        try:
+            client.initialize()
+            window = find_window(client, lambda row: row["pid"] == fixture_pid)["id"]
+            data, _, failed = run_plan(client, window, [
+                {"id": "warm", "steps": [{"op": "wait", "ms": 1}]},
+            ])
+            check(not failed and data["done"] == 1, f"{label}: the prewarming plan completed: {data}")
+            workers = banner_children(client.proc.pid)
+            check(bool(workers), f"{label}: the server started a banner worker")
+            check(not banner_windows(), f"{label}: the idle worker did not show a banner")
+            if forced:
+                client.proc.kill()
+        finally:
+            client.close()
+        expected = -signal.SIGKILL if forced else 0
+        check(client.proc.returncode == expected, f"{label}: server exit code {client.proc.returncode}")
+        deadline = time.monotonic() + 3
+        remaining = running_processes(workers)
+        while remaining and time.monotonic() < deadline:
+            time.sleep(0.05)
+            remaining = running_processes(remaining)
+        check(not remaining, f"{label}: banner workers still running: {remaining}")
+
+
 def scenario_takeover(client, report):
     """Takeover: click, key and type, the banner, and everything given back afterwards."""
     problems = []
@@ -578,6 +912,7 @@ def scenario_takeover(client, report):
     try:
         with Fixture(client) as fx:
             window = fx.window
+            password_before = fx.wait_state(lambda _: True)["passwordLength"]
 
             # 1. A synthetic step without "takeover": true is an invalid plan; nothing runs, not even the other step.
             data, _, is_error = client.call_json(
@@ -679,7 +1014,6 @@ def scenario_takeover(client, report):
 
             # 3. Afterwards: no banner, the app in front and the pointer are back.
             time.sleep(0.4)
-            check(not pids_named("a11y-autopilot banner"), "no banner process is left")
             check(not banner_windows(), "no banner window is left")
             if IS_MAC:
                 check(frontmost_app() == front_before, f"the app that was in front is back: {frontmost_app()} != {front_before}")
@@ -703,9 +1037,12 @@ def scenario_takeover(client, report):
             check(reasons.get("pw-type") in refusals, f"typing into a password field is refused: {data}")
             check(reasons.get("pw-key") in refusals, f"a key in a password field is refused: {data}")
             check("pw-click" not in reasons, f"a click on the password field is allowed: {data}")
-            check(fx.state()["passwordLength"] == 7, "the password field was not modified")
+            password_after = fx.state()["passwordLength"]
+            check(password_after == password_before,
+                  f"the password field was not modified: {password_before} -> {password_after} characters")
             time.sleep(0.4)
-            check(not pids_named("a11y-autopilot banner"), "no banner process is left after the refusals")
+            check(not banner_windows(), "no banner window is left after the refusals")
+            verify_banner_shutdown(client.proc.args[0], fx.pid, check)
     finally:
         give_back_front(original_front)
 
@@ -714,6 +1051,85 @@ def scenario_takeover(client, report):
     for p in problems:
         log(f"    - {p}")
     report.results.append({"name": "takeover", "ok": ok, "problems": problems})
+
+
+def scenario_mac_occlusion(client, report):
+    """Floating windows block input only when they actually receive it."""
+    import plistlib
+
+    with Fixture(client) as fx:
+        ref = next(r for _, _, n, r, _ in parse_tree(observe(client, fx.window)) if n == "Item 1")
+        info, _, is_error = client.call_json("desktop_inspect", {"ref": ref})
+        if is_error:
+            raise RuntimeError(f"cannot read the target's frame: {info}")
+        rect = info["frame"]
+        x, y = rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2
+        bundle = os.path.join(os.path.dirname(fx.state_path), "AXOccluder.app", "Contents")
+        exe = os.path.join(bundle, "MacOS", "AXOccluder")
+        os.makedirs(os.path.dirname(exe))
+        shutil.copy2(os.path.join(build_macos_fixture(), "Contents", "MacOS", "AXCheckboxFixture"), exe)
+        with open(os.path.join(bundle, "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "dev.a11y-autopilot.occluder",
+                           "CFBundleName": "AXOccluder", "CFBundleExecutable": "AXOccluder",
+                           "CFBundlePackageType": "APPL"}, f)
+        events = os.path.join(os.path.dirname(fx.state_path), "occluder-events")
+        cursor = cursor_position()
+        front = frontmost_app()
+        first = {"role": "checkbox", "name": "Item 1"}
+        second = {"role": "checkbox", "name": "Item 2"}
+        click = {"op": "click", "target": first, "takeover": True}
+        for mode in ("--cover", "--cover-clear", "--cover-passthrough"):
+            with subprocess.Popen([exe, mode, str(x), str(y), events]) as blocker:
+                try:
+                    deadline = time.monotonic() + 4
+                    while True:
+                        windows = [dict(part.split("=") for part in row.split())
+                                   for row in screen_probe("windows", "AXOccluder").splitlines()]
+                        if any(int(w["pid"]) == blocker.pid and w["onscreen"] == "1"
+                               and int(w["layer"]) > 0
+                               and float(w["x"]) <= x < float(w["x"]) + float(w["w"])
+                               and float(w["y"]) <= y < float(w["y"]) + float(w["h"])
+                               for w in windows):
+                            break
+                        if time.monotonic() >= deadline or blocker.poll() is not None:
+                            raise RuntimeError(f"{mode}: the owned floating window was not shown: {windows}")
+                        time.sleep(0.04)
+                    before = fx.state()["checked"]
+                    if mode == "--cover":
+                        steps = [
+                            click,
+                            {"op": "move", "target": first, "takeover": True},
+                            {"op": "scroll", "target": first, "dy": 50, "takeover": True},
+                            {"op": "drag", "from": first, "to": second, "takeover": True},
+                        ]
+                        items = [{"id": step["op"], "steps": [step]} for step in steps]
+                        result, seconds, is_error = run_plan(client, fx.window, items)
+                        failures = result.get("failures", [])
+                        correct = not is_error and result.get("done") == 0 and len(failures) == len(steps)
+                        correct &= all(f["reason"] == "occluded" and "AXOccluder" in f.get("detail", "")
+                                       for f in failures)
+                        correct &= fx.state()["checked"] == before
+                    else:
+                        expected = before + [1] if 1 not in before else [box for box in before if box != 1]
+                        state = "checked" if 1 in expected else "unchecked"
+                        result, seconds, is_error = run_plan(client, fx.window, [
+                            {"id": "click", "steps": [click], "expect": {"target": first, "state": state}},
+                        ], settleMs=1000)
+                        correct = not is_error and result.get("done") == 1 and not result.get("failures")
+                        correct &= fx.wait_state(lambda s: s["checked"] == expected)["checked"] == expected
+                    correct &= not os.path.exists(events)
+                    correct &= cursor_position() == cursor and frontmost_app() == front
+                    report.results.append({"name": f"mac-occlusion {mode}", "ok": correct,
+                                           "result": result, "client_ms": seconds * 1000})
+                    log(f"  {mode}: {result}")
+                finally:
+                    if blocker.poll() is None:
+                        blocker.terminate()
+                        try:
+                            blocker.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            blocker.kill()
+                            blocker.wait()
 
 
 def scenario_takeover_guard(client, report):
@@ -744,7 +1160,6 @@ def scenario_takeover_guard(client, report):
 
     def given_back(label, front_before, cursor_before):
         time.sleep(0.5)
-        check(not pids_named("a11y-autopilot banner"), f"{label}: no banner process is left")
         check(not banner_windows(), f"{label}: no banner window is left")
         check(frontmost_app() == front_before, f"{label}: the app that was in front is back ({frontmost_app()} != {front_before})")
         check(same_place(cursor_position(), cursor_before), f"{label}: the pointer is back ({cursor_position()} != {cursor_before})")
@@ -776,6 +1191,7 @@ def scenario_takeover_guard(client, report):
                 state = fx.wait_state(lambda s: (5 in s["checked"]) != item5_before, timeout=2)
                 flipped = state is not None and (5 in state["checked"]) != item5_before
                 check(flipped, f"{label}: the click of the takeover reached the test app (Item 5 was {item5_before}, state {state})")
+            verify_banner_shutdown(client.proc.args[0], fx.pid, check)
     finally:
         give_back_front(original_front)
 
@@ -829,21 +1245,27 @@ def main():
     parser.add_argument(
         "--scenario",
         action="append",
-        choices=["calculator", "checkboxes", "extras", "guard", "takeover", "takeover-guard"],
+        choices=["calculator", "calculator-background", "checkboxes", "extras", "mac-parity",
+                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard"],
     )
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")
     args = parser.parse_args()
 
     scenarios = args.scenario or (["calculator", "checkboxes", "extras"] if IS_MAC else ["checkboxes", "extras"])
-    if any(n in scenarios for n in ("calculator", "guard", "takeover-guard")) and not IS_MAC:
-        parser.error("the calculator, guard and takeover-guard scenarios need macOS")
+    mac_only = {"calculator", "calculator-background", "mac-parity", "mac-release", "mac-occlusion", "guard", "takeover-guard"}
+    if not IS_MAC and mac_only.intersection(scenarios):
+        parser.error(f"{', '.join(sorted(mac_only.intersection(scenarios)))} need macOS")
 
     report = Report(skip_screenshot=args.no_screenshot)
     funcs = {
         "calculator": scenario_calculator,
+        "calculator-background": scenario_calculator_background,
         "checkboxes": scenario_checkboxes,
         "extras": scenario_extras,
+        "mac-parity": scenario_mac_parity,
+        "mac-release": scenario_mac_release,
+        "mac-occlusion": scenario_mac_occlusion,
         "guard": scenario_guard,
         "takeover": scenario_takeover,
         "takeover-guard": scenario_takeover_guard,

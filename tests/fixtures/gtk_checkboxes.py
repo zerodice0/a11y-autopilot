@@ -49,6 +49,7 @@ _parser.add_argument("--sigusr1-reset", action="store_true")
 _parser.add_argument("--commands", action="store_true")
 _parser.add_argument("--no-listbox", action="store_true")
 _parser.add_argument("--parity", action="store_true")
+_parser.add_argument("--title", default="AX Checkbox Fixture")
 ARGS = _parser.parse_args(sys.argv[1:])
 STATE_PATH = ARGS.state_path
 
@@ -345,7 +346,7 @@ class Playground(Gtk.Box):
 
 class Fixture(Gtk.Window):
     def __init__(self):
-        super().__init__(title="AX Checkbox Fixture")
+        super().__init__(title=ARGS.title)
         self.set_default_size(420, 470)
         self.reset_presses = 0
         self.signal_resets = 0
@@ -432,11 +433,21 @@ class Fixture(Gtk.Window):
         self.combo.set_active(0)
         grid.attach(self.combo, 0, 16, 1, 1)
 
+        self.slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 10, 1)
+        self.slider.set_round_digits(0)
+        self.slider.get_accessible().set_name("Parity Slider")
+        grid.attach(self.slider, 0, 20, 1, 1)
+
+        progress = Gtk.ProgressBar(fraction=0.7)
+        progress.get_accessible().set_name("Parity Progress")
+        grid.attach(progress, 1, 20, 1, 1)
+
         dialog_button = Gtk.Button(label="Open Fixture Dialog")
         dialog_button.connect("clicked", self.open_parity_dialog)
         grid.attach(dialog_button, 1, 16, 1, 1)
 
         scroller = Gtk.ScrolledWindow(min_content_height=65)
+        self.parity_scroll = scroller
         scroller.get_accessible().set_name("Parity Scroll")
         rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         for i in range(1, 21):
@@ -482,7 +493,14 @@ class Fixture(Gtk.Window):
         bar = Gtk.MenuBar()
         file_item = Gtk.MenuItem(label="File")
         file_menu = Gtk.Menu()
-        file_menu.append(self.parity_item("Menu Action"))
+        action = self.parity_item("Menu Action")
+        file_menu.append(action)
+        self.parity_accels = Gtk.AccelGroup()
+        self.add_accel_group(self.parity_accels)
+        action.add_accelerator(
+            "activate", self.parity_accels, Gdk.KEY_F8,
+            Gdk.ModifierType(0), Gtk.AccelFlags.VISIBLE,
+        )
         more = Gtk.MenuItem(label="More")
         submenu = Gtk.Menu()
         submenu.append(self.parity_item("Nested Action"))
@@ -564,7 +582,9 @@ class Fixture(Gtk.Window):
                 buffer = self.multiline.get_buffer()
                 state.update(multiline=buffer.get_text(*buffer.get_bounds(), True),
                              combo=self.combo.get_active_text(), inputEvents=self.input_events,
-                             menuAction=self.menu_action)
+                             comboPopup=self.combo.get_property("popup-shown"),
+                             slider=self.slider.get_value(), menuAction=self.menu_action,
+                             scrollOffset=self.parity_scroll.get_vadjustment().get_value())
             text = json.dumps(state, sort_keys=True)
             if text != self.last_written:
                 self.last_written = text

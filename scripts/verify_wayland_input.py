@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,9 +27,15 @@ ROOT = HERE.parent
 TITLE = "AX Checkbox Fixture"
 OTHER = "Wayland takeover focus sentinel"
 TILED = "Wayland takeover tiled sentinel"
+XWAYLAND = "Wayland X11 text fixture"
 UMBRIEL_CONFIG = f"""
 [general]
 show_cheatsheet = false
+[animation.windows_in]
+style = "popin"
+curve = "linear"
+duration_ms = 650
+scale = 0.5
 [[window_rule]]
 match.title = "^{TITLE}$"
 default_floating = true
@@ -88,15 +95,8 @@ def fixture(state_path, events_path):
         if isinstance(widget, Gtk.Container):
             widget.foreach(watch)
 
-    # Set the fixture's own clipboard only in response to a known test shortcut.
-    def on_key(_widget, event):
-        if event.keyval == Gdk.KEY_F7:
-            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("한글 😀", -1)
-            return True
-        return False
-
-    app.connect("key-press-event", on_key)
     watch(app)
+    watch(sentinel)
     app.show_all()
     sentinel.show_all()
     GLib.timeout_add(40, write_events)
@@ -114,25 +114,207 @@ def ipc(runtime, **request):
     return reply["ok"]
 
 
-def kwin_focus(runtime, title):
+def kwin_script(runtime, bus, code, finish=lambda: None):
     import dbus
 
-    bus = dbus.SessionBus()
-    plugin = "a11y-probe-activate"
+    plugin = "a11y-probe"
     path = runtime / f"{plugin}.js"
-    path.write_text(f"""
-const win = workspace.stackingOrder.find(w => !w.deleted && w.caption === {json.dumps(title)});
-if (win) workspace.activeWindow = win;
-""", encoding="utf-8")
+    path.write_text(code, encoding="utf-8")
     service = bus.get_object("org.kde.KWin", "/Scripting")
     scripting = dbus.Interface(service, "org.kde.kwin.Scripting")
     script = scripting.loadScript(str(path), plugin, signature="ss", timeout=2)
     try:
         obj = bus.get_object("org.kde.KWin", f"/Scripting/Script{script}")
         dbus.Interface(obj, "org.kde.kwin.Script").run(timeout=2)
+        return finish()
     finally:
         scripting.unloadScript(plugin, timeout=2)
         path.unlink()
+
+
+def kwin_focus(runtime, title):
+    import dbus
+
+    kwin_script(runtime, dbus.SessionBus(), f"""
+const win = workspace.stackingOrder.find(w => !w.deleted && w.caption === {json.dumps(title)});
+if (win) workspace.activeWindow = win;
+""")
+
+
+def kwin_point(runtime):
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    bus = dbus.SessionBus(private=True, mainloop=DBusGMainLoop())
+    loop = GLib.MainLoop()
+
+    class Reply(dbus.service.Object):
+        point = None
+
+        @dbus.service.method("io.github.a11y.Probe", in_signature="s", out_signature="")
+        def Position(self, point):
+            self.point = tuple(json.loads(point))
+            loop.quit()
+
+    reply = Reply(bus, "/io/github/a11y/Probe")
+    timeout = GLib.timeout_add(2000, loop.quit)
+    try:
+        kwin_script(runtime, bus, f'''
+callDBus("{bus.get_unique_name()}", "/io/github/a11y/Probe", "io.github.a11y.Probe",
+         "Position", JSON.stringify([workspace.cursorPos.x, workspace.cursorPos.y]));
+''', loop.run)
+        assert reply.point is not None, "KWin did not return the test cursor position"
+        return reply.point
+    finally:
+        if GLib.MainContext.default().find_source_by_id(timeout):
+            GLib.source_remove(timeout)
+        reply.remove_from_connection()
+        bus.close()
+
+
+class VirtualPointer:
+    """An independent Wayland client for motion and cursor metadata in the private seat."""
+
+    def __init__(self, runtime, umbriel):
+        self.runtime = runtime
+        self.conn = socket.socket(socket.AF_UNIX)
+        self.conn.settimeout(2)
+        self.conn.connect(str(runtime / os.environ["WAYLAND_DISPLAY"]))
+        self.serial = 2
+        self.globals = {}
+        self.points = {}
+        self.displays = {}
+        self.send(1, 1, 2)  # wl_display.get_registry
+        self.sync()
+        self.umbriel = umbriel
+        if umbriel:
+            outputs = ipc(runtime, cmd="outputs")
+            self.width = int(max(o["position"]["x"] + o["logical_size"]["width"] for o in outputs))
+            self.height = int(max(o["position"]["y"] + o["logical_size"]["height"] for o in outputs))
+            seat = self.bind("wl_seat")
+            manager = self.bind("zwlr_virtual_pointer_manager_v1")
+            self.device = self.child(manager, 0, seat)
+            pointer = self.child(seat, 0)
+            source = self.bind("ext_output_image_capture_source_manager_v1")
+            copy = self.bind("ext_image_copy_capture_manager_v1")
+            assert len(outputs) == 1, outputs
+            output = self.bind("wl_output")
+            capture = self.child(source, 0, output, id_first=True)
+            cursor = self.child(copy, 1, capture, pointer, id_first=True)
+            self.displays[cursor] = outputs[0]
+            self.seat = seat
+        else:
+            self.device = self.bind("org_kde_kwin_fake_input", 4)
+            self.request(self.device, 0, self.string("a11y probe") + self.string("isolated test"))
+        self.keyboard = None
+        self.sync()
+
+    @staticmethod
+    def string(value):
+        data = value.encode() + b"\0"
+        return struct.pack("=I", len(data)) + data.ljust((len(data) + 3) & ~3, b"\0")
+
+    def request(self, obj, opcode, payload):
+        self.conn.sendall(struct.pack("=II", obj, ((len(payload) + 8) << 16) | opcode) + payload)
+
+    def send(self, obj, opcode, *words):
+        self.request(obj, opcode, struct.pack(f"={len(words)}I", *words))
+
+    def child(self, obj, opcode, *args, id_first=False):
+        self.serial += 1
+        words = (self.serial, *args) if id_first else (*args, self.serial)
+        self.send(obj, opcode, *words)
+        return self.serial
+
+    def bind(self, interface, version=1):
+        self.serial += 1
+        self.request(2, 0, struct.pack("=I", self.globals[interface]) + self.string(interface)
+                     + struct.pack("=II", version, self.serial))
+        return self.serial
+
+    def read(self, size):
+        data = self.conn.recv(size, socket.MSG_WAITALL)
+        assert len(data) == size, "isolated Wayland socket closed or returned a short reply"
+        return data
+
+    def sync(self):
+        done = self.child(1, 0)
+        while True:
+            obj, head = struct.unpack("=II", self.read(8))
+            opcode = head & 0xffff
+            data = self.read((head >> 16) - 8)
+            if obj == done:
+                return
+            if obj == 1 and opcode == 0:
+                raise AssertionError(f"isolated Wayland protocol error: {data!r}")
+            if obj == 2 and opcode == 0:
+                name, length = struct.unpack_from("=II", data)
+                self.globals[data[8:7 + length].decode()] = name
+            if obj in self.displays:
+                if opcode == 1:
+                    self.points.pop(obj, None)
+                elif opcode == 2:
+                    x, y = struct.unpack("=ii", data)
+                    out = self.displays[obj]
+                    self.points[obj] = (round(out["position"]["x"] + x / out["scale"]),
+                                        round(out["position"]["y"] + y / out["scale"]))
+
+    def move(self, x, y):
+        if self.umbriel:
+            stamp = time.monotonic_ns() // 1_000_000 & 0xffffffff
+            self.send(self.device, 1, stamp, x, y, self.width, self.height)
+            self.send(self.device, 4)  # zwlr_virtual_pointer_v1.frame
+        else:
+            self.send(self.device, 9, x * 256, y * 256)
+        self.sync()
+
+    def click(self):
+        for down in (1, 0):
+            if self.umbriel:
+                self.send(self.device, 2, self.timestamp(), 0x110, down)
+                self.send(self.device, 4)
+            else:
+                self.send(self.device, 2, 0x110, down)
+        self.sync()
+
+    @staticmethod
+    def timestamp():
+        return time.monotonic_ns() // 1_000_000 & 0xffffffff
+
+    def key(self, code):
+        if self.umbriel and self.keyboard is None:
+            manager = self.bind("zwp_virtual_keyboard_manager_v1")
+            self.keyboard = self.child(manager, 0, self.seat)
+            keymap = b"""xkb_keymap {
+                xkb_keycodes { include "evdev+aliases(qwerty)" };
+                xkb_types { include "complete" };
+                xkb_compatibility { include "complete" };
+                xkb_symbols { include "pc+us+inet(evdev)" };
+            };\0"""
+            fd = os.memfd_create("a11y-isolated-test-keyboard", os.MFD_CLOEXEC)
+            try:
+                os.write(fd, keymap)
+                message = struct.pack("=IIII", self.keyboard, 16 << 16, 1, len(keymap))
+                self.conn.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", fd))])
+            finally:
+                os.close(fd)
+            self.sync()
+        for down in (1, 0):
+            if self.umbriel:
+                self.send(self.keyboard, 1, self.timestamp(), code, down)
+            else:
+                self.send(self.device, 10, code, down)
+        self.sync()
+
+    def point(self):
+        if self.umbriel:
+            self.sync()
+            return next(iter(self.points.values()), None)
+        return kwin_point(self.runtime)
+
+    def close(self):
+        self.conn.close()
 
 
 def until(query, timeout=5):
@@ -222,11 +404,106 @@ def native_workflow(client, runtime, binary):
                 client, native, native["x"] + native["width"] / 2, native["y"] + native["height"] / 2
             )
 
-        done = run_settled(client, middle, text("Native OK"), key("return"))
+        done = run_settled(client, middle, text("Native 한글 😀\n"))
         assert done["done"] == 1, done
-        until(lambda: result.is_file() and result.read_text() == "Native OK")
+        until(lambda: result.is_file() and result.read_text() == "Native 한글 😀")
     finally:
         stop(proc)
+
+
+def xwayland_fixture(result):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    win = Gtk.Window(title=XWAYLAND)
+    entry = Gtk.Entry()
+    entry.connect("changed", lambda entry: Path(result).write_text(entry.get_text(), encoding="utf-8"))
+    win.add(entry)
+    win.show_all()
+    Gtk.main()
+
+
+def xwayland_workflow(client, runtime):
+    value = runtime / "xwayland-text"
+    proc = subprocess.Popen([sys.executable, __file__, "--xwayland-fixture", str(value)],
+                            env=dict(os.environ, GDK_BACKEND="x11"))
+    try:
+        win = window(client, XWAYLAND)["id"]
+        run(client, win, text("XWayland 한글 😀"))
+        until(lambda: value.is_file() and value.read_text() == "XWayland 한글 😀")
+    finally:
+        stop(proc)
+
+
+def cursor_workflow(client, runtime, umbriel, win, events):
+    def released_after(index):
+        recorded = events()
+        if any(e[0] == "button-release" and e[3] == "Notes" for e in recorded[index:]):
+            return len(recorded)
+        return None
+
+    pointer = VirtualPointer(runtime, umbriel)
+    try:
+        pointer.move(35, 65)
+        until(lambda: pointer.point() == (35, 65))
+        count = len(events())
+        result = run(client, win, click("Notes"))
+        assert not result.get("warnings"), result
+        until(lambda: pointer.point() == (35, 65))
+        # The fixture writes its event file asynchronously. Drain the first
+        # click's release before waiting for the second run's release.
+        count = until(lambda: released_after(count))
+        request = client.send_request("tools/call", {"name": "desktop_run", "arguments": {"window": win, "items": [{
+            "id": "external-motion", "steps": [click("Notes"), {"op": "wait", "ms": 2500}, text("would leak")],
+        }]}})
+        until(lambda: released_after(count))
+        pointer.move(50, 80)
+        reply = client.wait_response(request, timeout=8)["result"]
+        result = json.loads(reply["content"][0]["text"])
+        assert (result.get("stopped") or {}).get("reason") == "user_intervened", result
+        # Cursor metadata can arrive after seat activity stopped the run.
+        until(lambda: pointer.point() == (50, 80))
+    finally:
+        pointer.close()
+
+
+def idle_workflow(client, runtime, umbriel, win, events, repeat):
+    """Check false positives and measure single-event detection between transactions."""
+    sender = VirtualPointer(runtime, umbriel)
+    try:
+        sender.move(35, 65)
+        until(lambda: sender.point() == (35, 65))
+        detections = {"key": 0, "click": 0}
+        for attempt in range(repeat):
+            for kind in ("quiet", "key", "click"):
+                own = len(events())
+                steps = [key("F8"), {"op": "wait", "ms": 1200 if kind == "quiet" else 850}, key("F9")]
+                request = client.send_request("tools/call", {"name": "desktop_run", "arguments": {
+                    "window": win, "items": [{"id": kind, "steps": steps}],
+                }})
+                until(lambda: any(e[:2] == ["key-release", "F8"] for e in events()[own:]))
+                if kind != "quiet":
+                    # Inject outside the input method's 150 ms forwarding window.
+                    time.sleep(0.2)
+                if kind == "key":
+                    sender.key(68)  # F10, not generated by the takeover.
+                elif kind == "click":
+                    sender.click()
+                result = json.loads(client.wait_response(request, timeout=8)["result"]["content"][0]["text"])
+                stopped = (result.get("stopped") or {}).get("reason")
+                assert not result["failures"], (attempt, kind, result)
+                if kind == "quiet":
+                    assert result["done"] == 1 and stopped is None, (attempt, result)
+                else:
+                    assert stopped in (None, "user_intervened"), (attempt, kind, result)
+                    detections[kind] += stopped == "user_intervened"
+                assert sender.point() == (35, 65), (attempt, kind, result)
+        print(f"Seat activity: 0/{repeat} false positives; keyboard {detections['key']}/{repeat}; "
+              f"stationary click {detections['click']}/{repeat}", flush=True)
+        assert all(count == repeat for count in detections.values()), detections
+    finally:
+        sender.close()
 
 
 def stop(proc):
@@ -238,7 +515,7 @@ def stop(proc):
         proc.wait()
 
 
-def exercise(binary):
+def exercise(binary, idle_repeat=0):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     assert os.environ.get("A11Y_AUTOPILOT_LOCK_FILE") == str(runtime / "input.lock"), "use isolated_session.sh only"
     state_path, events_path = runtime / "gtk-state.json", runtime / "gtk-events.json"
@@ -252,7 +529,7 @@ def exercise(binary):
         main = window(client, TITLE)
         win = main["id"]
         assert (main["x"], main["y"]) != (0, 0), main
-        other = window(client, OTHER)
+        window(client, OTHER)
         if umbriel:
             windows = {row["title"]: row for row in ipc(runtime, cmd="windows")}
             first, second, tile = (windows[title] for title in (TITLE, OTHER, TILED))
@@ -260,7 +537,6 @@ def exercise(binary):
             assert (max(first["x"], second["x"]) < min(first["x"] + first["w"], second["x"] + second["w"]) and
                     max(first["y"], second["y"]) < min(first["y"] + first["h"], second["y"] + second["h"])), windows
             ipc(runtime, cmd="action", action="window-focus", window=second["id"])
-            other = window(client, OTHER)
             def covered():
                 tiled = window(client, TILED)
                 x = max(tiled["x"], first["x"]) + 30
@@ -269,10 +545,9 @@ def exercise(binary):
                 assert y < min(tiled["y"] + tiled["height"], first["y"] + first["h"])
                 return tiled, screenshot_point(client, tiled, x, y)
 
-            result = run_settled(client, covered)
-            assert [failure["reason"] for failure in result["failures"]] == ["obstructed"], result
-            other = window(client, OTHER)
-        assert other["focused"], "sentinel must start in front"
+        else:
+            kwin_focus(runtime, OTHER)
+        until(lambda: window(client, OTHER).get("focused"))
         state = lambda: json.loads(state_path.read_text(encoding="utf-8"))
         events = lambda: json.loads(events_path.read_text(encoding="utf-8"))
 
@@ -283,7 +558,17 @@ def exercise(binary):
             click("Notes"), text("old"), key("ctrl+a", holdMs=150), text("Ascii!? +"))
         until(lambda: state()["notes"] == "Ascii!? +")
         assert state()["checked"] == [1], (state(), events()[:20])
+        first_press = next(e for e in events() if e[0] == "button-press")
+        assert first_press[1] == 1 and first_press[3] == "Item 1", first_press
         assert window(client, OTHER)["focused"], "the sentinel was not restored"
+        if umbriel:
+            result = run_settled(client, covered)
+            assert [failure["reason"] for failure in result["failures"]] == ["occluded"], result
+        else:
+            run(client, win, click("Notes"), key("ctrl+a"), key("y"))
+            until(lambda: state()["notes"] == "z")  # Physical Y under the German layout.
+            run(client, win, click("Notes"), key("ctrl+a"), text("Yz!? +"))
+            until(lambda: state()["notes"] == "Yz!? +")
         observed = until(lambda: events() if any(e[:2] == ["key-release", "a"] for e in events()) else None)
         for expected in (["2button-press", 1], ["button-press", 3], ["button-press", 2],
                          ["motion-notify", True], ["scroll", False]):
@@ -291,13 +576,13 @@ def exercise(binary):
         a = next(e[2] for e in observed if e[:2] == ["key-press", "a"])
         assert any(e[:2] == ["key-release", "a"] and e[2] - a >= 120 for e in observed), observed
 
-        if umbriel:
-            run(client, win, click("Notes"), key("ctrl+a"), text("한글 😀"))
-        else:
-            run(client, win, click("Notes"), text("THIS MUST NOT TYPE 한글 😀"), reason="input_failed")
-            assert state()["notes"] == "Ascii!? +", state()
-            run(client, win, click("Notes"), key("ctrl+a"), key("F7"), key("ctrl+v"))
+        run(client, win, click("Notes"), key("ctrl+a"), text("한글 😀"))
         until(lambda: state()["notes"] == "한글 😀")
+        count = len(events())
+        run(client, win, click("Notes"), text("\t"), {"op": "window", "title": OTHER})
+        until(lambda: any(e[:2] == ["key-press", "Tab"] and e[3] != OTHER for e in events()[count:]))
+        assert not any(e[0].startswith("key-") and e[3] == OTHER for e in events()), events()[-20:]
+        assert state()["notes"] == "한글 😀", state()
         screenshot_click(client, window(client, TITLE), "Item 7")
         until(lambda: state()["checked"] == [1, 7])
 
@@ -316,11 +601,19 @@ def exercise(binary):
         result = json.loads(reply["content"][0]["text"])
         assert [e["reason"] for e in result["failures"]] == ["focus_lost"], result
         assert state()["notes"] == "한글 😀", state()
+        cursor_workflow(client, runtime, umbriel, win, events)
+        assert state()["notes"] == "한글 😀", state()
+        print("Cursor restored and external motion stopped takeover without restoring over it", flush=True)
         print(f"{'Umbriel' if umbriel else 'KWin'}: GTK3 element and frame clicks, buttons, drag, scroll, shortcuts, hold, Unicode, focus restoration and focus-loss refusal passed", flush=True)
+        if not umbriel:
+            xwayland_workflow(client, runtime)
+            print("XWayland: Unicode delivered with local XTEST", flush=True)
         terminal = shutil.which("alacritty")
         if terminal:
             native_workflow(client, runtime, terminal)
             print("Alacritty: native window enumeration, isolated frame click and text passed", flush=True)
+        if idle_repeat:
+            idle_workflow(client, runtime, umbriel, win, events, idle_repeat)
     finally:
         try:
             client.close()
@@ -328,7 +621,7 @@ def exercise(binary):
             stop(proc)
 
 
-def exercise_umbriel(umbriel, binary):
+def exercise_umbriel(umbriel, binary, idle_repeat=0):
     with tempfile.TemporaryDirectory(prefix="umbriel-probe-") as directory:
         runtime = Path(directory)
         os.environ.update(
@@ -357,25 +650,29 @@ def exercise_umbriel(umbriel, binary):
                     if path.is_socket() and (runtime / f"umbriel-{path.name}.sock").is_socket()
                 ), None))
                 os.environ["WAYLAND_DISPLAY"] = display
-                exercise(binary)
+                exercise(binary, idle_repeat)
             finally:
                 stop(proc)
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--xwayland-fixture":
+        xwayland_fixture(sys.argv[2])
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--fixture":
         fixture(sys.argv[2], sys.argv[3])
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/a11y-autopilot")
     parser.add_argument("--umbriel", type=Path)
+    parser.add_argument("--idle-repeat", type=int, default=0)
     args = parser.parse_args()
     binary = str(args.bin.resolve(strict=True))
     if os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
         if args.umbriel:
-            exercise_umbriel(args.umbriel.resolve(strict=True), binary)
+            exercise_umbriel(args.umbriel.resolve(strict=True), binary, args.idle_repeat)
         else:
-            exercise(binary)
+            exercise(binary, args.idle_repeat)
     elif args.umbriel:
         env = dict(os.environ, A11Y_WAYLAND_PROBE_CHILD="1", ATSPI_DBUS_IMPLEMENTATION="dbus-daemon")
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
@@ -384,9 +681,10 @@ def main():
         os.execvpe("dbus-run-session",
                    ["dbus-run-session", "--", sys.executable, __file__, *sys.argv[1:]], env)
     else:
-        env = dict(os.environ, A11Y_ISOLATED_PORTALS="1", A11Y_WAYLAND_PROBE_CHILD="1")
+        env = dict(os.environ, A11Y_ISOLATED_PORTALS="1", A11Y_WAYLAND_PROBE_CHILD="1",
+                   KWIN_XKB_DEFAULT_KEYMAP="1", XKB_DEFAULT_LAYOUT="de")
         launcher = HERE / "isolated_session.sh"
-        os.execve(launcher, [str(launcher), sys.executable, __file__, "--bin", binary], env)
+        os.execve(launcher, [str(launcher), sys.executable, __file__, *sys.argv[1:]], env)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Parity Chromium</title>
+<label>Parity Combo <select id="choice"><option>Alpha</option><option>Beta</option><option>Gamma</option></select></label>
+<label>Parity Slider <input type="range" min="0" max="10" step="1" value="2"></label>
+<label>Parity Progress <progress value="7" max="10"></progress></label>
+<button disabled>Disabled Command</button>
+<p id="out" role="status">Selected Alpha</p>
+<div style="position: relative; width: 300px; height: 52px">
+  <button id="edges" style="width: 300px; height: 52px">Exposed Edges</button>
+  <button id="cover" style="position: absolute; inset: 0 110px; width: 80px">Cover</button>
+</div>
+<p id="click-result" role="status">No click yet</p>
+<div style="height: 1350px"></div>
+<button id="far">Scroll Target</button>
+<script>
+  document.getElementById('choice').onchange = event => {
+    document.getElementById('out').textContent = `Selected ${event.target.value}`;
+  };
+  for (const [id, result] of [
+    ['edges', 'Edges reached'], ['cover', 'Cover reached'], ['far', 'Far button reached']
+  ]) {
+    document.getElementById(id).onclick = () => {
+      document.getElementById('click-result').textContent = result;
+      if (id === 'far') document.getElementById(id).textContent = result;
+    };
+  }
+</script>

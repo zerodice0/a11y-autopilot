@@ -15,7 +15,7 @@ if [[ -n ${A11Y_X11_ROOT:-} ]]; then
     export LD_LIBRARY_PATH="$A11Y_X11_ROOT/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export XDG_DATA_DIRS="$A11Y_X11_ROOT/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 fi
-for program in Xvfb openbox xauth dbus-run-session setsid xprop; do
+for program in Xvfb openbox xauth dbus-run-session setsid xprop mkfifo timeout pidwait stat; do
     if ! command -v "$program" >/dev/null; then
         printf 'isolated_x11: %s is required for the isolated desktop\n' "$program" >&2
         exit 1
@@ -38,7 +38,7 @@ cleanup() {
     if [[ -n $session_pid ]]; then
         kill -TERM -- "-$session_pid" 2>/dev/null || :
         if ((!session_done)); then
-            sleep 0.2
+            sleep 3
         fi
         kill -KILL -- "-$session_pid" 2>/dev/null || :
         if ((!session_done)); then
@@ -53,29 +53,98 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+display_taken() {
+    [[ -e /tmp/.X$1-lock || -L /tmp/.X$1-lock || -e /tmp/.X11-unix/X$1 || -L /tmp/.X11-unix/X$1 ]] ||
+        grep -q " @/tmp/\\.X11-unix/X$1$" /proc/net/unix
+}
+
+stop_desktop() {
+    local pid lock socket owner
+    for pid in "${wm:-}" "${xserver:-}"; do
+        [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
+    done
+    if [[ -n $xserver ]]; then
+        printf '%s\n' "$xserver" >"$XDG_RUNTIME_DIR/xvfb.pid"
+        if ! timeout 2 pidwait -F "$XDG_RUNTIME_DIR/xvfb.pid" 2>/dev/null &&
+            grep -Fzxq -- "$XAUTHORITY" "/proc/$xserver/cmdline" 2>/dev/null; then
+            printf 'isolated_x11: terminating the unresponsive private Xvfb\n' >&3
+            kill -KILL "$xserver" 2>/dev/null || :
+        fi
+        wait "$xserver" 2>/dev/null || :
+        if [[ -n $lock_id ]]; then
+            lock=/tmp/.X${DISPLAY#:}-lock
+            socket=/tmp/.X11-unix/X${DISPLAY#:}
+            # Never unlink entries that were replaced since this server started.
+            if [[ -f $lock && ! -L $lock ]] && { read -r owner <"$lock"; } 2>/dev/null &&
+                [[ $owner == "$xserver" && $(stat -c '%d:%i' -- "$lock" 2>/dev/null) == "$lock_id" ]]; then
+                if [[ -S $socket && $(stat -c '%d:%i' -- "$socket" 2>/dev/null) == "$socket_id" ]]; then
+                    rm -f -- "$socket"
+                fi
+                rm -f -- "$lock"
+            fi
+        fi
+    fi
+    [[ -z $wm ]] || wait "$wm" 2>/dev/null || :
+}
+
 run_desktop() {
-    local started=$SECONDS server wm display cookie status
+    local group=$1 started display cookie owner status
     local -a wm_args=()
+    shift
+    wm= xserver= lock_id= socket_id=
+    trap stop_desktop EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # The controller holds the sole writer. EOF also handles its SIGKILL.
+    (
+        trap '' HUP INT TERM
+        read -r _ <&8 || :
+        kill -TERM -- "-$group" 2>/dev/null || :
+        sleep 3
+        kill -KILL -- "-$group" 2>/dev/null || :
+    ) &
+    exec 8<&-
+
     cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     [[ ${#cookie} == 32 ]] || return 1
-    # Xvfb reads the cookie before reporting its chosen display; clients need
-    # the entry for that display. The temporary :0 entry is in this file only.
     : >"$XAUTHORITY"
     chmod 600 -- "$XAUTHORITY" || return 1
-    xauth add :0 MIT-MAGIC-COOKIE-1 "$cookie" || return 1
-    Xvfb -displayfd 5 -auth "$XAUTHORITY" -nolisten tcp -noreset -screen 0 1280x800x24 \
-        5>"$XDG_RUNTIME_DIR/display" >"$XDG_RUNTIME_DIR/xvfb.log" 2>&1 &
-    server=$!
-    until read -r display 2>/dev/null <"$XDG_RUNTIME_DIR/display"; do
-        if ((SECONDS - started >= 10)) || ! kill -0 "$server" 2>/dev/null; then
-            printf 'isolated_x11: Xvfb did not open a display within 10 s\n' >&3
+    # An explicit display makes Xvfb reserve the number with the X server lock.
+    for ((display=100; display<=255; display++)); do
+        display_taken "$display" && continue
+        export DISPLAY=":$display"
+        xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie" || return 1
+        Xvfb "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -noreset -screen 0 1280x800x24 \
+            >"$XDG_RUNTIME_DIR/xvfb.log" 2>&1 &
+        xserver=$!
+        started=$SECONDS
+        while kill -0 "$xserver" 2>/dev/null; do
+            if [[ -S /tmp/.X11-unix/X$display ]] &&
+                { read -r owner </tmp/.X"$display"-lock; } 2>/dev/null && [[ $owner == "$xserver" ]]; then
+                break 2
+            fi
+            if ((SECONDS - started >= 10)); then
+                printf 'isolated_x11: Xvfb did not open display %s within 10 s\n' "$DISPLAY" >&3
+                cat -- "$XDG_RUNTIME_DIR/xvfb.log" >&3
+                return 1
+            fi
+            sleep 0.05
+        done
+        wait "$xserver" 2>/dev/null || :
+        xserver=
+        if ! display_taken "$display" && ! grep -q 'Server is already active' "$XDG_RUNTIME_DIR/xvfb.log"; then
             cat -- "$XDG_RUNTIME_DIR/xvfb.log" >&3
             return 1
         fi
-        sleep 0.05
     done
-    export DISPLAY=":$display"
-    xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie" || return 1
+    if [[ -z $xserver ]]; then
+        printf 'isolated_x11: no free X11 display from :100 to :255\n' >&3
+        return 1
+    fi
+    lock_id=$(stat -c '%d:%i' -- "/tmp/.X$display-lock") || return 1
+    socket_id=$(stat -c '%d:%i' -- "/tmp/.X11-unix/X$display") || return 1
+    printf '%s\n' "$display" >"$XDG_RUNTIME_DIR/display"
     if [[ -n ${A11Y_X11_ROOT:-} && -f $A11Y_X11_ROOT/etc/xdg/openbox/rc.xml ]]; then
         wm_args=(--config-file "$A11Y_X11_ROOT/etc/xdg/openbox/rc.xml")
     fi
@@ -92,21 +161,22 @@ run_desktop() {
     done
     "$@" 2>&3
     status=$?
-    if ((status)) && { ! kill -0 "$server" 2>/dev/null || ! kill -0 "$wm" 2>/dev/null; }; then
+    if ((status)) && { ! kill -0 "$xserver" 2>/dev/null || ! kill -0 "$wm" 2>/dev/null; }; then
         cat -- "$XDG_RUNTIME_DIR/xvfb.log" "$XDG_RUNTIME_DIR/openbox.log" >&3
     fi
-    kill "$wm" "$server" 2>/dev/null || :
-    wait "$wm" "$server" 2>/dev/null || :
     return "$status"
 }
-export -f run_desktop
+export -f display_taken stop_desktop run_desktop
 
+mkfifo -m 600 "$runtime/lifeline" || exit 1
+exec 7<>"$runtime/lifeline" 8<"$runtime/lifeline"
 set +m
 exec 4<&0
-setsid dbus-run-session -- bash -c 'run_desktop "$@"' isolated-x11 "$@" \
-    <&4 4<&- 3>&2 2>"$runtime/dbus.log" &
+setsid bash -c 'exec dbus-run-session -- bash -c "$1" isolated-x11 "$BASHPID" "${@:2}"' \
+    isolated-launch 'run_desktop "$@"' "$@" \
+    <&4 4<&- 7>&- 3>&2 2>"$runtime/dbus.log" &
 session_pid=$!
-exec 4<&-
+exec 4<&- 8<&-
 wait "$session_pid"
 status=$?
 session_done=1

@@ -432,6 +432,29 @@ def compare_diff(a, wa, b, wb, view, reference, fixture, step):
     return view, reference, state, True
 
 
+def compare_find(client, window, reference, state, name):
+    result, _ = client.call("desktop_find", {"window": window, "role": "button", "name": name})
+    text = "".join(item["text"] for item in result.get("content", []) if item["type"] == "text")
+    if result.get("isError"):
+        raise TrackingError(f"desktop_find: {text}")
+    got = {}
+    for line in text.splitlines():
+        if line.startswith("- "):
+            fields = node_fields(line[2:])
+            got[fields["ref"]] = line[2:]
+        elif line != "no matching elements":
+            raise TrackingError(f"desktop_find: unexpected result: {line!r}")
+    expected = {
+        ref: body for ref, body in reference.items()
+        if (fields := node_fields(body))["role"] == "button"
+        and fields["name"] is not None
+        and name.lower() in json.loads(fields["name"]).lower()
+    }
+    mismatch = difference(got, expected, ignore_refs=True, inactive=not state["active"])
+    if mismatch:
+        raise TrackingError(f"find {name!r} vs live tree:\n{mismatch}")
+
+
 def verify(args, stack, context):
     fixture = Fixture(args.large, args.no_listbox)
     stack.callback(fixture.close)
@@ -443,7 +466,7 @@ def verify(args, stack, context):
     a = McpClient(binary=args.binary)
     stack.callback(a.close)
     a.initialize()
-    b = McpClient(binary=args.binary)
+    b = McpClient(binary=args.live_binary or args.binary)
     stack.callback(b.close)
     b.initialize()
 
@@ -508,8 +531,17 @@ def verify(args, stack, context):
                 by_name = identities(reference)
         prior = by_name
 
+        if step % 3 == 0:
+            # Exercise duplicated, missing and renamed button searches as
+            # the candidate's own window history changes across calls.
+            for name in (f"Tracking duplicate {step}", f"Tracking removed {step - 1}"):
+                compare_find(a, wa, reference, state, name)
+
         if checkpoint:
             live = full_tree(observe(a, wa))
+            mismatch = difference(live, reference, ignore_refs=True, inactive=not state["active"])
+            if mismatch:
+                raise TrackingError(f"plain observe vs live tree:\n{mismatch}")
             mismatch = difference(view, live, ignore_refs=False, inactive=not state["active"])
             if mismatch:
                 raise TrackingError(f"reconstructed diff vs plain on A (including refs):\n{mismatch}")
@@ -535,14 +567,18 @@ def verify(args, stack, context):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", required=True, type=Path, metavar="PATH")
+    parser.add_argument("--live-binary", type=Path, metavar="PATH", help="independent binary for fresh reference observations")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--large", type=int, default=100)
     parser.add_argument("--no-listbox", action="store_true", help="leave GtkListBox out to exercise the bulk reader")
     args = parser.parse_args()
     args.binary = args.binary.resolve()
-    if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
-        parser.error(f"{args.binary}: not an executable file")
+    if args.live_binary is not None:
+        args.live_binary = args.live_binary.resolve()
+    for binary in filter(None, (args.binary, args.live_binary)):
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            parser.error(f"{binary}: not an executable file")
     if args.steps < 1 or not 0 <= args.large <= MAX_LARGE:
         parser.error(f"--steps must be positive and --large must be between 0 and {MAX_LARGE}")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

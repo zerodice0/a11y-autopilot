@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use super::args::{invalid, Args};
 use super::{Content, ToolOutput};
 use crate::backend::{Backend, ReadOpts, Rect, WindowInfo};
+use crate::cancel::CancelToken;
 use crate::engine::frames::{parse_frame, FrameTarget};
 use crate::engine::refs::{format_window_id, parse_ref};
 use crate::engine::{Engine, ToolError};
@@ -12,7 +13,7 @@ use crate::overlay::{
     self,
     raster::{Point, Shape, Style, TextRun, ACCENT},
     scene::{self, Edit, Mark, COMMAND_BYTES, MARK_LIMIT, POINT_LIMIT, SCENE_POINTS},
-    Target,
+    RenderBudget, Target,
 };
 
 pub(super) fn schema() -> Value {
@@ -50,7 +51,9 @@ pub(super) fn schema() -> Value {
     })
 }
 
-pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> Result<ToolOutput, ToolError> {
+pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+    let budget = RenderBudget::new(cancel);
+    budget.check().map_err(render_error)?;
     if !args.within_json_bytes(COMMAND_BYTES) {
         return Err(invalid("annotation command exceeds 8 MiB"));
     }
@@ -165,6 +168,7 @@ pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> Resul
         let mut parsed = Vec::with_capacity(marks.len());
         let mut points = 0;
         for mark in marks {
+            budget.check().map_err(render_error)?;
             let mark = draw(mark, &local, &ref_bounds, scale.0)?;
             points += mark.points();
             if points > SCENE_POINTS {
@@ -189,9 +193,11 @@ pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> Resul
     let at = || local(point(args.get("at").ok_or_else(|| invalid("at: expected [x, y]"))?)?);
     let edit = match op {
         "render" => {
-            let pixels = scene::render(&checked_marks()?, width, height).map_err(invalid)?;
+            let pixels = scene::render(checked_marks()?, width, height, &|| budget.check()).map_err(render_error)?;
+            let data = pixels.to_png().map_err(unavailable)?;
+            budget.check().map_err(render_error)?;
             return Ok(ToolOutput {
-                content: vec![Content::Image { data: pixels.to_png().map_err(unavailable)?, mime: "image/png" }],
+                content: vec![Content::Image { data, mime: "image/png" }],
                 structured: None,
                 is_error: false,
             });
@@ -207,13 +213,7 @@ pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> Resul
         "remove" => Edit::Remove(ids()?),
         _ => unreachable!(),
     };
-    let receipt = engine.overlay.edit(target, rect, edit, animate).map_err(|message| {
-        match message.split_once(": ") {
-            Some(("unknown_mark", detail)) => ToolError::new("unknown_mark", detail),
-            Some(("invalid_arguments", detail)) => invalid(detail),
-            _ => unavailable(message),
-        }
-    })?;
+    let receipt = engine.overlay.edit(target, rect, edit, animate, &budget).map_err(render_error)?;
     if clear {
         result["cleared"] = json!(true);
     }
@@ -229,6 +229,15 @@ pub(super) fn annotate<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> Resul
         result["durationMs"] = json!(dur.as_millis());
     }
     Ok(ToolOutput::json(result, false))
+}
+
+fn render_error(message: String) -> ToolError {
+    match message.split_once(": ") {
+        Some(("unknown_mark", detail)) => ToolError::new("unknown_mark", detail),
+        Some(("cancelled", detail)) => ToolError::new("cancelled", detail),
+        Some(("invalid_arguments", detail)) => invalid(detail),
+        _ => unavailable(message),
+    }
 }
 
 fn frame_error((reason, detail): (&'static str, String)) -> ToolError {
@@ -459,11 +468,11 @@ mod tests {
     #[test]
     fn marker_angle_and_platter_use_their_own_raster_geometry() {
         let mark = |v| draw(&v, &Ok, &|_| unreachable!(), 1.0).unwrap();
-        let pixels = scene::render(&[
+        let pixels = scene::render(vec![
             mark(json!({"kind":"marker","points":[[12,14],[55,14]]})),
             mark(json!({"kind":"angle","points":[[12,78],[12,46],[52,46]],"size":12})),
             mark(json!({"kind":"platter","at":[65,16],"text":"AA","size":16})),
-        ], 110, 94).unwrap();
+        ], 110, 94, &|| Ok(())).unwrap();
         let rgba = |x: usize, y: usize| {
             &pixels.rgba[(y * pixels.width as usize + x) * 4..][..4]
         };

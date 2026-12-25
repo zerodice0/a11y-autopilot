@@ -101,7 +101,7 @@ struct Background {
 impl Background {
     fn native(&mut self) -> Result<&mut x11::background::Mpx, TakeoverError> {
         if self.native_input.is_none() {
-            self.native_input = Some(x11::background::Mpx::new(&self.window, Some(&self.bus))?);
+            self.native_input = Some(x11::background::Mpx::new(&self.window, Some(Arc::clone(&self.bus)))?);
         }
         Ok(self.native_input.as_mut().expect("prepared X11 input"))
     }
@@ -416,6 +416,34 @@ impl Background {
     fn take_target(&self) -> Option<AtspiRef> {
         self.target.lock().unwrap().take()
     }
+
+    fn check_key_start(&self, stop: &mut StopCheck<'_>) -> Outcome {
+        self.identity()?;
+        if crate::policy::has_secure_recipient::<AtspiRef>() {
+            self.take_target();
+            return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
+        }
+        if stop() {
+            return Err(TakeoverError::new(Kind::Stopped, "background key was stopped"));
+        }
+        Ok(())
+    }
+
+    fn nonsecure_key_focus(&self) -> Result<Option<AtspiRef>, TakeoverError> {
+        let focused = self.focused(&self.bus)?;
+        if let Some(el) = &focused {
+            let (role, _) = self.bus
+                .role_and_state(el)
+                .map_err(|e| not_sent(e.to_string()))?;
+            if role == "password text" {
+                return Err(TakeoverError::new(
+                    Kind::SecureField,
+                    "the target's focused field is a password field",
+                ));
+            }
+        }
+        Ok(focused)
+    }
 }
 
 fn available(words: &[u32]) -> bool {
@@ -521,24 +549,22 @@ impl InputSession for Background {
     }
 
     fn hold_keys(&mut self, combos: &[KeyCombo], hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
-        match combos {
-            [combo] => self.key(combo, hold, stop),
-            _ => Err(not_sent("the accessibility route cannot hold multiple physical keys")),
+        if let [combo] = combos {
+            return self.key(combo, hold, stop);
         }
+        if self.kind != SessionKind::X11 {
+            return Err(not_sent("the accessibility route cannot hold multiple physical keys"));
+        }
+        self.check_key_start(stop)?;
+        if self.take_target().is_some() {
+            return Err(not_sent("the accessibility route cannot hold multiple physical keys on a specific element"));
+        }
+        self.nonsecure_key_focus()?;
+        self.native()?.hold_keys(combos, hold, stop)
     }
 
     fn key(&mut self, combo: &KeyCombo, hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
-        self.identity()?;
-        if crate::policy::has_secure_recipient::<AtspiRef>() {
-            self.take_target();
-            return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
-        }
-        if stop() {
-            return Err(TakeoverError::new(
-                Kind::Stopped,
-                "background key was stopped",
-            ));
-        }
+        self.check_key_start(stop)?;
         if combo.modifiers.meta
             || (combo.modifiers.alt && matches!(combo.key, Key::Tab | Key::F(_)))
             || matches!(combo.key, Key::F(10) | Key::Escape)
@@ -553,19 +579,8 @@ impl InputSession for Background {
             let el = self.in_window(bus, el)?;
             return bus.background_edit_key(&el, combo);
         }
+        let focused = self.nonsecure_key_focus()?;
         let bus = &self.bus;
-        let focused = self.focused(bus)?;
-        if let Some(el) = &focused {
-            let (role, _) = bus
-                .role_and_state(el)
-                .map_err(|e| not_sent(e.to_string()))?;
-            if role == "password text" {
-                return Err(TakeoverError::new(
-                    Kind::SecureField,
-                    "the target's focused field is a password field",
-                ));
-            }
-        }
         let shortcut =
             if hold.is_zero() && (matches!(combo.key, Key::F(_)) || !combo.modifiers.is_empty()) {
                 // A matched action is sent to the menu item rather than to an

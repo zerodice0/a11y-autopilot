@@ -5,6 +5,7 @@ use std::os::fd::AsFd;
 
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wl_output::Transform;
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as manager, zxdg_output_v1 as xdg};
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as frame, zwlr_screencopy_manager_v1 as copy};
 
@@ -22,7 +23,7 @@ struct Output {
     size: Option<(i32, i32)>,
     mode: Option<(i32, i32)>,
     scale: i32,
-    rotated: bool,
+    transform: Option<Transform>,
 }
 
 impl Output {
@@ -34,7 +35,7 @@ impl Output {
             return None;
         }
         let scale = self.mode.map_or(f64::from(self.scale.max(1)), |(w, h)| {
-            let (w, h) = if self.rotated { (h, w) } else { (w, h) };
+            let (w, h) = if self.transform.is_some_and(swaps_axes) { (h, w) } else { (w, h) };
             // Logical dimensions may be rounded independently on a fractional scale.
             (f64::from(w) / bounds.width + f64::from(h) / bounds.height) / 2.0
         });
@@ -60,7 +61,7 @@ struct State {
     keymap: Option<Result<Vec<u8>, String>>,
     offer: Option<(wl_shm::Format, u32, u32, u32)>,
     offers_done: bool,
-    y_invert: bool,
+    y_invert: Option<bool>,
     copied: Option<bool>,
 }
 
@@ -92,9 +93,8 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
             wl_output::Event::Scale { factor } => output.scale = factor,
             wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. }
                 if flags.contains(wl_output::Mode::Current) && width > 0 && height > 0 => output.mode = Some((width, height)),
-            wl_output::Event::Geometry { transform: WEnum::Value(transform), .. } => {
-                use wl_output::Transform as T;
-                output.rotated = matches!(transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270);
+            wl_output::Event::Geometry { transform, .. } => {
+                output.transform = transform.into_result().ok();
             }
             _ => (),
         }
@@ -136,7 +136,7 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, bool> for State {
                 state.offers_done = !waits_for_done;
             }
             frame::Event::BufferDone => state.offers_done = true,
-            frame::Event::Flags { flags: WEnum::Value(flags) } => state.y_invert = flags.contains(frame::Flags::YInvert),
+            frame::Event::Flags { flags: WEnum::Value(flags) } => state.y_invert = Some(flags.contains(frame::Flags::YInvert)),
             frame::Event::Ready { .. } => state.copied = Some(true),
             frame::Event::Failed => state.copied = Some(false),
             _ => (),
@@ -167,20 +167,29 @@ fn connect() -> Result<(Connection, EventQueue<State>, State), String> {
 }
 
 pub(super) fn displays() -> Result<Vec<DisplayInfo>, String> {
+    display_state()?.displays()
+}
+
+fn display_state() -> Result<State, String> {
     let (conn, mut queue, mut state) = connect()?;
-    let manager = state.manager.as_ref().ok_or("the compositor does not expose logical output geometry via xdg-output")?;
-    for (index, (output, _)) in state.outputs.iter().enumerate() {
-        manager.get_xdg_output(output, &queue.handle(), index);
+    if state.manager.is_none() {
+        return Err("the compositor does not expose logical output geometry via xdg-output".into());
     }
-    wire::roundtrip(&conn, &mut queue, &mut state)?;
-    let mut displays: Vec<_> = state.outputs.iter().filter_map(|(_, output)| output.geometry()).collect();
-    if displays.is_empty() || displays.len() != state.outputs.len() {
-        return Err("Wayland did not report complete, named monitor geometry".into());
+    read_output_names(&conn, &mut queue, &mut state)?;
+    Ok(state)
+}
+
+impl State {
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        let mut displays: Vec<_> = self.outputs.iter().filter_map(|(_, output)| output.geometry()).collect();
+        if displays.is_empty() || displays.len() != self.outputs.len() {
+            return Err("Wayland did not report complete, named monitor geometry".into());
+        }
+        // xdg-output does not identify a primary. Use a stable fallback, preferring the origin.
+        displays.sort_by(|a, b| b.bounds.contains(0.0, 0.0).cmp(&a.bounds.contains(0.0, 0.0)).then_with(|| a.id.cmp(&b.id)));
+        displays[0].primary = true;
+        Ok(displays)
     }
-    // xdg-output does not identify a primary. Use a stable fallback, preferring the origin.
-    displays.sort_by(|a, b| b.bounds.contains(0.0, 0.0).cmp(&a.bounds.contains(0.0, 0.0)).then_with(|| a.id.cmp(&b.id)));
-    displays[0].primary = true;
-    Ok(displays)
 }
 
 pub(super) fn keyboard_map() -> Result<Vec<u8>, String> {
@@ -195,39 +204,57 @@ pub(super) enum CaptureProtocol {
     Wlr,
 }
 
-pub(super) fn capture_protocol() -> Result<Option<CaptureProtocol>, String> {
-    let (_, _, state) = connect()?;
-    Ok(if state.ext_source && state.ext_copy {
-        Some(CaptureProtocol::Ext)
-    } else if state.copy.is_some() {
+pub(super) fn displays_for_capture(id: &str) -> Result<(Vec<DisplayInfo>, Option<CaptureProtocol>), String> {
+    let state = display_state()?;
+    let ext = state.ext_source && state.ext_copy;
+    // The existing ext capture reader rejects transformed frames. When
+    // both protocols are offered, use screencopy's transform-aware path.
+    let transformed = state.outputs.iter().any(|(_, output)| {
+        output.name == id && output.transform.is_some_and(|t| t != Transform::Normal)
+    });
+    let protocol = if state.copy.is_some() && (transformed || !ext) {
         Some(CaptureProtocol::Wlr)
     } else {
-        None
-    })
+        ext.then_some(CaptureProtocol::Ext)
+    };
+    Ok((state.displays()?, protocol))
 }
 
-pub(super) fn screencopy(id: &str) -> Result<Pixels, String> {
-    use wayland_client::Proxy;
-    let (conn, mut queue, mut state) = connect()?;
+fn read_output_names(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> Result<(), String> {
     // wl_output.name is sent after binding; old compositors send it via xdg-output.
     if let Some(manager) = &state.manager {
         for (index, (output, _)) in state.outputs.iter().enumerate() {
             manager.get_xdg_output(output, &queue.handle(), index);
         }
     }
-    wire::roundtrip(&conn, &mut queue, &mut state)?;
-    let (output, _) = state.outputs.iter().find(|(_, output)| output.name == id).ok_or("the Wayland output disappeared before capture")?;
+    wire::roundtrip(conn, queue, state)
+}
+
+pub(super) fn screencopy(id: &str) -> Result<Pixels, String> {
+    use wayland_client::Proxy;
+    let (conn, mut queue, mut state) = connect()?;
+    read_output_names(&conn, &mut queue, &mut state)?;
+    let output_index = state.outputs.iter().position(|(_, output)| output.name == id)
+        .ok_or("the Wayland output disappeared before capture")?;
+    let (output, geometry) = &state.outputs[output_index];
+    let transform = geometry.transform.ok_or("wlroots did not report a known output transform")?;
+    let mode = geometry.mode.ok_or("wlroots did not report the current output mode")?;
     let copy = state.copy.as_ref().ok_or("the compositor does not expose wlroots screencopy")?;
     let handle = queue.handle();
     let frame = copy.capture_output(0, output, &handle, copy.version() >= 3);
     wire::until(&mut queue, &mut state, |s| s.offers_done || s.copied.is_some())?;
     let (format, width, height, stride) = state.offer.ok_or("wlroots returned no shared-memory capture format")?;
+    // Full-output screencopy on wlroots copies native mode pixels, not the
+    // transformed display. Reject a different size instead of guessing.
+    if (i32::try_from(width).ok(), i32::try_from(height).ok()) != (Some(mode.0), Some(mode.1)) {
+        return Err("wlroots screenshot buffer does not match the current output mode".into());
+    }
     let size = stride.checked_mul(height).filter(|n| *n > 0 && *n <= MAX_BYTES && width > 0 && width <= stride / 4).ok_or("wlroots capture dimensions exceed the shared buffer limit")?;
     if !matches!(format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 | wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888) {
         return Err(format!("wlroots returned an unsupported shared-memory capture format: {format:?}"));
     }
     let shm = state.shm.as_ref().ok_or("the compositor does not expose Wayland shared memory")?;
-    let mut file = wire::memfd(c"a11y-autopilot-screencopy")?;
+    let file = wire::memfd(c"a11y-autopilot-screencopy")?;
     file.set_len(u64::from(size)).map_err(|e| e.to_string())?;
     let pool = shm.create_pool(file.as_fd(), size as i32, &handle, ());
     let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, &handle, ());
@@ -239,19 +266,97 @@ pub(super) fn screencopy(id: &str) -> Result<Pixels, String> {
     }
     frame.destroy();
     buffer.destroy();
-    let mut rgba = vec![0; (width * height * 4) as usize];
-    for row in 0..height {
-        let source = if state.y_invert { height - row - 1 } else { row };
-        let size = (width * 4) as usize;
-        let dest = &mut rgba[row as usize * size..(row as usize + 1) * size];
-        file.seek(std::io::SeekFrom::Start(u64::from(source) * u64::from(stride))).map_err(|e| e.to_string())?;
-        file.read_exact(dest).map_err(|e| e.to_string())?;
-        for pixel in dest.chunks_exact_mut(4) {
-            let raw = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-            let (high, green, low) = ((raw >> 16) as u8, (raw >> 8) as u8, raw as u8);
-            let rgb = matches!(format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
-            pixel.copy_from_slice(&[if rgb { high } else { low }, green, if rgb { low } else { high }, 255]);
+    wire::roundtrip(&conn, &mut queue, &mut state)?;
+    let output = &state.outputs[output_index].1;
+    if output.transform != Some(transform) || output.mode != Some(mode) {
+        return Err("the Wayland output orientation or mode changed during screencopy".into());
+    }
+    let y_invert = state.y_invert.ok_or("wlroots did not report the screenshot row orientation")?;
+    let rgb = matches!(format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
+    decode_rows(file, width, height, stride, rgb, y_invert, transform)
+}
+
+fn swaps_axes(transform: Transform) -> bool {
+    matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270)
+}
+
+fn decode_rows<R: Read + Seek>(
+    mut file: R,
+    width: u32,
+    height: u32,
+    stride: u32,
+    rgb: bool,
+    y_invert: bool,
+    transform: Transform,
+) -> Result<Pixels, String> {
+    let (w, h) = (width as usize, height as usize);
+    let (out_w, out_h) = if swaps_axes(transform) { (height, width) } else { (width, height) };
+    let map: fn(usize, usize, usize, usize) -> (usize, usize) = match transform {
+        Transform::Normal => |x, y, _, _| (x, y),
+        Transform::_90 => |x, y, _, h| (h - 1 - y, x),
+        Transform::_180 => |x, y, w, h| (w - 1 - x, h - 1 - y),
+        Transform::_270 => |x, y, w, _| (y, w - 1 - x),
+        Transform::Flipped => |x, y, w, _| (w - 1 - x, y),
+        Transform::Flipped90 => |x, y, _, _| (y, x),
+        Transform::Flipped180 => |x, y, _, h| (x, h - 1 - y),
+        Transform::Flipped270 => |x, y, w, h| (h - 1 - y, w - 1 - x),
+        _ => return Err("wlroots returned an unsupported output transform".into()),
+    };
+    let read_row = |file: &mut R, y: usize, row: &mut [u8]| -> std::io::Result<()> {
+        let source = if y_invert { h - 1 - y } else { y };
+        file.seek(std::io::SeekFrom::Start(source as u64 * u64::from(stride)))?;
+        file.read_exact(row)
+    };
+    let rgba_pixel = |pixel: &[u8]| {
+        let raw = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        let (high, green, low) = ((raw >> 16) as u8, (raw >> 8) as u8, raw as u8);
+        [if rgb { high } else { low }, green, if rgb { low } else { high }, 255]
+    };
+    let mut rgba = vec![0; w * h * 4];
+    if transform == Transform::Normal {
+        for (y, row) in rgba.chunks_exact_mut(w * 4).enumerate() {
+            read_row(&mut file, y, row).map_err(|e| e.to_string())?;
+            for pixel in row.chunks_exact_mut(4) {
+                let decoded = rgba_pixel(pixel);
+                pixel.copy_from_slice(&decoded);
+            }
+        }
+    } else {
+        let mut row = vec![0; w * 4];
+        for y in 0..h {
+            read_row(&mut file, y, &mut row).map_err(|e| e.to_string())?;
+            for (x, pixel) in row.chunks_exact(4).enumerate() {
+                let (ox, oy) = map(x, y, w, h);
+                let offset = (oy * out_w as usize + ox) * 4;
+                rgba[offset..offset + 4].copy_from_slice(&rgba_pixel(pixel));
+            }
         }
     }
-    Pixels::new(width, height, rgba).ok_or_else(|| "invalid wlroots screenshot buffer".into())
+    Pixels::new(out_w, out_h, rgba).ok_or_else(|| "invalid wlroots screenshot buffer".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screencopy_rotates_and_reflects_an_asymmetric_buffer_after_correcting_row_order() {
+        // Bottom-up rows, a padded stride, and a different red value at every pixel.
+        let buffer: Vec<_> = [4u32, 5, 6, 0, 1, 2, 3, 0].into_iter()
+            .flat_map(|red| ((red << 16) | 0x100).to_ne_bytes()).collect();
+        for (transform, dims, expected) in [
+            (Transform::Normal, (3, 2), [1, 2, 3, 4, 5, 6]),
+            (Transform::_90, (2, 3), [4, 1, 5, 2, 6, 3]),
+            (Transform::_180, (3, 2), [6, 5, 4, 3, 2, 1]),
+            (Transform::_270, (2, 3), [3, 6, 2, 5, 1, 4]),
+            (Transform::Flipped, (3, 2), [3, 2, 1, 6, 5, 4]),
+            (Transform::Flipped90, (2, 3), [1, 4, 2, 5, 3, 6]),
+            (Transform::Flipped180, (3, 2), [4, 5, 6, 1, 2, 3]),
+            (Transform::Flipped270, (2, 3), [6, 3, 5, 2, 4, 1]),
+        ] {
+            let capture = decode_rows(std::io::Cursor::new(&buffer), 3, 2, 16, true, true, transform).unwrap();
+            assert_eq!((capture.width, capture.height), dims, "{transform:?}");
+            assert_eq!(capture.rgba.chunks_exact(4).map(|pixel| pixel[0]).collect::<Vec<_>>(), expected, "{transform:?}");
+        }
+    }
 }

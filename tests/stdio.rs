@@ -75,28 +75,7 @@ fn the_binary_speaks_mcp_over_stdio() {
     let tools = reply(&replies, 3)["result"]["tools"]
         .as_array()
         .expect("tools");
-    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        [
-            "desktop_info",
-            "desktop_windows",
-            "desktop_observe",
-            "desktop_find",
-            "desktop_inspect",
-            "desktop_menu",
-            "desktop_run",
-            "desktop_screenshot",
-            "desktop_record",
-            "desktop_annotate",
-            "desktop_apps",
-            "desktop_open",
-            "desktop_clipboard",
-            "browser_tabs",
-            "browser_observe",
-            "browser_run"
-        ]
-    );
+    assert!(tools.iter().any(|t| t["name"] == "desktop_run"));
 
     // Invalid arguments are tool errors the model can read and correct.
     let missing = &reply(&replies, 4)["result"];

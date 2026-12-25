@@ -107,10 +107,14 @@ cat >"$run/system.conf" <<'CONFIG'
   </policy>
 </busconfig>
 CONFIG
+font_mount=()
+if [[ ${A11Y_ISOLATED_NO_BANNER_FONT:-0} == 1 ]]; then
+    font_mount+=(--tmpfs /usr/share/fonts)
+fi
 # The disposable root shares no host home, devices, user bus, or desktop socket.
 # Glycin loaders stay inside this namespace instead of nesting another user namespace.
 bwrap --unshare-all --die-with-parent --tmpfs / --proc /proc --dev /dev \
-    --ro-bind "$root/usr" /usr --ro-bind "$root/etc" /etc \
+    --ro-bind "$root/usr" /usr --ro-bind "$root/etc" /etc "${font_mount[@]}" \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --ro-bind "$run/machine-id" /var/lib/dbus/machine-id \
     --ro-bind "$run/passwd" /etc/passwd --ro-bind "$run/group" /etc/group \

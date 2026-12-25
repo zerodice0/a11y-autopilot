@@ -18,9 +18,9 @@ Scenarios (all run a whole plan with one desktop_run call):
                long text, stale/disabled controls, and menu shortcuts.
   mac-release  macOS only. Kills its own server mid-hold and checks that the
                fixture receives the pending key and mouse releases.
-  gesture      macOS and isolated Linux X11, opt-in. Captures the fixture during
-               a held drag and then changes its path and releases it. X11 also
-               kills a second server and verifies recovery in the fixture.
+  gesture      macOS and isolated Linux, opt-in. Captures the fixture during
+               a held drag, changes its path and releases it. On Linux, also
+               checks a held modifier, idle release and server-death recovery.
   guard        macOS only, not part of the default run. Checks the user input
                guard with synthetic key presses: input in another app does not
                stop a run, input in the target app does (user_intervened), Esc
@@ -836,11 +836,7 @@ def scenario_mac_release(client, report):
 
 def scenario_gesture(client, report):
     """Read the app's actual mouse events, not only the server's submission receipt."""
-    if not IS_MAC and not (
-        os.environ.get("XDG_SESSION_TYPE") == "x11"
-        and os.path.basename(os.environ.get("XDG_RUNTIME_DIR", "")).startswith("a11y-x11.")
-    ):
-        raise RuntimeError("run the gesture scenario with scripts/isolated_x11.sh on Linux")
+    wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland"
 
     def call(server, action, **args):
         response, _ = server.call("desktop_gesture", {"action": action, **args})
@@ -878,7 +874,9 @@ def scenario_gesture(client, report):
                 observed(fx, lambda s: s["event"].startswith("drag") and s["releasePadUps"] == 0,
                          "the fixture did not receive a drag while held")
             else:
-                during = observed(fx, lambda s: any(e["kind"] == "drag" for e in s["inputEvents"])
+                press = before["inputEvents"][-1]
+                during = observed(fx, lambda s: (last := s["inputEvents"][-1])["kind"] == "drag"
+                                  and last["x"] >= press["x"] + 28
                                   and not any(e["kind"] == "release" for e in s["inputEvents"]),
                                   "the fixture did not receive a drag while held")
                 first_leg = during["inputEvents"][-1]
@@ -894,23 +892,102 @@ def scenario_gesture(client, report):
                  s["inputEvents"][-1]["kind"] == "release", "the first gesture did not release")
 
         if not IS_MAC:
+            begin_count = len(fx.state()["inputEvents"])
+            down = {"op": "down", "target": target}
+            reply, _ = client.call("desktop_run", {"window": fx.window, "items": [{"steps": [
+                {"op": "gesture", "takeover": True, "steps": [
+                    {"op": "keyDown", "key": "shift"},
+                    down, {"op": "up"}, {"op": "wait", "ms": 80},
+                    down, {"op": "screenshot", "as": "with-shift"}, {"op": "up"},
+                    {"op": "keyUp", "key": "shift"},
+                ]},
+            ]}]})
+            result = reply["structuredContent"]
+            if reply.get("isError") or result["done"] != 1 or not any(
+                    part["type"] == "image" for part in reply["content"]):
+                raise RuntimeError(f"inline gesture did not return its held capture: {result}")
+            shifted = observed(fx, lambda s: len([
+                e for e in s["inputEvents"][begin_count:] if e["kind"] == "press" and e["count"] == 1
+            ]) >= 2 and s["inputEvents"][-1]["kind"] == "release", "two clicks did not arrive")
+            assert all(e["modifiers"] & 1 for e in shifted["inputEvents"][begin_count:]
+                       if e["kind"] in ("press", "release")), shifted
+
+            begin_count = len(shifted["inputEvents"])
+            idle, _ = call(client, "start", window=fx.window, idleMs=350, steps=[down])
+            observed(fx, lambda s: len(s["inputEvents"]) >= begin_count + 2
+                     and s["inputEvents"][begin_count]["kind"] == "press"
+                     and s["inputEvents"][-1]["kind"] == "release", "idle timeout did not release")
+            ended, _, failed = client.call_json("desktop_gesture", {"action": "finish", "gesture": idle["gesture"]})
+            assert failed and ended["reason"] == "idle_timeout", ended
+
+            if wayland:
+                check_wayland_control(client, fx, target, call)
+
             child = McpClient(binary=client.proc.args[0], stderr=sys.stderr)
             try:
                 child.initialize()
                 row = find_window(child, lambda r: r["pid"] == fx.pid and r["title"] == FIXTURE_TITLE)
-                start(child, row["id"], target)
-                pressed = observed(fx, lambda s: s["inputEvents"][-1]["kind"] == "press",
-                                   "no button was held before SIGKILL")
+                call(child, "start", window=row["id"], steps=[{"op": "keyDown", "key": "shift"}, down])
+                pressed = observed(fx, lambda s: s["inputEvents"][-1]["kind"] == "press"
+                                   and s["inputEvents"][-1]["modifiers"] & 1,
+                                   "no Shift-modified button was held before SIGKILL")
                 child.proc.kill()
                 child.proc.wait(timeout=5)
-                observed(fx, lambda s: len(s["inputEvents"]) > len(pressed["inputEvents"])
-                         and s["inputEvents"][-1]["kind"] == "release",
-                         "the crash guard did not release the pressed button")
+                released = observed(fx, lambda s: len(s["inputEvents"]) > len(pressed["inputEvents"])
+                                    and s["inputEvents"][-1]["kind"] == "release",
+                                    "the crash guard did not release the pressed button")
+                resumed, _, failed = client.call_json("desktop_run", {"window": fx.window, "items": [
+                    {"steps": [{"op": "click", "target": target, "takeover": True}]}
+                ]})
+                assert not failed and resumed["done"] == 1, resumed
+                observed(fx, lambda s: any(e["kind"] == "press" and not e["modifiers"] & 1
+                                          for e in s["inputEvents"][len(released["inputEvents"]):]),
+                         "the crash guard did not release Shift")
             finally:
                 child.close()
 
     report.results.append({"name": "gesture", "ok": True})
     log("[PASS] gesture: held movement, captured frame and release observed by the fixture")
+
+
+def check_wayland_control(client, fx, target, gesture_call):
+    from pathlib import Path
+    from verify_wayland_input import VirtualPointer
+
+    old_count = len(fx.state()["inputEvents"])
+    acquire, _, error = client.call_json("desktop_control", {"action": "acquire", "reason": "fixture"})
+    assert not error and acquire["active"] and any("any user input" in w for w in acquire["warnings"]), acquire
+    pointer = VirtualPointer(Path(os.environ["XDG_RUNTIME_DIR"]), bool(os.environ.get("UMBRIEL_SOCKET")))
+    try:
+        gesture, _ = gesture_call(client, "start", window=fx.window, steps=[{"op": "down", "target": target}])
+        gesture_call(client, "advance", gesture=gesture["gesture"], steps=[{"op": "move", "dx": 12, "dy": 4}])
+        active, _, error = client.call_json("desktop_control", {"action": "state"})
+        assert not error and active["active"], active
+        # An independent client moves the private seat while the gesture is held.
+        pointer.move(37, 62)
+        wait_for_wayland_control_end(client)
+        reply, _, error = client.call_json("desktop_gesture", {"action": "finish", "gesture": gesture["gesture"]})
+        assert error and reply["reason"] == "user_abort", reply
+        released = fx.wait_state(lambda s: any(e["kind"] == "release" for e in s["inputEvents"][old_count:]), timeout=3)
+        assert released and any(e["kind"] == "release" for e in released["inputEvents"][old_count:]), released
+        acquired, _, error = client.call_json("desktop_control", {"action": "acquire"})
+        assert not error and acquired["active"], acquired
+        # No pointer motion: the idle notification must catch the incoming key.
+        pointer.key(42)  # KEY_LEFTSHIFT
+        wait_for_wayland_control_end(client)
+    finally:
+        pointer.close()
+        client.call_json("desktop_control", {"action": "release"})
+
+
+def wait_for_wayland_control_end(client):
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        active, _, error = client.call_json("desktop_control", {"action": "state"})
+        if not error and not active["active"]:
+            return
+        time.sleep(0.025)
+    raise AssertionError(f"Wayland control remained active: {active}")
 
 
 def build_post_key():
@@ -1396,14 +1473,16 @@ def main():
     if not IS_MAC and mac_only.intersection(scenarios):
         parser.error(f"{', '.join(sorted(mac_only.intersection(scenarios)))} need macOS")
 
-    if "virtual-tools" in scenarios:
+    isolated = {"virtual-tools", "gesture"}.intersection(scenarios) if not IS_MAC else {"virtual-tools"}.intersection(scenarios)
+    if isolated:
         runtime = os.environ.get("XDG_RUNTIME_DIR", "")
         lock = os.environ.get("A11Y_AUTOPILOT_LOCK_FILE")
+        names = ", ".join(sorted(isolated))
         if IS_MAC or not os.path.basename(runtime).startswith(("a11y-iso.", "a11y-x11.")) or lock != os.path.join(runtime, "input.lock"):
-            parser.error("virtual-tools requires scripts/isolated_x11.sh or isolated_session.sh")
+            parser.error(f"{names} requires scripts/isolated_x11.sh or isolated_session.sh")
         if os.environ.get("XDG_SESSION_TYPE") == "wayland":
             if os.environ.get("XDG_DATA_HOME") != os.path.join(runtime, "data"):
-                parser.error("virtual-tools requires A11Y_ISOLATED_PORTALS=1 with isolated_session.sh")
+                parser.error(f"{names} requires A11Y_ISOLATED_PORTALS=1 with isolated_session.sh")
             from mcp_client import DEFAULT_BIN
             binary = args.bin or os.environ.get("A11Y_AUTOPILOT_BIN") or DEFAULT_BIN
             # Register capabilities only in the disposable session's XDG data

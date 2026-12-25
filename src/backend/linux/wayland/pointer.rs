@@ -31,11 +31,12 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     source: Option<output_source::ExtOutputImageCaptureSourceManagerV1>,
     copy: Option<copy::ExtImageCopyCaptureManagerV1>,
+    require_consistent_position: bool,
 }
 
 impl State {
     fn position(&self) -> Option<(f64, f64)> {
-        self.outputs.iter().find_map(|(_, output)| {
+        let mut positions = self.outputs.iter().filter_map(|(_, output)| {
             let point = output.point?;
             output
                 .display
@@ -43,7 +44,14 @@ impl State {
                 .bounds
                 .contains(point.0, point.1)
                 .then_some(point)
-        })
+        });
+        let first = positions.next()?;
+        if self.require_consistent_position && positions.any(|point| !super::same_point(first, point)) {
+            // Sway can still report a cursor on the old output after entering
+            // another one. Do not mistake their order for physical motion.
+            return None;
+        }
+        Some(first)
     }
 }
 
@@ -127,6 +135,8 @@ impl Dispatch<cursor::ExtImageCopyCaptureCursorSessionV1, u32> for State {
         };
         match event {
             cursor::Event::Position { x, y } => {
+                // Cursor metadata is already in transformed buffer pixels,
+                // unlike the pixel rows returned by wlr-screencopy.
                 let point = (
                     display.bounds.x + f64::from(x) / display.scale,
                     display.bounds.y + f64::from(y) / display.scale,
@@ -194,6 +204,17 @@ impl Pointer {
         }
         wire::roundtrip_before(&conn, &mut queue, &mut state, deadline)?;
         Ok(Self { queue, state })
+    }
+
+    pub(super) fn require_consistent_position(mut self) -> Self {
+        self.state.require_consistent_position = true;
+        self
+    }
+
+    pub(super) fn wait_for(&mut self, point: (f64, f64), deadline: Instant) -> bool {
+        wire::dispatch(&mut self.queue, &mut self.state, |state| {
+            state.position().is_some_and(|current| super::same_point(current, point))
+        }, deadline, None).unwrap_or(false)
     }
 
     pub fn sample(&mut self) -> Result<Option<(f64, f64)>, String> {

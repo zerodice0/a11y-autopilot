@@ -31,7 +31,7 @@ core-foundation-sys = "0.8"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSArray", "NSObject", "NSEnumerator", "NSBundle", "NSError", "NSFileManager", "NSURL", "NSData"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSWindow", "NSPanel", "NSScreen", "NSView", "NSColor", "NSControl", "NSTextField", "NSText", "NSFont", "NSGraphics", "NSCell", "NSTextFieldCell", "NSActionCell", "NSPasteboard", "NSWorkspace", "NSImage", "NSImageView", "block2", "libc"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSWindow", "NSPanel", "NSScreen", "NSView", "NSColor", "NSControl", "NSTextField", "NSText", "NSFont", "NSGraphics", "NSCell", "NSTextFieldCell", "NSActionCell", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSImage", "NSImageView", "block2", "libc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "3"
@@ -39,6 +39,7 @@ zbus = "5"
 serde = "1"
 futures-lite = "2"
 async-io = "2"
+rustix = { version = "1", features = ["net"] }
 # Text clipboard on Wayland (serves the copied text from a thread, no fork).
 wl-clipboard-rs = "0.9.5"
 # Input on compositors without the RemoteDesktop portal (virtual keyboard and
@@ -48,8 +49,11 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # Synthetic input (XTest) and the takeover banner window on X11.
-x11rb = { version = "0.14", features = ["xtest", "randr", "shape", "xinput", "composite", "res"] }
+x11rb = { version = "0.14", features = ["xtest", "randr", "shape", "xinput", "composite", "res", "xfixes"] }
 x11rb-protocol = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Peer-to-peer connections let tests stand in for the portal without a bus.

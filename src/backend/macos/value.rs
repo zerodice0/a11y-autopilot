@@ -34,6 +34,26 @@ pub(super) fn write_secure(el: &AxElement, write: SecureWrite<'_>) -> BackendRes
     if !is_secure(el)? {
         return Err(BackendError::new(ErrorKind::Stale, "the element is not a password field"));
     }
+    secure_edit(
+        || {
+            let pid = el.pid().ok_or_else(|| BackendError::stale("the text field has no owner"))?;
+            refuse_web_text(el, pid)
+        },
+        || write_secure_native(el, write),
+    )
+}
+
+fn secure_edit<T>(
+    check_owner: impl FnOnce() -> BackendResult<()>,
+    write: impl FnOnce() -> BackendResult<T>,
+) -> BackendResult<T> {
+    check_owner().map_err(|_| BackendError::unsupported_preflight(
+        "AX password writes require a native field; use type with this password field as the explicit target",
+    ))?;
+    write()
+}
+
+fn write_secure_native(el: &AxElement, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
     let set = |attribute, value: &CFType| {
         el.set_attribute(attribute, value)
             .map_err(|code| backend_error(code, "editing a password field"))
@@ -757,6 +777,20 @@ fn parse_date(s: &str, current: &CFDate) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_edit_refuses_web_owner_before_writing() {
+        let mut wrote = false;
+        let result = secure_edit(
+            || Err(BackendError::unsupported("web owner")),
+            || {
+                wrote = true;
+                Ok(())
+            },
+        );
+        assert!(!wrote, "an AX password write reached a web field");
+        assert!(result.unwrap_err().preflight.unwrap().contains("type"));
+    }
 
     #[test]
     fn explicit_offsets_and_invalid_calendar_dates() {

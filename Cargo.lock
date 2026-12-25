@@ -19,6 +19,7 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,6 +1,7 @@
 //! Click-through annotation and agent-cursor surfaces, owned by a stdio child.
 
 pub(crate) mod child;
+mod lifecycle;
 pub(crate) mod raster;
 pub(crate) mod scene;
 
@@ -9,7 +10,8 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitCode};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,22 +19,79 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::backend::{Backend, ClickOpts, Rect, WindowInfo};
+use crate::cancel::CancelToken;
 use crate::image::Pixels;
 
+use self::lifecycle::{Lifecycle, Shared};
 use self::raster::Point;
-use self::scene::{Edit, MarkId, Receipt, Scene};
+use self::scene::{Edit, Receipt, Scene};
 
 pub const SUBCOMMAND: &str = "overlay";
 pub(crate) const CURSOR: u32 = 0;
 const CHECK: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(5);
+const HIDE_LIMIT: Duration = Duration::from_millis(250);
+const EDIT_LIMIT: Duration = Duration::from_secs(2);
+const FRAME_LIMIT: Duration = Duration::from_millis(350);
 
-#[cfg(target_os = "linux")]
 static SURFACE_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-#[cfg(target_os = "linux")]
 pub(crate) fn owns_surface(pid: i32) -> bool {
-    u32::try_from(pid).is_ok_and(|pid| SURFACE_PIDS.lock().unwrap().contains(&pid))
+    u32::try_from(pid).is_ok_and(owns_surface_pid)
+}
+
+fn owns_surface_pid(pid: u32) -> bool {
+    SURFACE_PIDS.lock().unwrap().contains(&pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_surfaces() -> bool {
+    !SURFACE_PIDS.lock().unwrap().is_empty()
+}
+
+#[derive(Clone)]
+pub(crate) struct RenderBudget {
+    deadline: Instant,
+    cancel: CancelToken,
+}
+
+impl RenderBudget {
+    pub(crate) fn new(cancel: &CancelToken) -> Self {
+        Self { deadline: Instant::now() + EDIT_LIMIT, cancel: cancel.clone() }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            Err("cancelled: the annotation request was cancelled".into())
+        } else if Instant::now() >= self.deadline {
+            Err("the annotation drawing deadline expired".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_paint(&self, lifecycle: &Lifecycle) -> Result<(), String> {
+        self.check()?;
+        if lifecycle.retired() || lifecycle.capturing() {
+            return Err("the annotation was interrupted by a capture".into());
+        }
+        Ok(())
+    }
+
+    fn wire_deadline(&self) -> u64 {
+        monotonic_nanos().saturating_add(
+            self.deadline.saturating_duration_since(Instant::now()).as_nanos() as u64,
+        )
+    }
+}
+
+fn monotonic_nanos() -> u64 {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // CLOCK_MONOTONIC uses the same clock in both processes.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return u64::MAX;
+    }
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 type ResultSender<T = ()> = mpsc::Sender<Result<T, String>>;
@@ -71,6 +130,7 @@ struct EditRequest<E> {
     rect: Option<Rect>,
     edit: Edit,
     animate: bool,
+    budget: RenderBudget,
 }
 
 enum Event<E> {
@@ -85,9 +145,15 @@ enum Event<E> {
     Stop,
 }
 
+struct Worker<E> {
+    tx: mpsc::SyncSender<Event<E>>,
+    lifecycle: Arc<Lifecycle>,
+    thread: thread::JoinHandle<()>,
+}
+
 struct Slot<E> {
-    tx: Option<mpsc::SyncSender<Event<E>>>,
-    captures: usize,
+    worker: Option<Worker<E>>,
+    shared: Arc<Shared>,
 }
 
 pub(crate) struct Overlay<B: Backend> {
@@ -100,10 +166,12 @@ pub(crate) struct Hidden<'a, E>(&'a Mutex<Slot<E>>);
 
 impl<E> Drop for Hidden<'_, E> {
     fn drop(&mut self) {
-        let mut slot = self.0.lock().unwrap();
-        slot.captures -= 1;
-        if let Some(tx) = &slot.tx {
-            let _ = tx.send(Event::Resume);
+        let slot = self.0.lock().unwrap();
+        if slot.shared.captures.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Some(worker) = &slot.worker {
+                // If the queue is full, it already guarantees the worker will wake.
+                let _ = worker.tx.try_send(Event::Resume);
+            }
         }
     }
 }
@@ -113,8 +181,8 @@ impl<B: Backend> Overlay<B> {
         Self {
             backend,
             worker: Mutex::new(Slot {
-                tx: None,
-                captures: 0,
+                worker: None,
+                shared: Arc::new(Shared::default()),
             }),
             cursor_default: std::env::var_os("A11Y_AUTOPILOT_CURSOR").as_deref()
                 == Some("1".as_ref()),
@@ -125,22 +193,23 @@ impl<B: Backend> Overlay<B> {
         show || self.cursor_default
     }
 
-    fn worker(
-        &self,
-        mut slot: std::sync::MutexGuard<'_, Slot<B::Element>>,
-    ) -> Result<mpsc::SyncSender<Event<B::Element>>, String> {
-        if let Some(tx) = &slot.tx {
-            return Ok(tx.clone());
+    fn worker<'a>(&self, slot: &'a mut Slot<B::Element>) -> Result<&'a Worker<B::Element>, String> {
+        if slot.worker.as_ref().is_some_and(|w| w.thread.is_finished() || w.lifecycle.retired()) {
+            slot.worker.as_ref().unwrap().lifecycle.retire()?;
+            slot.worker = None;
         }
-        let (tx, rx) = mpsc::sync_channel(64);
-        let backend = self.backend.clone();
-        let captures = slot.captures;
-        thread::Builder::new()
-            .name("overlay".into())
-            .spawn(move || work(&*backend, rx, captures, Process::start))
-            .map_err(|e| format!("cannot start the overlay thread: {e}"))?;
-        slot.tx = Some(tx.clone());
-        Ok(tx)
+        if slot.worker.is_none() {
+            let (tx, rx) = mpsc::sync_channel(64);
+            let backend = self.backend.clone();
+            let lifecycle = Arc::new(Lifecycle::new(slot.shared.clone()));
+            let state = lifecycle.clone();
+            let thread = thread::Builder::new()
+                .name("overlay".into())
+                .spawn(move || work(&*backend, rx, &state, Process::start))
+                .map_err(|e| format!("cannot start the overlay thread: {e}"))?;
+            slot.worker = Some(Worker { tx, lifecycle, thread });
+        }
+        Ok(slot.worker.as_ref().unwrap())
     }
 
     pub(crate) fn edit(
@@ -149,33 +218,78 @@ impl<B: Backend> Overlay<B> {
         rect: Option<Rect>,
         edit: Edit,
         animate: bool,
+        budget: &RenderBudget,
     ) -> Result<Receipt, String> {
-        request(&self.worker(self.worker.lock().unwrap())?, |reply| {
-            Event::Edit(EditRequest { target, rect, edit, animate }, reply)
-        })
+        budget.check()?;
+        let (reply, rx) = mpsc::channel();
+        let mut event = Event::Edit(EditRequest { target, rect, edit, animate, budget: budget.clone() }, reply);
+        let lifecycle = {
+            let mut slot = self.worker.lock().unwrap();
+            loop {
+                let worker = self.worker(&mut slot)?;
+                match worker.tx.try_send(event) {
+                    Ok(()) => break worker.lifecycle.clone(),
+                    Err(mpsc::TrySendError::Full(_)) => return Err("the overlay queue is full".into()),
+                    Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                        worker.lifecycle.retire()?;
+                        budget.check()?;
+                        event = unsent;
+                    }
+                }
+            }
+        };
+        // If painting or platform IPC cannot finish in time, revoke the worker
+        // and reap its child before returning. No accepted command can show later.
+        loop {
+            let remaining = budget.deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    lifecycle.retire()?;
+                    return Err("the overlay thread stopped".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(error) = budget.check() {
+                        lifecycle.retire()?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn hide(&self) -> Result<Hidden<'_, B::Element>, String> {
-        let pending = {
-            let mut slot = self.worker.lock().unwrap();
-            slot.captures += 1;
-            slot.tx.as_ref().map(|tx| {
+        let (shared, pending) = {
+            let slot = self.worker.lock().unwrap();
+            slot.shared.captures.fetch_add(1, Ordering::SeqCst);
+            let pending = slot.worker.as_ref().map(|worker| {
                 let (reply, rx) = mpsc::channel();
-                tx.send(Event::Hide(reply)).map(|()| rx)
-            })
+                let rx = worker.tx.try_send(Event::Hide(reply)).ok().map(|()| rx);
+                (worker.lifecycle.clone(), rx)
+            });
+            (slot.shared.clone(), pending)
         };
         let guard = Hidden(&self.worker);
-        if let Some(result) = pending {
-            receive(result.map_err(|_| "the overlay thread stopped")?)?;
+        if let Some((lifecycle, rx)) = pending {
+            if !rx.is_some_and(|rx| matches!(rx.recv_timeout(HIDE_LIMIT), Ok(Ok(())))) {
+                lifecycle.retire()?;
+            }
         }
+        shared.settled();
         Ok(guard)
     }
 
     fn cursor_event(&self, event: impl FnOnce() -> Event<B::Element>) {
-        if let Ok(slot) = self.worker.try_lock() {
-            if slot.captures == 0 {
-                if let Ok(tx) = self.worker(slot) {
-                    let _ = tx.try_send(event());
+        if let Ok(mut slot) = self.worker.try_lock() {
+            if slot.shared.captures.load(Ordering::SeqCst) == 0 {
+                // Input never waits for emergency child cleanup.
+                if slot.worker.as_ref().is_some_and(|w|
+                    (w.lifecycle.retired() || w.thread.is_finished()) && !w.lifecycle.child_is_gone()
+                ) {
+                    return;
+                }
+                if let Ok(worker) = self.worker(&mut slot) {
+                    let _ = worker.tx.try_send(event());
                 }
             }
         }
@@ -256,25 +370,11 @@ impl<B: Backend> Overlay<B> {
 
 impl<B: Backend> Drop for Overlay<B> {
     fn drop(&mut self) {
-        if let Some(tx) = self.worker.get_mut().unwrap().tx.take() {
-            let _ = tx.try_send(Event::Stop);
+        if let Some(worker) = self.worker.get_mut().unwrap().worker.take() {
+            let _ = worker.lifecycle.retire();
+            let _ = worker.tx.try_send(Event::Stop);
         }
     }
-}
-
-fn request<E, T>(
-    tx: &mpsc::SyncSender<Event<E>>,
-    event: impl FnOnce(ResultSender<T>) -> Event<E>,
-) -> Result<T, String> {
-    let (reply, rx) = mpsc::channel();
-    tx.send(event(reply))
-        .map_err(|_| "the overlay thread stopped")?;
-    receive(rx)
-}
-
-fn receive<T>(rx: mpsc::Receiver<Result<T, String>>) -> Result<T, String> {
-    rx.recv_timeout(TIMEOUT * 2)
-        .map_err(|_| "the overlay thread did not answer")?
 }
 
 /// The backend must know where it can put the surface; guessed AX positions on
@@ -287,8 +387,9 @@ pub(crate) fn position<B: Backend>(backend: &B, window: &WindowInfo<B::Element>)
 }
 
 struct Process {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    lifecycle: Arc<Lifecycle>,
+    pid: u32,
+    stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     timeout: Duration,
     reduced: bool,
@@ -308,26 +409,19 @@ impl CommandError {
 }
 
 impl Process {
-    fn start() -> Result<Self, String> {
+    fn start(lifecycle: &Arc<Lifecycle>) -> Result<Self, String> {
         let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         command.arg(SUBCOMMAND);
-        Self::start_command(command, TIMEOUT)
+        Self::start_command(lifecycle, command, TIMEOUT)
     }
 
-    fn start_command(mut command: Command, timeout: Duration) -> Result<Self, String> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start the overlay process: {e}"))?;
-        let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        #[cfg(target_os = "linux")]
-        SURFACE_PIDS.lock().unwrap().push(child.id());
+    fn start_command(lifecycle: &Arc<Lifecycle>, command: Command, timeout: Duration) -> Result<Self, String> {
+        let (pid, stdin, stdout) = lifecycle.spawn(command)?;
         let mut process = Self {
-            child,
+            lifecycle: lifecycle.clone(),
+            pid,
             stdin,
-            stdout,
+            stdout: BufReader::new(stdout),
             timeout,
             reduced: false,
         };
@@ -411,7 +505,7 @@ impl Process {
         bytes: impl IntoIterator<Item = &'a [u8]>,
         acknowledge: bool,
     ) -> Result<(), CommandError> {
-        let input = self.stdin.as_mut().unwrap();
+        let input = &mut self.stdin;
         serde_json::to_writer(&mut *input, &message).map_err(|e| {
             CommandError::Disconnected(format!("cannot send the overlay command: {e}"))
         })?;
@@ -431,13 +525,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        SURFACE_PIDS
-            .lock()
-            .unwrap()
-            .retain(|pid| *pid != self.child.id());
-        self.stdin.take();
-        crate::banner::stop_child(&mut self.child);
+        let _ = self.lifecycle.stop(Some(self.pid));
     }
 }
 
@@ -468,7 +556,6 @@ struct Watch<E> {
 
 struct Scenes<E> {
     watches: HashMap<TargetKey, Watch<E>>,
-    next_mark: MarkId,
     next_surface: u32,
 }
 
@@ -477,10 +564,12 @@ impl<E: Clone> Scenes<E> {
         &mut self,
         backend: &B,
         process: &mut Option<Process>,
-        start: &mut impl FnMut() -> Result<Process, String>,
+        lifecycle: &Arc<Lifecycle>,
+        start: &mut impl FnMut(&Arc<Lifecycle>) -> Result<Process, String>,
         request: EditRequest<E>,
     ) -> Result<Receipt, String> {
-        let EditRequest { target, rect, edit, animate } = request;
+        let EditRequest { target, rect, edit, animate, budget } = request;
+        budget.check()?;
         let key = target.key();
         let mut watch = self.watches.remove(&key);
         if watch.as_ref().is_some_and(|w| Some(w.rect) != rect || w.until <= Instant::now()) {
@@ -500,12 +589,13 @@ impl<E: Clone> Scenes<E> {
                 return Err("the target moved, resized or closed before the overlay could be shown".into());
             }
             let scene = Scene::new(rect.width.round() as u32, rect.height.round() as u32)?;
-            if process.as_mut().is_some_and(|child| !matches!(child.child.try_wait(), Ok(None))) {
+            if process.as_ref().is_some_and(|child| !lifecycle.alive(child.pid)) {
                 *process = None;
                 self.watches.clear();
             }
             if process.is_none() {
-                *process = Some(start()?);
+                budget.check_paint(lifecycle)?;
+                *process = Some(start(lifecycle)?);
             }
             watch = Some(Watch {
                 target, rect, scene,
@@ -516,7 +606,7 @@ impl<E: Clone> Scenes<E> {
         let now = Instant::now();
         let query = edit.is_query();
         let animate = animate && process.as_ref().is_some_and(|p| !p.reduced);
-        let result = watch.scene.edit(edit, &mut self.next_mark, now, animate);
+        let result = watch.scene.edit(edit, &lifecycle.shared.next_mark, now, animate, &|| budget.check());
         let mut receipt = match result {
             Err(error) => {
                 self.watches.insert(key, watch);
@@ -530,8 +620,14 @@ impl<E: Clone> Scenes<E> {
         if !query {
             let shown = if animate { now + Duration::from_millis(16) } else { now };
             watch.scene.advance(shown);
-            if let Err(error) = watch.flush(process, &mut self.next_surface, shown) {
-                let _ = remove_surfaces(process, watch.scene.tiles.into_values());
+            if let Err(error) = watch.flush(process, lifecycle, &mut self.next_surface, shown, &budget) {
+                // A rejected platform call may have updated some tiles. Remove
+                // its scene, never replay a cancelled or outdated edit.
+                if budget.check_paint(lifecycle).is_err() {
+                    *process = None;
+                } else {
+                    let _ = remove_surfaces(process, watch.scene.tiles.into_values());
+                }
                 return Err(error);
             }
         }
@@ -544,7 +640,7 @@ impl<E: Clone> Scenes<E> {
     }
 
     fn sweep<B: Backend<Element = E>>(
-        &mut self, backend: &B, process: &mut Option<Process>, now: Instant, check_bounds: bool, animate: bool,
+        &mut self, backend: &B, process: &mut Option<Process>, lifecycle: &Lifecycle, now: Instant, check_bounds: bool, animate: bool,
     ) {
         self.watches.retain(|_, watch| {
             if now >= watch.until || (check_bounds && watch.target.bounds(backend) != Some(watch.rect)) {
@@ -553,8 +649,9 @@ impl<E: Clone> Scenes<E> {
             }
             if animate && watch.scene.animating() {
                 watch.scene.advance(now);
-                if watch.flush(process, &mut self.next_surface, now).is_err() {
-                    let _ = remove_surfaces(process, std::mem::take(&mut watch.scene.tiles).into_values());
+                let budget = RenderBudget { deadline: Instant::now() + FRAME_LIMIT, cancel: CancelToken::default() };
+                if watch.flush(process, lifecycle, &mut self.next_surface, now, &budget).is_err() {
+                    *process = None;
                     return false;
                 }
             }
@@ -570,38 +667,49 @@ fn remove_surfaces(process: &mut Option<Process>, ids: impl Iterator<Item = u32>
 }
 
 impl<E> Watch<E> {
-    fn flush(&mut self, process: &mut Option<Process>, next: &mut u32, now: Instant) -> Result<(), String> {
+    fn flush(&mut self, process: &mut Option<Process>, lifecycle: &Lifecycle, next: &mut u32, now: Instant, budget: &RenderBudget) -> Result<(), String> {
         let Some(child) = process else { return Err("the overlay process stopped".into()) };
-        let dirty = self.scene.take_dirty();
         let mut clear = Vec::new();
+        let mut cleared_tiles = Vec::new();
         let mut headers = Vec::new();
         let mut images = Vec::<Pixels>::new();
-        for tile in dirty {
-            if let Some(((x, y), pixels)) = self.scene.tile(tile, now) {
+        let check = || budget.check_paint(lifecycle);
+        for tile in self.scene.take_dirty() {
+            budget.check()?;
+            if let Some(((x, y), pixels)) = self.scene.tile(tile, now, &check)? {
                 let id = self.scene.tiles.entry(tile).or_insert_with(|| {
                     *next = next.checked_add(1).expect("overlay surface IDs exhausted");
                     *next
                 });
                 headers.push(json!([id, self.rect.x.round()+x, self.rect.y.round()+y, pixels.width, pixels.height]));
                 images.push(pixels);
-            } else if let Some(id) = self.scene.tiles.remove(&tile) {
+            } else if let Some(&id) = self.scene.tiles.get(&tile) {
                 clear.push(id);
+                cleared_tiles.push(tile);
             }
         }
         if clear.is_empty() && images.is_empty() { return Ok(()); }
-        let result = child.command(json!(["tiles", clear, headers]), images.iter().map(|p| p.rgba.as_slice()), true);
-        finish_command(process, result)
+        budget.check()?;
+        if !images.is_empty() { check()?; }
+        let result = child.command(json!(["tiles", clear, headers, budget.wire_deadline()]), images.iter().map(|p| p.rgba.as_slice()), true);
+        finish_command(process, result)?;
+        budget.check()?;
+        for tile in cleared_tiles {
+            self.scene.tiles.remove(&tile);
+        }
+        Ok(())
     }
 }
 
 fn work<B: Backend>(
     backend: &B,
     rx: mpsc::Receiver<Event<B::Element>>,
-    mut hidden: usize,
-    mut start: impl FnMut() -> Result<Process, String>,
+    lifecycle: &Arc<Lifecycle>,
+    mut start: impl FnMut(&Arc<Lifecycle>) -> Result<Process, String>,
 ) {
     let mut process: Option<Process> = None;
-    let mut scenes = Scenes { watches: HashMap::new(), next_mark: 0, next_surface: CURSOR };
+    let mut hidden = false;
+    let mut scenes = Scenes { watches: HashMap::new(), next_surface: CURSOR };
     let mut cursor_retry = Instant::now();
     let mut check_at = Instant::now() + CHECK;
     let mut animate_at = Instant::now();
@@ -613,7 +721,7 @@ fn work<B: Backend>(
             }
         } else {
             let mut deadline = check_at;
-            if hidden == 0 && scenes.watches.values().any(|watch| watch.scene.animating()) {
+            if !lifecycle.capturing() && scenes.watches.values().any(|watch| watch.scene.animating()) {
                 deadline = deadline.min(animate_at);
             }
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -622,13 +730,29 @@ fn work<B: Backend>(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
-        let now = Instant::now();
-        let check = now >= check_at;
-        let animate = now >= animate_at && hidden == 0;
-        if check || animate {
-            scenes.sweep(backend, &mut process, now, check, animate);
-            if check { check_at = now + CHECK; }
-            if animate { animate_at = now + Duration::from_millis(25); }
+        if lifecycle.retired() {
+            break;
+        }
+        // Captures preempt both the draw loop and periodic geometry queries.
+        // Resume also happens here if its wake-up could not fit in the queue.
+        let capturing = lifecycle.capturing();
+        if hidden && !capturing {
+            if send(&mut process, json!(["hidden", false]), true).is_err() {
+                process = None;
+            }
+            hidden = false;
+        }
+        if !capturing {
+            let now = Instant::now();
+            let check = now >= check_at;
+            let animate = now >= animate_at;
+            if check || animate {
+                scenes.sweep(backend, &mut process, lifecycle, now, check, animate);
+                if check { check_at = now + CHECK; }
+                if animate { animate_at = now + Duration::from_millis(25); }
+            }
+        } else {
+            check_at = Instant::now() + CHECK;
         }
         if process.is_none() {
             scenes.watches.clear();
@@ -636,55 +760,46 @@ fn work<B: Backend>(
         let Some(event) = event else { continue };
         match event {
             Event::Edit(mut request, reply) => {
-                let result = if hidden > 0 && !(request.edit.is_query() || matches!(request.edit, Edit::Clear)) {
+                let result = if capturing && !(request.edit.is_query() || matches!(request.edit, Edit::Clear)) {
                     Err("the overlay cannot be edited while a screenshot is running".into())
                 } else {
-                    request.animate &= hidden == 0;
-                    scenes.edit(backend, &mut process, &mut start, request)
+                    request.animate &= !capturing;
+                    scenes.edit(backend, &mut process, lifecycle, &mut start, request)
                 };
                 let _ = reply.send(result);
             }
             Event::Hide(reply) => {
-                hidden += 1;
-                let result = if hidden == 1 {
-                    send(&mut process, json!(["hidden", true]), true)
-                } else {
-                    Ok(())
-                };
-                if result.is_err() {
+                if !hidden && send(&mut process, json!(["hidden", true]), true).is_err() {
                     process = None;
                     scenes.watches.clear();
                 }
-                let _ = reply.send(Ok(()));
+                hidden = true;
+                let result = if process.is_none() { lifecycle.stop(None) } else { Ok(()) };
+                let _ = reply.send(result);
             }
-            Event::Resume => {
-                hidden = hidden.saturating_sub(1);
-                if hidden == 0 && send(&mut process, json!(["hidden", false]), true).is_err() {
-                    process = None;
-                }
-            }
+            Event::Resume => (),
             Event::Cursor((x, y), count, hold) => {
-                if hidden == 0 {
-                    send_visual(&mut process, &mut cursor_retry, json!(["cursor", x, y, count, hold.map(|d| d.as_millis() as u64)]), &mut start);
+                if !capturing {
+                    send_visual(&mut process, &mut cursor_retry, json!(["cursor", x, y, count, hold.map(|d| d.as_millis() as u64)]), lifecycle, &mut start);
                 }
             }
             Event::ReleaseCursor((x, y)) => {
                 let _ = send(&mut process, json!(["release_cursor", x, y]), false);
             }
             Event::Drag(path, duration) => {
-                if hidden == 0 {
+                if !capturing {
                     let millis = duration.as_millis() as u64;
-                    send_visual(&mut process, &mut cursor_retry, json!(["drag", millis, path]), &mut start);
+                    send_visual(&mut process, &mut cursor_retry, json!(["drag", millis, path]), lifecycle, &mut start);
                 }
             }
             Event::CancelCursor => {
                 let _ = send(&mut process, json!(["cancel_cursor"]), false);
             }
             Event::Press(win, el) => {
-                if hidden == 0 {
+                if !capturing {
                     if let Ok(Some(rect)) = backend.frame(&win, &el) {
                         let (x, y) = rect.center();
-                        send_visual(&mut process, &mut cursor_retry, json!(["cursor", x, y, 1, null]), &mut start);
+                        send_visual(&mut process, &mut cursor_retry, json!(["cursor", x, y, 1, null]), lifecycle, &mut start);
                     }
                 }
             }
@@ -697,10 +812,11 @@ fn send_visual(
     process: &mut Option<Process>,
     retry: &mut Instant,
     command: Value,
-    start: &mut impl FnMut() -> Result<Process, String>,
+    lifecycle: &Arc<Lifecycle>,
+    start: &mut impl FnMut(&Arc<Lifecycle>) -> Result<Process, String>,
 ) {
     if process.is_none() && Instant::now() >= *retry {
-        *process = start().ok();
+        *process = start(lifecycle).ok();
         *retry = Instant::now() + TIMEOUT;
     }
     let _ = send(process, command, false);

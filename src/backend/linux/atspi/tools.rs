@@ -1206,27 +1206,37 @@ impl Bus {
             .map_err(|e| backend_error(&e, "scrolling the element into view"))
     }
 
-    pub(crate) fn focused_below(&self, root: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
-        // AT-SPI Collection.GetMatches: all bits in the state mask, other criteria empty,
-        // canonical tree order, one match. Qt may advertise Collection without implementing it.
+    fn first_collection_match(
+        &self, root: &AtspiRef, state: &[i32], roles: &[i32],
+    ) -> super::BusResult<Option<AtspiRef>> {
+        // Canonical tree order, one result, all bits in each supplied mask.
         let rule = (
-            vec![1i32 << state::FOCUSED, 0],
-            1i32,
+            state,
+            if state.is_empty() { 0i32 } else { 1i32 },
             BTreeMap::<String, String>::new(),
             0i32,
-            Vec::<i32>::new(),
-            0i32,
+            roles,
+            if roles.is_empty() { 0i32 } else { 1i32 },
             Vec::<String>::new(),
             0i32,
             false,
         );
-        if let Ok(matches) = self
-            .call(root, COLLECTION, "GetMatches", &(rule, 1u32, 1i32, true))
-            .and_then(|r| r.body().deserialize::<Vec<Reference>>())
-        {
-            if let Some(found) = matches.into_iter().find_map(|r| reference(r, self.epoch)) {
-                return Ok(Some(found));
-            }
+        let matches = self
+            .call(root, COLLECTION, "GetMatches", &(rule, 1u32, 1i32, true))?
+            .body().deserialize::<Vec<Reference>>()?;
+        Ok(matches.into_iter().find_map(|r| reference(r, self.epoch)))
+    }
+
+    pub(in crate::backend::linux) fn collection_has_password(
+        &self, root: &AtspiRef,
+    ) -> super::BusResult<bool> {
+        // ATSPI_ROLE_PASSWORD_TEXT is 40; role masks use 32-bit words.
+        self.first_collection_match(root, &[], &[0, 1 << 8, 0, 0]).map(|m| m.is_some())
+    }
+
+    pub(crate) fn focused_below(&self, root: &AtspiRef) -> BackendResult<Option<AtspiRef>> {
+        if let Ok(Some(found)) = self.first_collection_match(root, &[1i32 << state::FOCUSED, 0], &[]) {
+            return Ok(Some(found));
         }
         if let Some(tree) = self.bulk_tree(
             root,

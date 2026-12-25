@@ -307,6 +307,7 @@ impl Output {
             }
             Err(e)
                 if e.kind() == io::ErrorKind::Unsupported
+                    || e.raw_os_error() == Some(libc::ENOTSUP)
                     || matches!(
                         e.raw_os_error(),
                         Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)

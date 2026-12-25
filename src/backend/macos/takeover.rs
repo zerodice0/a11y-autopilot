@@ -486,9 +486,7 @@ enum PointerHit {
 
 fn ax_hit(at: CgPoint) -> Option<AxElement> {
     register_process();
-    let system = AxElement::system_wide();
-    system.set_timeout(0.2);
-    system.element_at(at.x, at.y).ok().flatten()
+    super::screen_ax_hit(at.x, at.y, 0.2).ok().flatten()
 }
 
 fn own_popup(mut hit: AxElement, pid: u32) -> bool {

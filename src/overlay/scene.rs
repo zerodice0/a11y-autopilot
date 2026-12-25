@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::raster::{self, Canvas, Point, Shape, Style};
@@ -9,6 +10,7 @@ pub(crate) const MARK_LIMIT: usize = 16_384;
 pub(crate) const POINT_LIMIT: usize = 2_048;
 pub(crate) const SCENE_POINTS: usize = 262_144;
 pub(crate) const COMMAND_BYTES: usize = 8 * 1024 * 1024;
+const DRAW_AREA: u64 = 32 * 1024 * 1024;
 const TILE: u32 = 256;
 const FADE: Duration = Duration::from_millis(180);
 
@@ -34,23 +36,52 @@ impl Mark {
         self.points
     }
 
-    fn draw(&self, canvas: &mut Canvas, offset: Point, opacity: f64, reveal: f64) {
+    fn area(&self, size: (u32, u32), offset: Option<Point>) -> u64 {
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        self.parts.iter().map(|(shape, style)| {
+            let r = shape.bounds(*style);
+            let (width, height) = if let Some(offset) = offset {
+                let r = raster::shifted(r, offset);
+                ((r.x+r.width).ceil().clamp(0.0, w) - r.x.floor().clamp(0.0, w),
+                 (r.y+r.height).ceil().clamp(0.0, h) - r.y.floor().clamp(0.0, h))
+            } else {
+                // Reserve the largest on-screen footprint during an animated move.
+                ((r.width.ceil()+1.0).min(w), (r.height.ceil()+1.0).min(h))
+            };
+            width as u64 * height as u64
+        }).sum()
+    }
+
+    fn draw(&self, canvas: &mut Canvas, offset: Point, opacity: f64, reveal: f64, check: &impl Fn() -> Result<(), String>) -> Result<(), String> {
         for (shape, style) in &self.parts {
             let mut style = *style;
             style.color[3] = (f64::from(style.color[3]) * opacity).round() as u8;
             if style.color[3] != 0 {
-                canvas.draw(shape, style, offset, reveal);
+                canvas.draw_checked(shape, style, offset, reveal, check)?;
             }
         }
+        Ok(())
     }
 }
 
-pub(crate) fn render(marks: &[Mark], width: u32, height: u32) -> Result<Pixels, String> {
-    let mut canvas = Canvas::new(width, height)?;
-    for m in marks {
-        m.draw(&mut canvas, (0.0, 0.0), 1.0, 1.0);
+pub(crate) fn render(marks: Vec<Mark>, width: u32, height: u32, check: &impl Fn() -> Result<(), String>) -> Result<Pixels, String> {
+    let mut scene = Scene::new(width, height)?;
+    let now = Instant::now();
+    scene.edit(Edit::Replace(marks, Duration::ZERO), &AtomicU64::new(0), now, false, check)?;
+    let mut pixels = Canvas::new(width, height)?.finish();
+    let stride = width as usize * 4;
+    for tile in scene.take_dirty() {
+        if let Some(((x, y), image)) = scene.tile(tile, now, check)? {
+            let offset = y as usize * stride + x as usize * 4;
+            let bytes = image.width as usize * 4;
+            for (y, row) in image.rgba.chunks_exact(bytes).enumerate() {
+                let start = offset + y * stride;
+                pixels.rgba[start..start + bytes].copy_from_slice(row);
+            }
+        }
     }
-    Ok(canvas.finish())
+    check()?;
+    Ok(pixels)
 }
 
 pub(crate) enum Edit {
@@ -103,6 +134,10 @@ enum Effect {
 }
 
 impl Entry {
+    fn area_offset(&self) -> Option<Point> {
+        (!matches!(self.effect, Some((_, Effect::Slide(_))))).then_some(self.offset)
+    }
+
     fn motion(&self, now: Instant) -> (Point, f64, f64, bool) {
         let Some((start, effect)) = self.effect else {
             return (self.offset, 1.0, 1.0, true);
@@ -175,25 +210,38 @@ impl Scene {
         self.entries.get(&id).is_some_and(|entry| !matches!(entry.effect, Some((_, Effect::Fade))))
     }
 
-    fn pick(&self, (x, y): Point) -> Option<MarkId> {
+    fn pick(&self, (x, y): Point, check: &impl Fn() -> Result<(), String>) -> Result<Option<MarkId>, String> {
         if x < 0.0 || y < 0.0 || x >= f64::from(self.size.0) || y >= f64::from(self.size.1) {
-            return None;
+            return Ok(None);
         }
-        // Test the settled geometry, rather than the timing of the current animation.
-        // Active slides may not be indexed at their final position yet.
         let tile = (x as u32 / TILE, y as u32 / TILE);
-        let hit = |id: MarkId| {
+        let hit = |id: MarkId| -> Result<bool, String> {
+            check()?;
             let entry = &self.entries[&id];
             let r = raster::shifted(entry.mark.bounds, entry.offset);
-            self.is_live(id) && r.contains(x, y) && {
-                let mut pixel = Canvas::at(1, 1, (x - 0.5, y - 0.5)).unwrap();
-                entry.mark.draw(&mut pixel, entry.offset, 1.0, 1.0);
-                pixel.finish().rgba[3] != 0
+            if !self.is_live(id) || !r.contains(x, y) {
+                return Ok(false);
             }
+            let mut pixel = Canvas::at(1, 1, (x - 0.5, y - 0.5)).unwrap();
+            entry.mark.draw(&mut pixel, entry.offset, 1.0, 1.0, check)?;
+            Ok(pixel.finish().rgba[3] != 0)
         };
-        let indexed = self.occupied.get(&tile).and_then(|ids| ids.iter().rev().copied().find(|&id| hit(id)));
-        let moving = self.active.iter().rev().copied().take_while(|id| indexed.is_none_or(|other| *id > other)).find(|&id| hit(id));
-        moving.or(indexed)
+        let mut indexed = None;
+        if let Some(ids) = self.occupied.get(&tile) {
+            for &id in ids.iter().rev() {
+                if hit(id)? {
+                    indexed = Some(id);
+                    break;
+                }
+            }
+        }
+        // Active slides may not be indexed at their settled position yet.
+        for &id in self.active.iter().rev().take_while(|&&id| indexed.is_none_or(|other| id > other)) {
+            if hit(id)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(indexed)
     }
 
     fn check_ids(&self, ids: &[MarkId]) -> Result<Vec<MarkId>, String> {
@@ -207,13 +255,14 @@ impl Scene {
         Ok(unique.into_iter().collect())
     }
 
-    pub(super) fn edit(&mut self, edit: Edit, next: &mut MarkId, now: Instant, animate: bool) -> Result<Receipt, String> {
+    pub(super) fn edit(&mut self, edit: Edit, next: &AtomicU64, now: Instant, animate: bool, check: &impl Fn() -> Result<(), String>) -> Result<Receipt, String> {
+        check()?;
         let mut receipt = Receipt { duration: edit.duration(), ..Default::default() };
         match edit {
-            Edit::Pick(at) => receipt.ids.extend(self.pick(at)),
+            Edit::Pick(at) => receipt.ids.extend(self.pick(at, check)?),
             Edit::List => receipt.marks.extend(self.entries.iter().filter(|(&id, _)| self.is_live(id)).map(|(&id, entry)| (id, entry.mark.kind))),
             Edit::Erase(at) => {
-                if let Some(id) = self.pick(at) {
+                if let Some(id) = self.pick(at, check)? {
                     self.remove(id, now, animate);
                     receipt.ids.push(id);
                 }
@@ -226,8 +275,17 @@ impl Scene {
             }
             Edit::Move(ids, (dx, dy)) => {
                 receipt.ids = self.check_ids(&ids)?;
+                let moved = receipt.ids.iter().copied().collect::<BTreeSet<_>>();
+                self.check_area(self.entries.iter().map(|(id, entry)| {
+                    let offset = if moved.contains(id) {
+                        (!animate).then_some((entry.offset.0+dx, entry.offset.1+dy))
+                    } else {
+                        entry.area_offset()
+                    };
+                    entry.mark.area(self.size, offset)
+                }))?;
                 for &id in &receipt.ids {
-                    let e = &mut self.entries.get_mut(&id).unwrap();
+                    let e = self.entries.get_mut(&id).unwrap();
                     let old = raster::shifted(e.mark.bounds, e.painted);
                     e.offset = (e.offset.0 + dx, e.offset.1 + dy);
                     e.effect = if animate {
@@ -246,6 +304,10 @@ impl Scene {
             Edit::Duplicate(ids, (dx, dy)) => {
                 let ids = self.check_ids(&ids)?;
                 self.check_capacity(ids.len(), ids.iter().map(|id| self.entries[id].mark.points).sum(), false)?;
+                self.check_area(self.areas().chain(ids.iter().map(|id| {
+                    let src = &self.entries[id];
+                    src.mark.area(self.size, Some((src.offset.0 + dx, src.offset.1 + dy)))
+                })))?;
                 for id in ids {
                     let src = &self.entries[&id];
                     receipt.ids.push(self.insert(next, src.mark.clone(), (src.offset.0 + dx, src.offset.1 + dy), now, animate));
@@ -264,6 +326,12 @@ impl Scene {
                 let replace = matches!(&edit, Edit::Replace(..));
                 let (Edit::Replace(marks, _) | Edit::Add(marks, _)) = edit else { unreachable!() };
                 self.check_capacity(marks.len(), marks.iter().map(|m| m.points).sum(), replace)?;
+                let new_areas = marks.iter().map(|m| m.area(self.size, Some((0.0, 0.0))));
+                if replace {
+                    self.check_area(new_areas)?;
+                } else {
+                    self.check_area(self.areas().chain(new_areas))?;
+                }
                 if replace {
                     self.entries.clear();
                     self.dirty.extend(self.occupied.keys());
@@ -289,9 +357,19 @@ impl Scene {
         Ok(())
     }
 
-    fn insert(&mut self, next: &mut MarkId, mark: Mark, offset: Point, now: Instant, animate: bool) -> MarkId {
-        *next += 1;
-        let id = *next;
+    fn areas(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.values().map(|e| e.mark.area(self.size, e.area_offset()))
+    }
+
+    fn check_area(&self, areas: impl Iterator<Item = u64>) -> Result<(), String> {
+        if areas.sum::<u64>() > DRAW_AREA {
+            return Err("invalid_arguments: visible annotation drawing area exceeds 33554432 pixel layers".into());
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, next: &AtomicU64, mark: Mark, offset: Point, now: Instant, animate: bool) -> MarkId {
+        let id = next.fetch_add(1, Ordering::Relaxed) + 1;
         self.index(id, raster::shifted(mark.bounds, offset), true);
         self.points += mark.points;
         self.entries.insert(id, Entry { mark, offset, painted: offset, effect: animate.then_some((now, Effect::Reveal)) });
@@ -347,18 +425,19 @@ impl Scene {
         std::mem::take(&mut self.dirty)
     }
 
-    pub(super) fn tile(&self, tile @ (x, y): Tile, now: Instant) -> Option<(Point, Pixels)> {
-        let ids = self.occupied.get(&tile)?;
+    pub(super) fn tile(&self, tile @ (x, y): Tile, now: Instant, check: &impl Fn() -> Result<(), String>) -> Result<Option<(Point, Pixels)>, String> {
+        check()?;
+        let Some(ids) = self.occupied.get(&tile) else { return Ok(None) };
         let (x, y) = (x * TILE, y * TILE);
         let origin = (f64::from(x), f64::from(y));
         let mut canvas = Canvas::at(TILE.min(self.size.0 - x), TILE.min(self.size.1 - y), origin).unwrap();
         for id in ids {
             let entry = &self.entries[id];
             let (_, opacity, reveal, _) = entry.motion(now);
-            entry.mark.draw(&mut canvas, entry.painted, opacity, reveal);
+            entry.mark.draw(&mut canvas, entry.painted, opacity, reveal, check)?;
         }
         let pixels = canvas.finish();
-        pixels.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0).then_some((origin, pixels))
+        Ok(pixels.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0).then_some((origin, pixels)))
     }
 }
 
@@ -378,7 +457,7 @@ mod tests {
     fn annotation_shapes_preserve_transparent_regions() {
         let r = mark(Shape::Rect(Rect::new(4.0, 4.0, 22.0, 22.0)), 3.0);
         let arc = mark(Shape::Arc((42.0, 16.0), 10.0, 0.0, std::f64::consts::FRAC_PI_2), 2.0);
-        let p = render(&[r, arc], 60, 40).unwrap();
+        let p = render(vec![r, arc], 60, 40, &|| Ok(())).unwrap();
         assert_eq!(alpha(&p, 4, 15), 255);
         assert!((1..128).contains(&alpha(&p, 15, 15)));
         assert_eq!(alpha(&p, 0, 0), 0);
@@ -388,12 +467,26 @@ mod tests {
     }
 
     #[test]
+    fn paint_limit_rejects_layered_fullscreen_fills_before_rasterization() {
+        let fill = mark(Shape::Box(Rect::new(0.0, 0.0, 4096.0, 4096.0), true), 0.0);
+        let check = || Ok(());
+        let mut scene = Scene::new(4096, 4096).unwrap();
+        let next = AtomicU64::new(0);
+        let now = Instant::now();
+        let error = scene.edit(Edit::Replace(vec![fill; 3], FADE), &next, now, false, &check)
+            .err().expect("the visible paint budget must be enforced before painting");
+        assert!(error.contains("visible annotation drawing area"));
+        assert!(scene.take_dirty().is_empty());
+        assert!(scene.edit(Edit::List, &next, now, false, &check).unwrap().marks.is_empty());
+    }
+
+    #[test]
     fn annotation_edits_preserve_ids_and_stack_and_dirty_only_changed_tiles() {
         let r = || mark(Shape::Box(Rect::new(4.0, 4.0, 20.0, 20.0), true), 0.0);
         let mut scene = Scene::new(1024, 256).unwrap();
-        let mut next = 0;
+        let next = AtomicU64::new(0);
         let now = Instant::now();
-        let mut edit = |scene: &mut Scene, op| scene.edit(op, &mut next, now, false);
+        let edit = |scene: &mut Scene, op| scene.edit(op, &next, now, false, &|| Ok(()));
         let first = edit(&mut scene, Edit::Replace(vec![r()], FADE)).unwrap().ids[0];
         let second = edit(&mut scene, Edit::Add(vec![r()], None)).unwrap().ids[0];
         assert_eq!(edit(&mut scene, Edit::Pick((10.0, 10.0))).unwrap().ids, [second]);

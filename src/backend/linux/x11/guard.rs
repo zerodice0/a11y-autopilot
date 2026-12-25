@@ -477,10 +477,12 @@ pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::ba
         return Err("XInput 2.0 cannot observe input during another client's device grab".into());
     }
     let devices = x(
-        x(watch.server.conn.xinput_xi_query_device(Device::ALL_MASTER), "listing X11 seats")?.reply(),
+        x(watch.server.conn.xinput_xi_query_device(Device::ALL), "listing X11 seats")?.reply(),
         "listing X11 seats",
     )?;
-    let mut pointers = devices.infos.iter().filter(|device| device.type_ == DeviceType::MASTER_POINTER);
+    let owned = super::background::owned_pointer(&watch.server, &devices.infos);
+    let mut pointers = devices.infos.iter()
+        .filter(|device| device.type_ == DeviceType::MASTER_POINTER && Some(device.deviceid) != owned);
     let pointer = pointers.next().filter(|_| pointers.next().is_none())
         .ok_or("cannot verify keyboard state on a display with more than one X11 seat")?
         .deviceid;

@@ -22,7 +22,6 @@ mod windows;
 use std::fmt::Display;
 
 use super::atspi::{AtspiRef, Bus};
-use super::password::{scan_password_fields, PasswordScan};
 use crate::backend::takeover::TakeoverError;
 
 pub use capture::capture;

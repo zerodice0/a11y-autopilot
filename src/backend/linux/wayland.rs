@@ -4,6 +4,7 @@ mod activity;
 mod banner;
 mod capture;
 pub(super) mod ei;
+mod held_input;
 mod idle;
 mod keymap;
 mod kwin;
@@ -19,6 +20,7 @@ mod wire;
 use super::password;
 pub(super) use banner::{show as show_banner, worker as banner_worker};
 pub(super) use capture::{stream, stream_support};
+pub use held_input::{run_child as run_held_input_worker, SUBCOMMAND as HELD_INPUT_WORKER};
 
 use std::sync::Arc;
 use std::thread;
@@ -89,6 +91,21 @@ pub(super) fn input_watch_support() -> Result<(), String> {
     }
 }
 
+pub(super) fn control_guard(activity: &Activity) -> Result<Box<dyn InputGuard>, TakeoverError> {
+    input_watch_support().map_err(TakeoverError::unavailable)?;
+    let observer = match Desktop::connect() {
+        Desktop::KWin(kwin) => Some(Observer::KWin(kwin)),
+        Desktop::Umbriel => umbriel::displays()
+            .and_then(pointer::Pointer::start)
+            .ok()
+            .map(Observer::Umbriel),
+        Desktop::Sway(_) | Desktop::Generic => None,
+    };
+    activity.control(observer)
+        .map(|guard| Box::new(guard) as Box<dyn InputGuard>)
+        .map_err(TakeoverError::unavailable)
+}
+
 pub(super) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
     let mut idle = idle::Idle::open()?;
     idle.subscribe(quiet.as_millis() as u32)?;
@@ -124,23 +141,42 @@ pub(super) fn ax_keyboard_window(bus: &Bus) -> BackendResult<Option<WindowInfo<A
         .map_err(|e| atspi::backend_error(&e, context))?;
     let candidates: Vec<_> = roots.iter().map(|(root, _)| Some(root.clone())).collect();
     let mut active = None;
+    let mut incomplete = None;
     for ((root, pid), rows) in roots.into_iter().zip(bus.top_levels_many(&candidates)) {
-        for (element, title) in rows.map_err(|e| atspi::backend_error(&e, context))? {
-            let words = bus.state_before(&element, deadline).map_err(|e| atspi::backend_error(&e, context))?;
-            if atspi::state::has(&words, ACTIVE) && !atspi::state::has(&words, atspi::state::ICONIFIED) {
-                if active.is_some() {
-                    return Err(BackendError::failed("AT-SPI reported more than one active Wayland window"));
-                }
-                let name = bus.name(&root).map_err(|e| atspi::backend_error(&e, context))?.unwrap_or_default();
-                let app = super::accessible_app(&root, pid, name);
-                if let Some(reason) = safety::forbidden_reason(&app) {
-                    return Err(BackendError::new(crate::backend::ErrorKind::Permission, reason));
-                }
-                active = Some(WindowInfo { element, title: title.unwrap_or_default(), app });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                incomplete.get_or_insert_with(|| atspi::backend_error(&error, context));
+                continue;
             }
+        };
+        for (element, title) in rows {
+            let words = match bus.state_before(&element, deadline) {
+                Ok(words) => words,
+                Err(error) => {
+                    incomplete.get_or_insert_with(|| atspi::backend_error(&error, context));
+                    continue;
+                }
+            };
+            if !atspi::state::has(&words, ACTIVE) || atspi::state::has(&words, atspi::state::ICONIFIED) {
+                continue;
+            }
+            let name = bus.name(&root).unwrap_or_else(|error| {
+                incomplete.get_or_insert_with(|| atspi::backend_error(&error, context));
+                None
+            }).unwrap_or_default();
+            let app = super::accessible_app(&root, pid, name);
+            if let Some(reason) = safety::forbidden_reason(&app) {
+                return Err(BackendError::new(crate::backend::ErrorKind::Permission, reason));
+            }
+            if active.is_some() {
+                incomplete.get_or_insert_with(|| BackendError::failed("AT-SPI reported more than one active Wayland window"));
+            }
+            active = Some(WindowInfo { element, title: title.unwrap_or_default(), app });
         }
     }
-    Ok(active)
+    // An unreadable or second window must not hide a known protected app.
+    incomplete.map_or(Ok(active), Err)
 }
 
 /// Lists compositor toplevels whether or not their apps register with AT-SPI.
@@ -305,6 +341,7 @@ enum Input {
     Portal(RemoteDesktop),
     Umbriel(Option<Box<umbriel::Input>>),
     Direct(Option<ei::Sender>),
+    Held(Option<held_input::HeldInput>),
 }
 
 impl Input {
@@ -312,6 +349,7 @@ impl Input {
         match self {
             Self::Portal(portal) => portal.streams.iter().any(|(_, rect)| rect.contains(x, y)),
             Self::Direct(sender) => sender.as_ref().is_some_and(|sender| sender.contains(x, y)),
+            Self::Held(sender) => sender.as_ref().is_some_and(|sender| sender.bounds.iter().any(|rect| rect.contains(x, y))),
             Self::Umbriel(input) => input.as_ref().is_some_and(|input| {
                 input
                     .displays
@@ -333,7 +371,31 @@ impl Input {
         }
     }
 
+    fn send(&mut self, event: Hold, down: bool) -> Outcome {
+        match self {
+            Self::Held(Some(sender)) => return sender.send(event, down),
+            Self::Direct(Some(sender)) => return match event {
+                Hold::Key(code) => sender.key(code, down),
+                Hold::Button(code) => sender.button(code, down),
+            }.map_err(TakeoverError::failed),
+            _ => {}
+        }
+        self.deliver(
+            |portal| match event {
+                Hold::Key(key) => portal.keycode(key, down),
+                Hold::Button(button) => portal.button(button, down),
+            },
+            |input| match event {
+                Hold::Key(key) => input.keycode(key, down),
+                Hold::Button(button) => input.button(button, down),
+            },
+        )
+    }
+
     fn motion(&mut self, x: f64, y: f64) -> Outcome {
+        if let Self::Held(Some(sender)) = self {
+            return sender.motion(x, y);
+        }
         if let Self::Direct(Some(sender)) = self {
             return sender.motion(x, y).map_err(TakeoverError::failed);
         }
@@ -341,6 +403,9 @@ impl Input {
     }
 
     fn scroll(&mut self, axis: u32, ticks: i32) -> Outcome {
+        if let Self::Held(Some(sender)) = self {
+            return sender.scroll(axis, ticks);
+        }
         if let Self::Direct(Some(sender)) = self {
             return sender.scroll(axis, ticks).map_err(TakeoverError::failed);
         }
@@ -353,6 +418,7 @@ impl Input {
     fn close(&mut self) -> bool {
         match self {
             Self::Portal(portal) => portal.close(),
+            Self::Held(sender) => sender.take().is_none_or(|mut sender| sender.close()),
             Self::Direct(sender) => {
                 sender.take();
                 true
@@ -517,6 +583,7 @@ pub fn begin(
     bus: Arc<Bus>,
     target: SessionTarget<'_, AtspiRef>,
     activity: Activity,
+    held: bool,
 ) -> Result<Box<dyn InputSession>, TakeoverError> {
     let desktop = Desktop::connect();
     if matches!((&desktop, &target), (Desktop::Generic, SessionTarget::Window(_))) {
@@ -544,13 +611,22 @@ pub fn begin(
     } else {
         None
     };
+    let route = desktop.generic().then(generic_route).transpose()?;
+    let required_banner = if matches!(route, Some(Route::Virtual | Route::Direct)) {
+        Some(Banner::start().map_err(banner_error)?)
+    } else {
+        None
+    };
     let mut synchronized_portal = false;
     let mut input = match desktop {
+        Desktop::KWin(_) if held => Input::Held(Some(held_input::HeldInput::start("kwin")?)),
+        Desktop::Umbriel if held => Input::Held(Some(held_input::HeldInput::start("umbriel")?)),
+        _ if held => return Err(TakeoverError::unavailable("this Wayland compositor cannot maintain a verified held gesture")),
         Desktop::KWin(_) => Input::Portal(RemoteDesktop::start()?),
         Desktop::Umbriel => Input::Umbriel(Some(Box::new(
             umbriel::Input::start().map_err(TakeoverError::unavailable)?,
         ))),
-        Desktop::Sway(_) | Desktop::Generic => match generic_route()? {
+        Desktop::Sway(_) | Desktop::Generic => match route.expect("the generic input route was selected") {
             Route::Portal => {
                 let mut remote = RemoteDesktop::start()?;
                 synchronized_portal = remote.connect_eis_generic()?;
@@ -562,10 +638,18 @@ pub fn begin(
             Route::Direct => Input::Direct(Some(ei::Sender::from_env().map_err(TakeoverError::unavailable)?)),
         },
     };
-    let (banner, banner_warning) = match Banner::start() {
+    let (banner, banner_warning) = match required_banner.map_or_else(Banner::start, Ok) {
         Ok(banner) => (Some(banner), None),
-        Err(e) if desktop.generic() => (None, Some(format!("The Wayland takeover banner is unavailable: {e}. Use the compositor's sharing indicator, if present."))),
-        Err(e) => return Err(TakeoverError::new(Kind::Banner, format!("cannot show the Wayland takeover banner: {e}"))),
+        Err(e) => {
+            // GNOME Shell shows the active Remote Desktop share. Do not infer
+            // an indicator from EIS itself or from an arbitrary portal backend.
+            let sharing = matches!(desktop, Desktop::Generic)
+                && matches!(&input, Input::Portal(remote) if remote.has_gnome_sharing_indicator());
+            if !sharing {
+                return Err(banner_error(e));
+            }
+            (None, Some(format!("The Wayland takeover banner is unavailable: {e}. GNOME's sharing indicator is used instead.")))
+        }
     };
     let (previous_active, saved_pointer) = if matches!(desktop, Desktop::Generic) {
         (None, None)
@@ -573,31 +657,47 @@ pub fn begin(
         let saved = desktop.snapshot().map_err(activation)?;
         (saved.active, saved.pointer)
     };
-    let observer = match (&desktop, &input) {
-        (Desktop::KWin(kwin), _) => Some(Observer::KWin(kwin.clone())),
-        (_, Input::Umbriel(Some(input))) => {
-            pointer::Pointer::start(input.displays.clone())
-                .ok()
-                .map(Observer::Umbriel)
+    let controlling = activity.controlling();
+    let idle = (!controlling).then(idle::Idle::open);
+    let synchronized = if controlling || idle.as_ref().is_some_and(Result::is_ok) {
+        match &mut input {
+            Input::Portal(_) if desktop.generic() => synchronized_portal,
+            Input::Portal(portal) => portal.connect_eis()?,
+            Input::Umbriel(_) | Input::Direct(_) | Input::Held(_) => true,
         }
-        _ => None,
+    } else {
+        false
     };
-    let idle = match idle::Idle::open() {
-        Ok(idle) => {
-            let synchronized = match &mut input {
-                Input::Portal(_) if desktop.generic() => synchronized_portal,
-                Input::Portal(portal) => portal.connect_eis()?,
-                Input::Umbriel(_) | Input::Direct(_) => true,
-            };
-            if synchronized {
-                Ok(idle)
-            } else {
-                Err("the input portal could not synchronize its own events".into())
+    let previous_pointer = if let Some(idle) = idle {
+        let observer = match (&desktop, &input) {
+            (Desktop::KWin(kwin), _) => Some(Observer::KWin(kwin.clone())),
+            (_, Input::Umbriel(Some(input))) => {
+                pointer::Pointer::start(input.displays.clone()).ok().map(|pointer| {
+                    Observer::Umbriel(if matches!(desktop, Desktop::Sway(_)) {
+                        pointer.require_consistent_position()
+                    } else {
+                        pointer
+                    })
+                })
             }
+            (Desktop::Umbriel, Input::Held(_)) => umbriel::displays()
+                .and_then(pointer::Pointer::start)
+                .ok()
+                .map(Observer::Umbriel),
+            _ => None,
+        };
+        let idle = idle.and_then(|idle| synchronized.then_some(idle)
+            .ok_or_else(|| "the input portal could not synchronize its own events".into()));
+        activity.arm(observer, idle, saved_pointer)
+    } else {
+        if !synchronized {
+            return Err(TakeoverError::unavailable("the input portal could not synchronize its own events"));
         }
-        Err(error) => Err(error),
+        if activity.interruption().is_some() {
+            return Err(TakeoverError::new(Kind::Stopped, "seat activity ended Wayland control"));
+        }
+        saved_pointer.or_else(|| activity.position())
     };
-    let previous_pointer = activity.arm(observer, idle, saved_pointer);
     // Keep Umbriel conservative until the first guarded keyboard operation.
     let ime_may_grab = matches!(desktop, Desktop::Umbriel);
     let session = Takeover {
@@ -608,6 +708,8 @@ pub fn begin(
         generic_displays,
         banner,
         banner_warning,
+        pointer_focus_unverified: false,
+        sway_layer_info_missing: false,
         previous_active,
         previous_pointer,
         last_pointer: None,
@@ -648,6 +750,18 @@ fn activation(e: impl Into<String>) -> TakeoverError {
     TakeoverError::new(Kind::Activation, e)
 }
 
+fn banner_error(error: String) -> TakeoverError {
+    TakeoverError::new(Kind::Banner, format!("cannot show the Wayland takeover banner: {error}"))
+}
+
+fn ax_input_error(error: BackendError) -> TakeoverError {
+    if error.kind == crate::backend::ErrorKind::Permission {
+        TakeoverError::new(Kind::Obstructed, error.message)
+    } else {
+        TakeoverError::failed(error.message)
+    }
+}
+
 struct Target {
     id: String,
     element: AtspiRef,
@@ -662,6 +776,8 @@ struct Takeover {
     target: Option<Target>,
     banner: Option<Banner>,
     banner_warning: Option<String>,
+    pointer_focus_unverified: bool,
+    sway_layer_info_missing: bool,
     previous_active: Option<String>,
     previous_pointer: Option<(f64, f64)>,
     last_pointer: Option<(f64, f64)>,
@@ -837,13 +953,22 @@ impl Takeover {
             if self.activity.observe(self.activity.position()) {
                 return Err(TakeoverError::new(Kind::FocusLost, "the pointer moved outside the Wayland takeover; nothing was sent"));
             }
-            if keyboard {
-                let window = ax_keyboard_window(&self.bus).map_err(|e| TakeoverError::failed(e.message))?
-                    .ok_or_else(|| TakeoverError::new(Kind::FocusLost, "AT-SPI could not establish keyboard focus; no key was sent"))?;
-                scan_password_fields(&self.bus, &window.element).1?;
-                let current = ax_keyboard_window(&self.bus).map_err(|e| TakeoverError::failed(e.message))?;
-                if current.is_none_or(|current| current.element != window.element) {
-                    return Err(TakeoverError::new(Kind::FocusLost, "the active AT-SPI window changed during the password field check; no key was sent"));
+            if keyboard || point.is_some() {
+                match ax_keyboard_window(&self.bus) {
+                    Ok(Some(window)) if keyboard => {
+                        scan_password_fields(&self.bus, &window.element).1?;
+                        let current = ax_keyboard_window(&self.bus).map_err(ax_input_error)?;
+                        if current.is_none_or(|current| current.element != window.element) {
+                            return Err(TakeoverError::new(Kind::FocusLost, "the active AT-SPI window changed during the password field check; no key was sent"));
+                        }
+                    }
+                    Err(error) if keyboard || error.kind == crate::backend::ErrorKind::Permission => {
+                        return Err(ax_input_error(error));
+                    }
+                    Ok(None) if keyboard => return Err(TakeoverError::new(Kind::FocusLost,
+                        "AT-SPI could not establish keyboard focus; no key was sent")),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => self.pointer_focus_unverified = true,
                 }
             }
             return Ok(());
@@ -880,6 +1005,9 @@ impl Takeover {
             window_safety(active)?;
         }
         if let Some((x, y)) = point {
+            // Sway's published IPC describes tree nodes but not layer-shell
+            // hit regions. GET_SEATS still lets us reject non-tree key focus.
+            self.sway_layer_info_missing |= matches!(self.desktop, Desktop::Sway(_));
             observe_presentation(&mut self.presented, active.map(Window::frame));
             if !self.input.supports_point(x, y) {
                 return Err(TakeoverError::new(
@@ -969,6 +1097,9 @@ impl Takeover {
             let current = self.desktop.snapshot().map_err(TakeoverError::failed)?;
             if current.active.as_deref() != Some(active.id.as_str()) {
                 return Err(TakeoverError::new(Kind::FocusLost, "the focused window changed while checking for a password field; no key was sent"));
+            }
+            if let Desktop::Sway(sway) = &self.desktop {
+                sway.check_keyboard_focus(&active.id)?;
             }
         }
         Ok(())
@@ -1162,22 +1293,7 @@ impl Takeover {
     }
 
     fn send_raw(&mut self, event: Hold, down: bool) -> Outcome {
-        if let Input::Direct(Some(sender)) = &mut self.input {
-            return match event {
-                Hold::Key(code) => sender.key(code, down),
-                Hold::Button(code) => sender.button(code, down),
-            }.map_err(TakeoverError::failed);
-        }
-        self.input.deliver(
-            |portal| match event {
-                Hold::Key(key) => portal.keycode(key, down),
-                Hold::Button(button) => portal.button(button, down),
-            },
-            |input| match event {
-                Hold::Key(key) => input.keycode(key, down),
-                Hold::Button(button) => input.button(button, down),
-            },
-        )
+        self.input.send(event, down)
     }
 
     fn gesture_hold(&mut self, name: HeldGesture, event: Hold) -> Outcome {
@@ -1233,7 +1349,7 @@ enum HeldGesture {
     Button(Button),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 enum Hold {
     Key(i32),
     Button(i32),
@@ -1801,6 +1917,12 @@ impl InputSession for Takeover {
             warnings.push(error.message);
         }
         warnings.extend(self.banner_warning.take());
+        if self.sway_layer_info_missing {
+            warnings.push("Sway IPC does not expose layer-shell surface geometry; layers covering the pointer target could not be checked.".into());
+        }
+        if self.pointer_focus_unverified {
+            warnings.push("AT-SPI could not identify the active Wayland window; the check for a protected app could not be completed before pointer input.".into());
+        }
         if matches!(self.desktop, Desktop::Generic) && self.last_pointer.is_some() {
             warnings.push("The Wayland compositor did not expose what was under the pointer; its target and password-field hit test could not be verified.".into());
         }
@@ -1831,8 +1953,20 @@ impl InputSession for Takeover {
                         (self.last_pointer, pointer, self.previous_pointer)
                     {
                         if !intervened && same_point(last, current) {
-                            if let Err(e) = self.input.motion(previous.0, previous.1) {
+                            let restored = if self.activity.controlling() {
+                                self.motion(previous)
+                            } else {
+                                self.input.motion(previous.0, previous.1)
+                            };
+                            if let Err(e) = restored {
                                 warnings.push(format!("could not restore the pointer: {e}"));
+                            } else if matches!(self.desktop, Desktop::Sway(_)) && !same_point(current, previous) {
+                                // The Wayland acknowledgement precedes the cursor plane update.
+                                // Keep the lease until the next plan can sample the restored point.
+                                let deadline = Instant::now() + Duration::from_millis(70);
+                                if !self.activity.confirm_cursor_restore(previous, deadline) {
+                                    warnings.push("Sway did not confirm the restored pointer position.".into());
+                                }
                             }
                         }
                     } else if self.last_pointer.is_some() && !matches!(self.desktop, Desktop::KWin(_)) {

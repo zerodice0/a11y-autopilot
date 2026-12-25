@@ -377,7 +377,7 @@ fn operator_idle_wait_rechecks_and_never_starts_on_timeout_or_cancellation() {
         let e = engine(fake, "takeover-idle");
         let plan = parse_run_args(&json!({
             "window": first_window(&e), "waitForIdleMs": 10, "idleTimeoutMs": timeout,
-            "items": [{"steps": [{"op":"key", "key":"x", "takeover":true}]}]
+            "items": [{"steps": [{"op":"key", "key":"x", "name":"plus", "takeover":true}]}]
         })).unwrap();
         let token = CancelToken::new();
         let report = thread::scope(|scope| {
@@ -397,6 +397,192 @@ fn operator_idle_wait_rechecks_and_never_starts_on_timeout_or_cancellation() {
             assert_eq!(s.takeover.inputs.len(), usize::from(sent));
         });
     }
+}
+
+#[test]
+fn input_safety_optional_idle_loss_stops_the_entire_plan() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        s.takeover.idle.push_back(false);
+        s.nodes[c.plus].frame = Some(Rect::new(40.0, 30.0, 20.0, 20.0));
+    });
+    let e = engine(fake, "optional-idle-loss");
+    let report = run(&e, json!({
+        "window": first_window(&e), "waitForIdleMs": 5, "idleTimeoutMs": 15,
+        "items": [
+            {"steps": [
+                {"op":"click","name":"plus","takeover":true,"optional":true},
+                {"op":"press","name":"plus"}
+            ]},
+            {"steps": [{"op":"press","name":"other"}]}
+        ]
+    }));
+    assert!(e.backend.log().is_empty(), "an unlocked plan sent input");
+    assert_eq!(report.failures[0].reason, "user_active");
+    assert_eq!(report.to_json()["notRun"], 1);
+    assert!(report.to_json()["skipped"].is_null());
+}
+
+#[test]
+fn input_safety_optional_cannot_hide_an_incomplete_type_or_nested_action() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        s.background.available = true;
+        s.background.input_errors.extend([None, Some(TakeoverErrorKind::FocusLost)]);
+    });
+    let e = engine(fake, "optional-partial-type");
+    let report = run(&e, json!({"window":first_window(&e),"items":[
+        {"steps":[
+            {"op":"type","text":"abcdefghijklmnopq","background":true,"optional":true},
+            {"op":"press","name":"plus"}
+        ]},
+        {"steps":[
+            {"op":"repeat","times":1,"optional":true,"steps":[
+                {"op":"press","name":"other"},
+                {"op":"press","name":"Missing"}
+            ]},
+            {"op":"press","name":"plus"}
+        ]}
+    ]}));
+    assert_eq!(report.failures.iter().map(|f| f.reason.as_str()).collect::<Vec<_>>(), ["focus_lost", "not_found"]);
+    assert!(report.to_json()["skipped"].is_null());
+    assert_eq!(e.backend.with(|s| s.takeover.inputs.clone()), ["type:abcdefghijklmnop"]);
+    assert_eq!(e.backend.log(), [format!("press:{}", c.other)]);
+}
+
+#[test]
+fn input_safety_secure_recipient_cannot_reuse_focus_during_a_pending_click() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let protected = s.add_node(Some(c.window), "securetextfield", Some("Password"));
+        s.nodes[protected].secure = true;
+        s.nodes[protected].focused = true;
+        s.nodes[c.other].frame = Some(Rect::new(90.0, 70.0, 20.0, 20.0));
+        s.next_focus.extend([Ok(Some(protected)), Ok(Some(protected)), Ok(Some(c.other))]);
+    });
+    let mut e = engine(fake, "delayed-secure-focus");
+    e.policy.allow_secure_input = true;
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"click","name":"other","takeover":true},
+        {"op":"type","name":"Password","text":"must-not-be-sent","takeover":true}
+    ]}]}));
+    assert_eq!(report.failures[0].reason, "secure_field");
+    assert!(!report.to_json().to_string().contains("must-not-be-sent"));
+    assert_eq!(e.backend.with(|s| s.takeover.inputs.len()), 1);
+}
+
+#[test]
+fn input_safety_idle_wait_revalidates_drag_targets_and_untargeted_focus() {
+    for (drag, background) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        fake.with(|s| {
+            s.takeover.idle.push_back(true);
+            s.background.available = true;
+            if background {
+                s.background.input_errors.push_back(Some(TakeoverErrorKind::BackgroundUnavailable));
+            }
+            s.nodes[c.plus].focused = true;
+            s.nodes[c.plus].frame = Some(Rect::new(40.0, 30.0, 20.0, 20.0));
+            s.nodes[c.other].frame = Some(Rect::new(90.0, 70.0, 20.0, 20.0));
+            s.idle_effect = Some(Box::new(move |s| {
+                if drag {
+                    s.nodes[c.plus].name = Some("Recycled document".into());
+                } else {
+                    s.nodes[c.plus].focused = false;
+                    s.nodes[c.other].focused = true;
+                }
+            }));
+        });
+        let e = engine(fake, "idle-revalidates-target");
+        let step = if drag {
+            json!({"op":"drag","from":{"name":"plus"},"to":{"name":"other"},"background":background,"takeover":true})
+        } else {
+            json!({"op":"type","text":"wrong destination","background":background,"takeover":true})
+        };
+        let report = run(&e, json!({"window":first_window(&e),"waitForIdleMs":5,
+            "items":[{"steps":[step]}]
+        }));
+        assert!(e.backend.with(|s| s.takeover.inputs.is_empty()));
+        assert_eq!(report.failures.len(), 1, "{report:?}");
+        assert!(matches!(report.failures[0].reason.as_str(), "not_found" | "stale_ref" | "focus_lost"));
+    }
+}
+
+#[test]
+fn input_safety_menu_cleanup_does_not_send_escape_after_the_menu_closes() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let menu = fake.with(|s| {
+        s.takeover.idle.push_back(true);
+        s.idle_effect = Some(Box::new(move |s| {
+            s.open_menus.remove(&c.window);
+        }));
+        s.add_node(None, "menu", Some("Popup"))
+    });
+    fake.on_perform(move |s, el, _| {
+        if el == c.plus {
+            s.open_menus.insert(c.window, vec![menu]);
+        }
+    });
+    let e = engine(fake, "idle-menu-cleanup");
+    let report = run(&e, json!({"window":first_window(&e),"waitForIdleMs":5,
+        "items":[{"steps":[
+            {"op":"press","name":"plus","menu":["Missing"],"takeover":true,"optional":true},
+            {"op":"press","name":"other"}
+        ]}]
+    }));
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+    assert!(e.backend.inputs().is_empty(), "Escape went to a closed menu");
+    assert_eq!(report.failures[0].reason, "not_found");
+}
+
+#[test]
+fn input_safety_idle_fallback_does_not_retarget_password_input() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        s.takeover.idle.push_back(true);
+        s.background.available = true;
+        s.background.input_errors.push_back(Some(TakeoverErrorKind::BackgroundUnavailable));
+        let field = s.add_node(Some(c.window), "textfield", Some("Login"));
+        s.nodes[field].secure = true;
+        s.nodes[field].focused = true;
+        s.idle_effect = Some(Box::new(move |s| s.nodes[field].secure = false));
+    });
+    let mut e = engine(fake, "idle-password-fallback");
+    e.policy.allow_secure_input = true;
+    let report = run(&e, json!({"window":first_window(&e),"waitForIdleMs":5,
+        "items":[{"steps":[
+            {"op":"type","name":"Login","text":"password-entry","background":true,"takeover":true}
+        ]}]
+    }));
+    assert_eq!(report.failures[0].reason, "secure_field");
+    assert!(e.backend.inputs().is_empty());
+}
+
+#[test]
+fn input_safety_tab_can_move_out_of_the_explicit_password_field() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| {
+        let protected = s.add_node(Some(c.window), "securetextfield", Some("Password"));
+        s.nodes[protected].secure = true;
+        s.nodes[protected].focused = true;
+        s.focus_on_tab = Some(c.other);
+    });
+    let mut e = engine(fake, "leave-explicit-password");
+    e.policy.allow_secure_input = true;
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"type","name":"Password","text":"password-entry","takeover":true},
+        {"op":"key","key":"tab","name":"Password","takeover":true},
+        {"op":"type","text":"ordinary-field","takeover":true}
+    ]}]}));
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(e.backend.with(|s| s.takeover.inputs.clone()), ["type:password-entry", "key:tab", "type:ordinary-field"]);
 }
 
 #[test]

@@ -139,13 +139,23 @@ impl Desktop {
     fn event(&mut self, event: Event) -> Result<(), String> {
         let now = Instant::now();
         match event {
-            Event::Tiles(cleared, tiles) => {
+            Event::Tiles(cleared, tiles, deadline) => {
+                let check = || {
+                    if deadline.is_some_and(|limit| super::monotonic_nanos() >= limit) {
+                        Err("the annotation drawing deadline expired".to_string())
+                    } else {
+                        Ok(())
+                    }
+                };
+                check()?;
                 for id in cleared {
+                    check()?;
                     self.tiles.remove(&id);
                     self.platform.clear(id)?;
                 }
                 if !self.hidden {
                     for (id, tile) in &tiles {
+                        check()?;
                         self.platform.tile(*id, tile.rect, &tile.pixels)?;
                     }
                     self.platform.sync()?;
@@ -266,7 +276,7 @@ impl Desktop {
 }
 
 enum Event {
-    Tiles(Vec<u32>, Vec<(u32, Tile)>),
+    Tiles(Vec<u32>, Vec<(u32, Tile)>, Option<u64>),
     Hidden(bool),
     Cursor(Point, u32, Option<Duration>),
     ReleaseCursor(Point),
@@ -312,7 +322,7 @@ fn read(input: &mut impl BufRead, line: &mut String) -> Result<Option<Event>, St
                 input.read_exact(&mut rgba).map_err(|e| e.to_string())?;
                 tiles.push((id(&v[0])?, Tile { rect, pixels: Pixels { width: width as u32, height: height as u32, rgba } }));
             }
-            Event::Tiles(cleared, tiles)
+            Event::Tiles(cleared, tiles, data.get(3).and_then(Value::as_u64))
         }
         Some("hidden") => Event::Hidden(boolean(1)?),
         Some("cursor") => Event::Cursor((num(1)?, num(2)?), uint(3)?, value(4)?.as_u64().map(Duration::from_millis)),
@@ -456,4 +466,42 @@ pub(crate) fn linux_reduced_motion() -> bool {
         &["get", "org.gnome.desktop.interface", "enable-animations"],
         "false",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NeverPaint;
+
+    impl Surfaces for NeverPaint {
+        fn show(&mut self, _: u32, _: Rect, _: &Pixels) -> Result<(), String> {
+            panic!("expired work must not touch the compositor")
+        }
+        fn clear(&mut self, _: u32) -> Result<(), String> {
+            panic!("expired work must not remove an existing surface")
+        }
+        fn sync(&mut self) -> Result<(), String> {
+            panic!("expired work must not touch the compositor")
+        }
+        fn reduced_motion(&self) -> bool { false }
+    }
+
+    #[test]
+    fn expired_edit_never_reaches_the_compositor() {
+        let mut desktop = Desktop {
+            platform: Box::new(NeverPaint),
+            tiles: HashMap::new(),
+            cursor: None,
+            hidden: false,
+            reduced: false,
+            dark_cursor: false,
+            cursor_failed: false,
+            last_point: None,
+        };
+        let tile = Tile { rect: Rect::new(0.0, 0.0, 1.0, 1.0), pixels: Pixels::new(1, 1, vec![255; 4]).unwrap() };
+        let error = desktop.event(Event::Tiles(vec![1], vec![(2, tile)], Some(0))).unwrap_err();
+        assert!(error.contains("deadline expired"));
+        assert!(desktop.tiles.is_empty());
+    }
 }

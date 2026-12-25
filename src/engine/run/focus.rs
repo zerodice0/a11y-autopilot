@@ -41,11 +41,11 @@ pub(super) struct PendingFocus<E> {
 }
 
 impl<E> PendingFocus<E> {
-    pub(super) fn secure(element: E) -> Self {
+    pub(super) fn after_secure_input(element: E, shifts_focus: bool) -> Self {
         Self {
-            risk: FocusRisk::Secure(element),
-            before: None,
-            chained: false,
+            risk: FocusRisk::Unverified,
+            before: Some(Some(element)),
+            chained: shifts_focus,
         }
     }
 }
@@ -75,7 +75,14 @@ impl<E: Clone> TypedEditor<E> {
 }
 
 fn secure_focus() -> Flow {
-    fail("secure_field", "keyboard focus after the previous action could not be verified as nonsecure; no key was sent")
+    unsent("secure_field", "keyboard focus after the previous action could not be verified as nonsecure; no key was sent")
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct FocusSnapshot<E> {
+    active_window: Option<E>,
+    target_window: E,
+    target_focus: E,
 }
 
 impl<B: Backend> Engine<B> {
@@ -86,6 +93,46 @@ impl<B: Backend> Engine<B> {
         match &ctx.current {
             Current::Window(_, window) => Ok(Some(Cow::Borrowed(window))),
             Current::Display(_) => self.backend.keyboard_window().map(|w| w.map(Cow::Owned)),
+        }
+    }
+
+    pub(super) fn idle_focus(&self, ctx: &RunCtx<'_, B::Element>) -> Option<FocusSnapshot<B::Element>> {
+        let active = self.backend.keyboard_window().ok()?;
+        let window = match &ctx.current {
+            Current::Window(_, window) => window,
+            Current::Display(_) => active.as_ref()?,
+        };
+        Some(FocusSnapshot {
+            active_window: active.as_ref().map(|w| w.element.clone()),
+            target_window: window.element.clone(),
+            target_focus: self.backend.focused_element(window).ok()??,
+        })
+    }
+
+    /// A secure recipient must remain both focused and secure throughout a
+    /// quiet interval if an earlier action might still move keyboard focus.
+    pub(super) fn confirm_secure_focus(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        expected: &B::Element,
+    ) -> Result<(), Flow> {
+        let confirm_until = ctx.pending_focus.as_ref().map(|_| Instant::now() + FOCUS_DEADLINE);
+        loop {
+            self.check_stop(ctx)?;
+            let sample = Instant::now();
+            let verified = self.keyboard_window(ctx).ok().flatten().is_some_and(|window| {
+                self.backend.focused_element(&window).is_ok_and(|focus| focus.as_ref() == Some(expected))
+                    && self.read_node(expected, ReadOpts::IDENTITY)
+                        .is_ok_and(|info| info.secure && !info.states.disabled && info.states.focused)
+            });
+            if !verified {
+                return Err(unsent("secure_field", "keyboard focus could not be verified on the explicit password field; no key was sent"));
+            }
+            let Some(deadline) = confirm_until.filter(|deadline| sample < *deadline) else {
+                ctx.pending_focus = None;
+                return self.check_stop(ctx);
+            };
+            self.sleep_checked(ctx, deadline.saturating_duration_since(Instant::now()).min(self.cfg.poll_interval).min(Duration::from_millis(10)))?;
         }
     }
 
@@ -268,7 +315,7 @@ impl<B: Backend> Engine<B> {
         result: &Result<(), Flow>,
         single_plain_click: bool,
     ) {
-        if !matches!(result, Err(Flow::Fail(f)) if f.reason == "background_unavailable"
+        if !matches!(result, Err(Flow::Fail(f)) if f.delivery == InputDelivery::NotSent
             || (single_plain_click && matches!(f.reason, "occluded" | "offscreen" | "secure_input" | "secure_field")))
         {
             self.focus_changed(ctx, pending);
@@ -449,6 +496,14 @@ impl<B: Backend> Engine<B> {
                 }
             }
             if let Some(field) = secure {
+                if pending.chained && matches!(pending.risk, FocusRisk::Unverified)
+                    && pending.before.as_ref().and_then(Option::as_ref) == Some(&field)
+                    && started < deadline
+                {
+                    self.sleep_checked(ctx, (deadline - started).min(self.cfg.poll_interval).min(Duration::from_millis(10)))?;
+                    first_sample = false;
+                    continue;
+                }
                 // A later action can prove that focus moved away from this field.
                 ctx.pending_focus = Some(PendingFocus {
                     risk: FocusRisk::Unverified,

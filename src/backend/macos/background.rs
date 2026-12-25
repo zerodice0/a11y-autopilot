@@ -179,7 +179,10 @@ pub(super) fn pointer_window_at(mut at: CgPoint) -> Result<Option<(u32, u32)>, T
             if number == 0 {
                 return Ok(None);
             }
-            if unsafe { (api.owner_pid)(owner, &mut pid) } == 0 && pid > 0 {
+            if unsafe { (api.owner_pid)(owner, &mut pid) } == 0
+                && pid > 0
+                && !crate::overlay::owns_surface(pid)
+            {
                 return Ok(Some((number, pid as u32)));
             }
         }
@@ -194,7 +197,9 @@ pub(super) fn pointer_window_at(mut at: CgPoint) -> Result<Option<(u32, u32)>, T
     let windows = window_list(1 | 16, 0)
         .ok_or_else(|| TakeoverError::failed("cannot read the WindowServer stacking order"))?;
     Ok(windows.iter().find_map(|entry| {
-        let window = window_info(&entry).filter(|window| window.rect.contains(at.x, at.y))?;
+        let window = window_info(&entry).filter(|window| {
+            window.rect.contains(at.x, at.y) && !crate::overlay::owns_surface(window.pid as i32)
+        })?;
         let ignores = tag_query.is_some_and(|(get, connection)| {
             let mut tags = [0u32; 2];
             // SAFETY: the getter writes at most the two supplied 32-bit words.
@@ -628,6 +633,17 @@ struct Delivery<'a> {
     last_frame_check: Option<Instant>,
     handback: Option<Handback>,
     sent: bool,
+}
+
+fn verify_key_receiver(
+    prior: WindowRoute,
+    actual: WindowRoute,
+    check_secure: impl FnOnce(WindowRoute) -> Result<(), TakeoverError>,
+) -> Result<(), TakeoverError> {
+    if actual.pid != prior.pid || actual.number != prior.number {
+        return Err(unavailable("the key receiver changed while sending input"));
+    }
+    check_secure(actual)
 }
 
 impl MacBackground {
@@ -1634,13 +1650,7 @@ impl InputSession for MacBackground {
                         .press(Route::Window(route), combo, hold, stop, &mut |at| {
                             delivery.before(at)?;
                             let receiver = self.key_receiver(delivery.route)?;
-                            self.secure_key_receiver(receiver)?;
-                            if receiver.pid != route.pid || receiver.number != route.number {
-                                return Err(unavailable(
-                                    "the key receiver changed while sending input",
-                                ));
-                            }
-                            Ok(())
+                            verify_key_receiver(route, receiver, |actual| self.secure_key_receiver(actual))
                         })
                 })
             },
@@ -1679,10 +1689,7 @@ impl InputSession for MacBackground {
                 self.synth.press_many(Route::Window(route), combos, hold, stop, &mut |at| {
                     delivery.before(at)?;
                     let receiver = self.key_receiver(delivery.route)?;
-                    if receiver.pid != route.pid || receiver.number != route.number {
-                        return Err(unavailable("the key receiver changed while sending input"));
-                    }
-                    Ok(())
+                    verify_key_receiver(route, receiver, |actual| self.secure_key_receiver(actual))
                 })
             })
         })
@@ -1733,5 +1740,35 @@ impl InputSession for MacBackground {
 impl Drop for MacBackground {
     fn drop(&mut self) {
         let _ = self.finish_menu();
+    }
+}
+
+#[cfg(test)]
+mod key_receiver_tests {
+    use super::*;
+
+    #[test]
+    fn held_chords_reject_secure_focus_loss_inside_the_same_window() {
+        unsafe extern "C" fn ignore_location(_: CgEventRef, _: CgPoint) {}
+        unsafe extern "C" fn ignore_field(_: CgEventRef, _: u32, _: i64) {}
+        let route = WindowRoute {
+            pid: 42, number: 7, origin: CgPoint { x: 0.0, y: 0.0 },
+            set_local: ignore_location, set_field: ignore_field,
+        };
+        let mut sent = 0;
+        for actual in [route, route] {
+            let verified = verify_key_receiver(route, actual, |_| {
+                if sent == 0 {
+                    Ok(())
+                } else {
+                    Err(TakeoverError::new(Kind::SecureField, "the focused password field changed"))
+                }
+            });
+            match verified {
+                Ok(()) => sent += 1,
+                Err(error) => assert_eq!(error.kind, Kind::SecureField),
+            }
+        }
+        assert_eq!(sent, 1, "same-window focus loss must stop the next key");
     }
 }

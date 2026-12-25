@@ -83,6 +83,7 @@ pub struct FakeTakeover {
     pub inputs: Vec<String>,
     /// Whether the input lock was held when the takeover ended (needs `lock_probe`).
     pub lock_held_at_end: Option<bool>,
+    pub end_warning: Option<String>,
     /// Called with each input as it is sent.
     pub on_input: Option<InputHook>,
 }
@@ -104,6 +105,7 @@ impl Default for FakeTakeover {
             events: Vec::new(),
             inputs: Vec::new(),
             lock_held_at_end: None,
+            end_warning: None,
             on_input: None,
         }
     }
@@ -125,6 +127,7 @@ impl FakeTakeover {
     }
 }
 
+type IdleEffect = Box<dyn FnOnce(&mut FakeState) + Send>;
 type Hook = Box<dyn FnMut(&mut FakeState, usize, &str) + Send>;
 type Notify = Box<dyn FnMut(usize) + Send>;
 
@@ -165,6 +168,8 @@ pub struct FakeState {
     clipboard_generation: u64,
     pub pointer_lookup_error: Option<super::ErrorKind>,
     pub next_focus: VecDeque<Result<Option<usize>, super::ErrorKind>>,
+    pub idle_effect: Option<IdleEffect>,
+    pub focus_on_tab: Option<usize>,
     pub text_unit: TextUnit,
     pub text_lengths: Option<VecDeque<usize>>,
     pub text_samples_before_return: Vec<usize>,
@@ -416,11 +421,23 @@ struct FakePaste {
     state: Arc<Mutex<FakeState>>,
     generation: u64,
     before: (Option<String>, Option<String>),
+    temporary: (Option<String>, Option<String>),
     requests_before: usize,
 }
 
 impl PasteClipboard for FakePaste {
-    fn finish(self: Box<Self>) -> BackendResult<PasteStatus> {
+    fn install(&mut self, _: u32) -> BackendResult<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.clipboard_generation != self.generation {
+            return Err(BackendError::stale("the clipboard changed during the snapshot"));
+        }
+        state.clipboard = std::mem::take(&mut self.temporary);
+        state.clipboard_generation += 1;
+        self.generation = state.clipboard_generation;
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, _: bool, _: &mut dyn FnMut() -> bool) -> BackendResult<PasteStatus> {
         let mut state = self.state.lock().unwrap();
         let restored = state.clipboard_generation == self.generation;
         if restored {
@@ -635,6 +652,14 @@ impl InputSession for FakeSession {
             }
         }
         self.record(input);
+        if combo.key == crate::keys::Key::Tab {
+            let mut state = self.state.lock().unwrap();
+            if let Some(target) = state.focus_on_tab.take() {
+                for (index, node) in state.nodes.iter_mut().enumerate() {
+                    node.focused = index == target;
+                }
+            }
+        }
         if !hold.is_zero() {
             self.hold("key", stop)?;
         }
@@ -773,7 +798,7 @@ impl InputSession for FakeSession {
                 s.takeover.lock_held_at_end = Some(held);
             }
         }
-        Vec::new()
+        s.takeover.end_warning.iter().cloned().collect()
     }
 }
 
@@ -1195,16 +1220,13 @@ impl Backend for FakeBackend {
         Ok(None)
     }
 
-    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
+    fn prepare_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
         Ok(self.with(|state| {
-            let before = std::mem::replace(
-                &mut state.clipboard, (text.map(str::to_owned), html.map(str::to_owned)),
-            );
-            state.clipboard_generation += 1;
             Box::new(FakePaste {
                 state: self.state.clone(),
                 generation: state.clipboard_generation,
-                before,
+                before: state.clipboard.clone(),
+                temporary: (text.map(str::to_owned), html.map(str::to_owned)),
                 requests_before: state.pasted.len(),
             }) as Box<dyn PasteClipboard>
         }))
@@ -1276,6 +1298,9 @@ impl Backend for FakeBackend {
         let state = Arc::clone(&self.state);
         Ok(IdleCheck::new(move || {
             let mut state = state.lock().unwrap();
+            if let Some(effect) = state.idle_effect.take() {
+                effect(&mut state);
+            }
             let samples = &mut state.takeover.idle;
             Ok(if samples.len() == 1 {
                 samples[0]

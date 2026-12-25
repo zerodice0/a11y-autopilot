@@ -13,6 +13,7 @@ mod mpx;
 mod seat;
 
 pub(in crate::backend::linux) use mpx::Mpx;
+pub(super) use seat::owned_pointer;
 pub use seat::{run_child, SUBCOMMAND};
 
 pub(in crate::backend::linux) fn verify_point(

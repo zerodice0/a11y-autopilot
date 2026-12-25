@@ -1,6 +1,7 @@
 //! Owns native held-input state on one thread, including between MCP calls.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -46,7 +47,16 @@ impl<B: Backend> Held<B> {
     ) -> Result<T, ToolError> {
         let unavailable = || ToolError::new("input_worker_unavailable", "the held input worker is not running");
         let (reply, receive) = mpsc::sync_channel(1);
-        let job: Job<B> = Box::new(move |state| { let _ = reply.send(call(state)); });
+        let job: Job<B> = Box::new(move |state| {
+            let result = match catch_unwind(AssertUnwindSafe(|| call(state))) {
+                Ok(result) => result,
+                Err(_) => Err(ToolError::new(
+                    "input_worker_panicked",
+                    "the input worker aborted; check the result before sending any input again",
+                ).with_warnings(state.recover())),
+            };
+            let _ = reply.send(result);
+        });
         {
             let mut worker = self.worker.lock().unwrap();
             if self.closed.load(Ordering::Acquire) { return Err(unavailable()); }
@@ -180,6 +190,7 @@ struct ControlStatus {
     acquire_call: CancelToken,
     deadline: Instant,
     reason: String,
+    warnings: Vec<String>,
 }
 
 impl ControlStatus {
@@ -200,8 +211,12 @@ impl ControlStatus {
     }
 
     fn json(&self) -> Value {
-        json!({"active": true, "reason": self.reason,
-               "remainingMs": self.deadline.saturating_duration_since(Instant::now()).as_millis() as u64})
+        let mut state = json!({"active": true, "reason": self.reason,
+            "remainingMs": self.deadline.saturating_duration_since(Instant::now()).as_millis() as u64});
+        if !self.warnings.is_empty() {
+            state["warnings"] = json!(self.warnings);
+        }
+        state
     }
 }
 
@@ -233,7 +248,8 @@ struct State<B: Backend> {
     gesture: Option<Gesture<B>>,
     control: Option<Control>,
     control_status: Arc<Mutex<Option<Arc<ControlStatus>>>>,
-    known: VecDeque<(String, &'static str)>,
+    known: VecDeque<(String, &'static str, Vec<String>)>,
+    control_cleanup: Vec<String>,
     next: u64,
 }
 
@@ -259,15 +275,16 @@ fn takeover_allowed<B: Backend>(engine: &Engine<B>) -> Result<(), ToolError> {
 
 impl<B: Backend> State<B> {
     fn new(control_status: Arc<Mutex<Option<Arc<ControlStatus>>>>) -> Self {
-        Self { gesture: None, control: None, control_status, known: VecDeque::new(), next: 0 }
+        Self { gesture: None, control: None, control_status, known: VecDeque::new(),
+            control_cleanup: Vec::new(), next: 0 }
     }
 
     fn serve(mut self, jobs: mpsc::Receiver<Job<B>>) {
         loop {
-            self.tick();
+            self.tick_safely();
             if self.gesture.is_some() || self.control.is_some() {
                 match jobs.recv_timeout(WATCH_TICK) {
-                    Ok(job) => { self.tick(); job(&mut self); }
+                    Ok(job) => { self.tick_safely(); job(&mut self); }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -283,9 +300,23 @@ impl<B: Backend> State<B> {
         self.control_status.lock().unwrap().take();
     }
 
+    fn recover(&mut self) -> Vec<String> {
+        self.control_status.lock().unwrap().take();
+        let control = self.control.take();
+        let result = catch_unwind(AssertUnwindSafe(|| self.end_gesture("input_worker_panicked")));
+        drop(control);
+        result.unwrap_or_else(|_| vec!["the input worker also aborted while restoring the desktop".into()])
+    }
+
+    fn tick_safely(&mut self) {
+        if catch_unwind(AssertUnwindSafe(|| self.tick())).is_err() {
+            self.control_cleanup = self.recover();
+        }
+    }
+
     fn tick(&mut self) {
         if let Some(reason) = self.control.as_mut().and_then(Control::ended) {
-            self.end_gesture(reason);
+            self.control_cleanup = self.end_gesture(reason);
             self.control = None;
             self.control_status.lock().unwrap().take();
         }
@@ -302,16 +333,18 @@ impl<B: Backend> State<B> {
     fn end_gesture(&mut self, reason: &'static str) -> Vec<String> {
         let Some(gesture) = self.gesture.take() else { return Vec::new(); };
         if self.known.len() == 64 { self.known.pop_front(); }
-        self.known.push_back((gesture.id, reason));
-        gesture.active.finish()
+        let warnings = gesture.active.finish();
+        self.known.push_back((gesture.id, reason, warnings.clone()));
+        warnings
     }
 
     fn matching(&mut self, id: &str) -> Result<&mut Gesture<B>, ToolError> {
         if self.gesture.as_ref().is_some_and(|gesture| gesture.id == id) {
             return Ok(self.gesture.as_mut().expect("matching gesture"));
         }
-        if let Some((_, reason)) = self.known.iter().find(|(old, _)| old == id) {
-            return Err(ToolError::new("gesture_ended", format!("gesture {id} ended: {reason}")).with_reason(reason));
+        if let Some((_, reason, warnings)) = self.known.iter().find(|(old, _, _)| old == id) {
+            return Err(ToolError::new("gesture_ended", format!("gesture {id} ended: {reason}"))
+                .with_reason(reason).with_warnings(warnings.clone()));
         }
         Err(ToolError::new("unknown_gesture", "the gesture id does not belong to this MCP session"))
     }
@@ -328,26 +361,29 @@ impl<B: Backend> State<B> {
                     Some(lease) => lease.with_banner(|| ActiveGesture::start(engine, &window, lock, Some(&lease.lock), &bounded, show_cursor)),
                     None => ActiveGesture::start(engine, &window, lock, None, &bounded, show_cursor),
                 }?;
-                let screenshots = active.advance(engine, &steps, screenshot, &bounded)?;
+                let (screenshots, warnings) = match active.advance(engine, &steps, screenshot, &bounded) {
+                    Ok(result) => result,
+                    Err(error) => return Err(error.with_warnings(active.finish())),
+                };
                 self.next += 1;
                 let id = format!("g{}", self.next);
                 self.gesture = Some(Gesture {
                     id: id.clone(), active, idle, idle_at: Instant::now() + idle, last_call: cancel.clone(),
                 });
-                Ok(GestureReply { id, active: true, screenshots, warnings: Vec::new() })
+                Ok(GestureReply { id, active: true, screenshots, warnings })
             }
             GestureCommand::Advance { id, steps, screenshot } => {
                 let bounded = self.control.as_ref().map_or_else(|| cancel.clone(), |lease| lease.status.bound(cancel));
                 let gesture = self.matching(&id)?;
                 match gesture.active.advance(engine, &steps, screenshot, &bounded) {
-                    Ok(screenshots) => {
+                    Ok((screenshots, warnings)) => {
                         gesture.idle_at = Instant::now() + gesture.idle;
                         gesture.last_call = cancel.clone();
-                        Ok(GestureReply { id, active: true, screenshots, warnings: Vec::new() })
+                        Ok(GestureReply { id, active: true, screenshots, warnings })
                     }
                     Err(error) => {
-                        self.end_gesture(error.code);
-                        Err(error)
+                        let warnings = self.end_gesture(error.code);
+                        Err(error.with_warnings(warnings))
                     }
                 }
             }
@@ -372,19 +408,26 @@ impl<B: Backend> State<B> {
                 if cancel.is_cancelled() { return Err(ToolError::new("cancelled", "the request was cancelled")); }
                 let status = Arc::new(ControlStatus {
                     cancel: CancelToken::new(), acquire_call: cancel.clone(), deadline: Instant::now() + duration, reason,
+                    warnings: guard.warnings(),
                 });
                 let result = status.json();
                 *self.control_status.lock().unwrap() = Some(status.clone());
                 self.control = Some(Control { banner, guard, lock, status });
+                self.control_cleanup.clear();
                 Ok(result)
             }
             ControlCommand::Release => {
                 if self.control.is_some() {
-                    self.end_gesture("released");
+                    self.control_cleanup = self.end_gesture("released");
                     self.control = None;
                 }
                 self.control_status.lock().unwrap().take();
-                Ok(json!({"active":false}))
+                let warnings = std::mem::take(&mut self.control_cleanup);
+                if warnings.is_empty() {
+                    Ok(json!({"active":false}))
+                } else {
+                    Ok(json!({"active":false,"warnings":warnings}))
+                }
             }
             ControlCommand::State => unreachable!("control state does not queue on the worker"),
         }

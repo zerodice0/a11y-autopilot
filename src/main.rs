@@ -88,12 +88,24 @@ fn main() -> ExitCode {
         }
         Some(a11y_autopilot::overlay::SUBCOMMAND) => return a11y_autopilot::overlay::run_child(),
         #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::backend::CLIPBOARD_PROVIDER) => {
+            return a11y_autopilot::backend::linux::run_clipboard_provider();
+        }
+        #[cfg(target_os = "macos")]
+        Some(a11y_autopilot::backend::CLIPBOARD_PROVIDER) => {
+            return a11y_autopilot::backend::macos::run_clipboard_provider();
+        }
+        #[cfg(target_os = "linux")]
         Some(a11y_autopilot::backend::linux::X11_BACKGROUND_GUARD) => {
             return a11y_autopilot::backend::linux::run_x11_background_guard();
         }
         #[cfg(target_os = "linux")]
         Some(a11y_autopilot::backend::linux::X11_KEYMAP_GUARD) => {
             return a11y_autopilot::backend::linux::run_x11_keymap_guard();
+        }
+        #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::backend::linux::HELD_INPUT_WORKER) => {
+            return a11y_autopilot::backend::linux::run_held_input_worker(args.next().as_deref());
         }
         #[cfg(target_os = "linux")]
         Some(a11y_autopilot::private::GUARDIAN) => {

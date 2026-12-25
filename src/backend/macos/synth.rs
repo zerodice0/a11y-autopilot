@@ -1053,15 +1053,19 @@ impl Synth {
                     "the pointer left the scroll point; no further wheel events were sent",
                 ));
             }
-            // SAFETY: the source is valid, unit 0 is pixels, and both axes
-            // are supplied in Quartz order (vertical first).
-            let raw = unsafe { CGEventCreateScrollWheelEvent2(self.source.0, 0, 2, y, x, 0) };
-            let event = Event::new(raw, "scroll wheel")?;
-            event.flags(modifier_flags(modifiers));
-            event.post(route, Some(at));
+            self.scroll_event(x, y, modifiers)?.post(route, Some(at));
             thread::sleep(DRAG_TICK);
         }
         Ok(())
+    }
+
+    fn scroll_event(&self, x: i32, y: i32, modifiers: Modifiers) -> Result<Event, TakeoverError> {
+        // SAFETY: the source is valid, unit 0 is pixels, and both axes
+        // are supplied in Quartz order (vertical first).
+        let raw = unsafe { CGEventCreateScrollWheelEvent2(self.source.0, 0, 2, y, x, 0) };
+        let event = Event::new(raw, "scroll wheel")?;
+        event.flags(modifier_flags(modifiers) | self.gesture_flags());
+        Ok(event)
     }
 
     fn key_event(&self, code: u16, down: bool, flags: u64) -> Result<Event, TakeoverError> {
@@ -1479,6 +1483,22 @@ mod tests {
             FLAG_CONTROL | FLAG_ALTERNATE | FLAG_COMMAND | FLAG_SHIFT
         );
         assert_eq!(modifier_flags(Modifiers::default()), 0);
+    }
+
+    #[test]
+    fn wheel_event_keeps_gesture_modifiers() {
+        let mut synth = Synth::new().expect("event source");
+        let shift = GestureKey::parse("shift").unwrap();
+        synth.gesture.push(GestureHeld::Key(shift, FLAG_SHIFT, Held {
+            release: None, route: Route::Hid, at: None, registration: None,
+        }));
+        let scroll = synth.scroll_event(0, 2, Modifiers { ctrl: true, ..Modifiers::default() }).unwrap();
+        // SAFETY: the event is local and was never posted.
+        assert_eq!(unsafe { CGEventGetFlags(scroll.0) }, FLAG_SHIFT | FLAG_CONTROL);
+        synth.gesture.clear();
+        let scroll = synth.scroll_event(0, 2, Modifiers::default()).unwrap();
+        // SAFETY: the event is local and was never posted.
+        assert_eq!(unsafe { CGEventGetFlags(scroll.0) }, 0);
     }
 
     #[test]

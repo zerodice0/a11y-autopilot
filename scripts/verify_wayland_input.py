@@ -666,7 +666,7 @@ def display_fixture(state_path, monitor_index):
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
 
-    state = {"clicks": 0, "drag": 0, "scroll": 0, "shortcuts": 0, "text": ""}
+    state = {"clicks": 0, "drag": 0, "scroll": 0, "shortcuts": 0, "text": "", "pressed": 0, "released": 0}
     window = Gtk.Window(title="Wayland display probe")
     window.set_default_size(500, 300)
     content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=45)
@@ -726,6 +726,8 @@ def display_fixture(state_path, monitor_index):
 
     button.connect("clicked", clicked)
     area.connect("motion-notify-event", motion)
+    area.connect("button-press-event", lambda *_: state.update(pressed=state["pressed"] + 1) or False)
+    area.connect("button-release-event", lambda *_: state.update(released=state["released"] + 1) or False)
     area.connect("scroll-event", scroll)
     window.connect("key-press-event", shortcut)
     entry.connect("changed", lambda widget: state.update(text=widget.get_text()))
@@ -833,7 +835,17 @@ def probe_gnome_scale():
     dbus("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, rows, {"layout-mode": GLib.Variant("u", props["layout-mode"])})))
 
 
-def exercise_displays(binary, compositor):
+def dismiss_gnome_overview():
+    # When the overview is shown, capture sees a thumbnail rather than the app.
+    subprocess.run([
+        "gdbus", "call", "--session", "--dest", "org.gnome.Shell",
+        "--object-path", "/org/gnome/Shell",
+        "--method", "org.freedesktop.DBus.Properties.Set",
+        "org.gnome.Shell", "OverviewActive", "<false>",
+    ], check=True, stdout=subprocess.DEVNULL)
+
+
+def exercise_displays(binary, compositor, sway_transform):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     assert runtime == Path("/session/runtime") and os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1", "use the isolated display launcher"
     gnome = compositor == "gnome"
@@ -859,9 +871,18 @@ def exercise_displays(binary, compositor):
     try:
         info = call(client, "desktop_info", {})
         outputs = info["displays"]
+        if sway_transform:
+            subprocess.run(["swaymsg", "output", outputs[0]["id"], "transform", sway_transform],
+                           check=True, stdout=subprocess.DEVNULL)
+            outputs = call(client, "desktop_info", {})["displays"]
         assert len(outputs) == int(os.environ["A11Y_ISOLATED_OUTPUTS"]), info
         assert max(row["scale"] for row in outputs) == int(os.environ["A11Y_ISOLATED_SCALE"]), info
         print(f"{compositor} output geometry:", outputs, flush=True)
+        if not gnome:
+            # These are the actual IPC rows tested, not assumed protocol fields.
+            ipc_outputs = json.loads(subprocess.check_output(["swaymsg", "-t", "get_outputs"]))
+            assert len(ipc_outputs) == len(outputs), ipc_outputs
+            print("sway GET_OUTPUTS fields:", sorted(ipc_outputs[0]), flush=True)
         for index, display in enumerate(outputs):
             display_id = display["id"]
             state_path = runtime / f"screen-{index}.json"
@@ -894,14 +915,7 @@ def exercise_displays(binary, compositor):
                 until(lambda: state().get("monitor") == expected_monitor)
                 if gnome:
                     until(lambda: state().get("window_size") == expected_monitor[2:])
-                    # A nested GNOME can start on its Activities overview.
-                    # Its window thumbnails are not the fixture's input surface.
-                    subprocess.run([
-                        "gdbus", "call", "--session", "--dest", "org.gnome.Shell",
-                        "--object-path", "/org/gnome/Shell",
-                        "--method", "org.freedesktop.DBus.Properties.Set",
-                        "org.gnome.Shell", "OverviewActive", "<false>",
-                    ], check=True, stdout=subprocess.DEVNULL)
+                    dismiss_gnome_overview()
 
                 shot = with_portal("grant", screenshot) if index == 0 else screenshot()
                 assert not shot.get("isError"), shot
@@ -931,12 +945,19 @@ def exercise_displays(binary, compositor):
                 )
                 assert not result["failures"], result
                 if gnome:
-                    assert any("banner" in warning for warning in result["warnings"]), result
+                    assert any("sharing indicator" in warning for warning in result["warnings"]), result
+                else:
+                    assert any("layer-shell surface geometry" in warning for warning in result["warnings"]), result
                 try:
                     until(lambda: state()["clicks"] == 1 and state()["drag"] > 0 and state()["scroll"] > 0)
                 except AssertionError as error:
                     raise AssertionError((state(), point, pointer_area, endpoint, result)) from error
 
+                if not gnome:
+                    # Restoring the pointer can focus the other output's empty
+                    # workspace under sway's focus-follows-mouse default.
+                    subprocess.run(["swaymsg", '[title="^Wayland display probe$"] focus'],
+                                   check=True, stdout=subprocess.DEVNULL)
                 result = plan(key("ctrl+f6"), text("Ab!?"))
                 assert not result["failures"], result
                 until(lambda: state()["shortcuts"] == 1 and state()["text"] == "Ab!?")
@@ -960,11 +981,113 @@ def exercise_displays(binary, compositor):
                     run(client, target["id"], {"op": "click", "at": {"frame": win_frame, "x": wx, "y": wy - 20}, "takeover": True})
                     until(lambda: state()["clicks"] == 2)
                 print(f"{compositor} {display_id}: screenshot click, drag, scroll, shortcut, ASCII, "
-                      f"Korean {'refused before sending' if korean['failures'] else 'delivered'}, password rejected", flush=True)
+                      f"Korean {'refused before sending' if korean['failures'] else 'delivered'}, password rejected"
+                      f"{f' (sway transform: {sway_transform})' if index == 0 and sway_transform else ''}", flush=True)
+                if not gnome and index == len(outputs) - 1:
+                    before = state()
+                    client.send_request("tools/call", {"name": "desktop_run", "arguments": {
+                        "display": display_id, "items": [{"steps": [
+                            {"op": "click", "at": pointer_area, "holdMs": 5000, "takeover": True},
+                        ]}],
+                    }})
+                    until(lambda: state()["pressed"] == before["pressed"] + 1)
+                    assert state()["released"] == before["released"], state()
+                    client.proc.kill()
+                    assert client.proc.wait(timeout=3) == -9
+                    try:
+                        until(lambda: state()["released"] == before["released"] + 1, timeout=2)
+                    except AssertionError as error:
+                        raise AssertionError(f"sway did not release after server SIGKILL: {state()}") from error
+                    print("sway fixture received button release after server SIGKILL", flush=True)
             finally:
                 stop(proc)
+        if gnome:
+            probe_gnome_pointer_policy(client, runtime, outputs[-1], len(outputs) - 1)
     finally:
         client.close()
+
+
+def probe_sway_banner_failure(binary):
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    assert runtime == Path("/session/runtime") and os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1"
+    path = runtime / "no-banner.json"
+    fixture = subprocess.Popen([sys.executable, __file__, "--display-fixture", str(path), "0"])
+    try:
+        def state():
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+        until(lambda: bool(state()))
+        subprocess.run(["swaymsg", '[title="^Wayland display probe$"] focus'], check=True, stdout=subprocess.DEVNULL)
+        dummy = runtime / "unused-eis.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(dummy))
+            listener.listen()
+            listener.setblocking(False)
+            for route, env in [("virtual", {}), ("direct EIS", {"LIBEI_SOCKET": str(dummy)})]:
+                client = McpClient(binary, env=env)
+                try:
+                    client.initialize()
+                    display = call(client, "desktop_info", {})["displays"][0]["id"]
+                    result = client.call_json("desktop_run", {
+                        "display": display, "items": [{"steps": [key("ctrl+f6")]}],
+                    })[0]
+                    assert [failure["reason"] for failure in result["failures"]] == ["banner_failed"], (route, result)
+                    assert state()["shortcuts"] == 0, state()
+                finally:
+                    client.close()
+            try:
+                conn, _ = listener.accept()
+            except BlockingIOError:
+                pass
+            else:
+                conn.close()
+                raise AssertionError("direct EIS connected without a visible banner")
+        print("sway virtual input and direct EIS refused takeover without a banner", flush=True)
+    finally:
+        stop(fixture)
+
+
+def probe_gnome_pointer_policy(client, runtime, display, monitor_index):
+    protected = runtime / "keepassxc-probe"
+    protected.symlink_to(sys.executable)
+    path = runtime / "pointer-policy.json"
+
+    def state():
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    for command, env in [(str(protected), os.environ), (sys.executable, dict(os.environ, NO_AT_BRIDGE="1"))]:
+        path.unlink(missing_ok=True)
+        fixture = subprocess.Popen(
+            [command, __file__, "--display-fixture", str(path), str(monitor_index)], env=env,
+        )
+        try:
+            until(lambda: state().get("window_size") == [display["width"], display["height"]])
+            dismiss_gnome_overview()
+            shot, _ = client.call("desktop_screenshot", {"display": display["id"]}, timeout=35)
+            assert not shot.get("isError"), shot
+            line = next(part["text"] for part in shot["content"] if part["type"] == "text")
+            frame = re.search(r"frame (f\d+) ·", line)[1]
+            data = next(part["data"] for part in shot["content"] if part["type"] == "image")
+            x, y, height = marker_point(data)
+            click = {"op": "click", "at": {"frame": frame, "x": x, "y": y - round(25 * height / display["height"])},
+                     "takeover": True}
+            args = {"display": display["id"], "items": [{"steps": [click]}]}
+            result = client.call_json("desktop_run", args, timeout=35)[0]
+            if command == str(protected):
+                assert [failure["reason"] for failure in result["failures"]] == ["obstructed"], result
+                assert state()["clicks"] == 0, state()
+            else:
+                assert not result["failures"], result
+                assert any("the check for a protected app could not be completed" in warning
+                           for warning in result["warnings"]), result
+                until(lambda: state()["clicks"] == 1)
+                args["items"][0]["steps"] = [key("ctrl+f6")]
+                result = client.call_json("desktop_run", args, timeout=35)[0]
+                assert [failure["reason"] for failure in result["failures"]] == ["focus_lost"], result
+                assert state()["shortcuts"] == 0, state()
+        finally:
+            stop(fixture)
+    print("GNOME blocked protected active apps and warned on unknown pointer focus without permitting keys", flush=True)
 
 
 def main():
@@ -981,15 +1104,23 @@ def main():
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/a11y-autopilot")
     parser.add_argument("--umbriel", type=Path)
     parser.add_argument("--display-compositor", choices=["gnome", "sway"])
+    parser.add_argument("--sway-transform", choices=["90", "180", "flipped"])
+    parser.add_argument("--sway-missing-banner", action="store_true")
     parser.add_argument("--idle-repeat", type=int, default=0)
     args = parser.parse_args()
     binary = str(args.bin.resolve(strict=True))
+    if (args.sway_transform or args.sway_missing_banner) and args.display_compositor != "sway":
+        parser.error("sway safety probes require --display-compositor sway")
     if args.display_compositor:
         if os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
-            exercise_displays(binary, args.display_compositor)
+            if args.sway_missing_banner:
+                probe_sway_banner_failure(binary)
+            else:
+                exercise_displays(binary, args.display_compositor, args.sway_transform)
         else:
             launcher = HERE / ("isolated_gnome.sh" if args.display_compositor == "gnome" else "isolated_wlroots.sh")
-            os.execve(launcher, [str(launcher), "python3", __file__, *sys.argv[1:]], os.environ)
+            env = dict(os.environ, A11Y_ISOLATED_NO_BANNER_FONT=str(int(args.sway_missing_banner)))
+            os.execve(launcher, [str(launcher), "python3", __file__, *sys.argv[1:]], env)
     elif os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
         if args.umbriel:
             exercise_umbriel(args.umbriel.resolve(strict=True), binary, args.idle_repeat)

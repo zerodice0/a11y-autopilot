@@ -39,13 +39,14 @@ pub(super) struct PlanFlow<E> {
     bindings: BTreeMap<String, Binding<E>>,
     path: Vec<PathPart>,
     count: usize,
+    input_steps: usize,
     nested_op: Option<&'static str>,
     pub(super) skipped: Vec<Skipped>,
 }
 
 impl<E> Default for PlanFlow<E> {
     fn default() -> Self {
-        Self { bindings: BTreeMap::new(), path: Vec::new(), count: 0, nested_op: None, skipped: Vec::new() }
+        Self { bindings: BTreeMap::new(), path: Vec::new(), count: 0, input_steps: 0, nested_op: None, skipped: Vec::new() }
     }
 }
 
@@ -114,7 +115,7 @@ impl<E> PlanFlow<E> {
 }
 
 fn unknown_variable(name: &str) -> Flow {
-    fail("unknown_variable", format!("variable {name:?} has no value here"))
+    unsent("unknown_variable", format!("variable {name:?} has no value here"))
 }
 
 impl<E> RunCtx<'_, E> {
@@ -139,14 +140,13 @@ impl<E> RunCtx<'_, E> {
 }
 
 fn template_error(detail: String) -> Flow {
-    fail("invalid_variable_value", detail)
+    unsent("invalid_variable_value", detail)
 }
 
-fn may_skip(reason: &str) -> bool {
-    !reason.starts_with("secure_") && !matches!(reason,
-        "forbidden_app" | "input_failed" | "cancelled" | "user_intervened" | "user_abort"
-        | "stopped" | "step_limit"
-    )
+fn may_skip(failure: &StepFailure) -> bool {
+    failure.delivery == InputDelivery::NotSent
+        && !failure.reason.starts_with("secure_")
+        && failure.reason != "forbidden_app"
 }
 
 impl<B: Backend> Engine<B> {
@@ -163,6 +163,7 @@ impl<B: Backend> Engine<B> {
         ctx.flow.count += 1;
         let depth = ctx.flow.path.len();
         let op = ctx.flow.nested_op;
+        let input_before = ctx.flow.input_steps;
         let result = (|| {
             let effective;
             let step = if let Some(template) = &step.template {
@@ -176,16 +177,24 @@ impl<B: Backend> Engine<B> {
                 Op::Flow(flow) => self.run_flow(ctx, flow, step.target.as_ref(), id),
                 _ => {
                     let result = self.run_step(ctx, step, id);
-                    if !matches!(step.op, Op::Sleep(_) | Op::Until { .. } | Op::Window { .. } | Op::Read(_)) {
+                    if !matches!(step.op, Op::Sleep(_) | Op::Until { .. } | Op::Window { .. } | Op::Read(_))
+                        && !matches!(&result, Err(Flow::Fail(f)) if f.delivery == InputDelivery::NotSent)
+                    {
                         // A backend failure can still follow partial delivery.
                         ctx.last_input = Some(Instant::now());
+                        ctx.flow.input_steps += 1;
                     }
                     result
                 }
             }
         })();
+        let result = if ctx.flow.input_steps != input_before {
+            result.map_err(Flow::maybe_sent)
+        } else {
+            result
+        };
         match result {
-            Err(Flow::Fail(f)) if step.optional && may_skip(f.reason) => {
+            Err(Flow::Fail(f)) if step.optional && !ctx.lost_lease && may_skip(&f) => {
                 self.check_stop(ctx)?;
                 ctx.flow.skipped.push(Skipped {
                     id: id.clone(),
@@ -270,7 +279,9 @@ impl<B: Backend> Engine<B> {
                         return Ok(());
                     }
                 }
-                Err(fail("repeat_limit", format!("repeat condition did not finish after {n} iterations")))
+                // The loop's own condition sends nothing. The enclosing step
+                // promotes this to MaybeSent if a nested action ran.
+                Err(unsent("repeat_limit", format!("repeat condition did not finish after {n} iterations")))
             }
             FlowOp::ForEach { source, name, steps } => {
                 let run = |ctx: &mut RunCtx<'_, B::Element>, entries: &mut dyn Iterator<Item = Binding<B::Element>>| {
@@ -312,7 +323,7 @@ impl<B: Backend> Engine<B> {
                             None => text,
                             Some(re) => re.captures(&text).and_then(|c| c.get(1))
                                 .map(|m| m.as_str().to_owned())
-                                .ok_or_else(|| fail("no_capture", "pattern did not capture a value"))?,
+                                .ok_or_else(|| unsent("no_capture", "pattern did not capture a value"))?,
                         })
                     }
                 };

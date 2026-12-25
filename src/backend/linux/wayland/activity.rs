@@ -18,6 +18,7 @@ pub(super) enum Observer {
 pub(in crate::backend::linux) struct Activity(Arc<Mutex<Option<Watch>>>);
 
 struct Watch {
+    control: bool,
     observer: Option<Observer>,
     idle: Option<Idle>,
     idle_unavailable: Option<String>,
@@ -30,11 +31,35 @@ struct Watch {
 }
 
 impl Activity {
+    pub(super) fn control(
+        &self,
+        observer: Option<Observer>,
+    ) -> Result<ControlGuard, String> {
+        let mut idle = Idle::open()?;
+        idle.resume()?;
+        self.arm_watch(observer, Ok(idle), None, true);
+        Ok(ControlGuard(self.clone()))
+    }
+
+    pub(super) fn controlling(&self) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|watch| watch.control)
+    }
+
     pub(super) fn arm(
         &self,
         observer: Option<Observer>,
         idle: Result<Idle, String>,
         known: Option<Point>,
+    ) -> Option<Point> {
+        self.arm_watch(observer, idle, known, false)
+    }
+
+    fn arm_watch(
+        &self,
+        observer: Option<Observer>,
+        idle: Result<Idle, String>,
+        known: Option<Point>,
+        control: bool,
     ) -> Option<Point> {
         let now = Instant::now();
         let (idle, idle_unavailable) = match idle {
@@ -42,6 +67,7 @@ impl Activity {
             Err(error) => (None, Some(error)),
         };
         let mut watch = Watch {
+            control,
             observer,
             idle,
             idle_unavailable,
@@ -74,6 +100,14 @@ impl Activity {
         self.0.lock().unwrap().as_mut()?.position()
     }
 
+    pub(super) fn confirm_cursor_restore(&self, point: Point, deadline: Instant) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        match slot.as_mut().and_then(|watch| watch.observer.as_mut()) {
+            Some(Observer::Umbriel(pointer)) => pointer.wait_for(point, deadline),
+            _ => false,
+        }
+    }
+
     pub(super) fn observe(&self, position: Option<Point>) -> bool {
         self.0
             .lock()
@@ -97,7 +131,7 @@ impl Activity {
         }
         watch.resume_idle(Instant::now());
         let Some(idle) = watch.idle.as_mut() else {
-            return (true, None);
+            return (!watch.control, None);
         };
         let result = if idle.active() {
             match idle.suspend() {
@@ -121,7 +155,7 @@ impl Activity {
                 watch.quiet = true;
                 (true, Some(Quiet(self.clone())))
             }
-            None => (true, None),
+            None => (!watch.control, None),
         }
     }
 
@@ -140,7 +174,10 @@ impl Activity {
     }
 
     pub(super) fn disarm(&self) {
-        self.0.lock().unwrap().take();
+        let mut watch = self.0.lock().unwrap();
+        if watch.as_ref().is_some_and(|watch| !watch.control) {
+            watch.take();
+        }
     }
 
     pub(super) fn interruption(&self) -> Option<Interruption> {
@@ -159,7 +196,35 @@ impl Activity {
             let point = watch.position();
             watch.observe(point);
         }
-        watch.intervened.then_some(Interruption::UserIntervened)
+        (watch.intervened || watch.control && watch.idle.is_none())
+            .then_some(Interruption::UserIntervened)
+    }
+}
+
+pub(super) struct ControlGuard(Activity);
+
+impl InputGuard for ControlGuard {
+    fn can_watch_held(&self) -> bool {
+        self.0 .0.lock().unwrap().as_ref().is_some_and(|watch| watch.idle.is_some())
+    }
+
+    fn poll(&mut self) -> Option<Interruption> {
+        let intervention = self.0.interruption();
+        if self.can_watch_held() {
+            intervention.map(|_| Interruption::UserAbort)
+        } else {
+            None
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        vec!["On this Wayland desktop, any user input ends control instead of pressing Escape twice.".into()]
+    }
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().take();
     }
 }
 

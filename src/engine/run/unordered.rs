@@ -99,6 +99,7 @@ impl<B: Backend> Engine<B> {
             lease: None,
             shared_lease: false,
             recover_input: false,
+            lost_lease: false,
         };
         let worker = || {
             let mut completed = Vec::new();

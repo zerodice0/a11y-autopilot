@@ -2,11 +2,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::seat::{self, Command as Op, Hold, Point, Reply};
 use super::super::{guard, input, keymap, windows::Xserver};
-use crate::backend::linux::{atspi::{AtspiRef, Bus}, background::{not_sent, Outcome}, native};
+use crate::backend::linux::{
+    atspi::{state, AtspiRef, Bus},
+    background::{not_sent, Outcome},
+    native,
+    password::{PasswordCache, PasswordCheck},
+};
 use crate::backend::takeover::TextTransaction;
 use crate::backend::x11_logic::{scroll_notches, KeyMap, KEYSYM_SHIFT_L};
 use crate::backend::{Button, ClickOpts, DragOpts, InputSession, StopCheck, TakeoverError, TakeoverErrorKind as Kind, WindowInfo};
@@ -125,8 +131,50 @@ pub(in crate::backend::linux) struct Mpx {
     window: u32,
     pid: u32,
     toolkit: Toolkit,
+    keyboard: Option<Keyboard>,
     worker: Option<Worker>,
     text: Option<Text>,
+}
+
+struct Keyboard {
+    bus: Arc<Bus>,
+    root: AtspiRef,
+    scan: PasswordCache,
+}
+
+fn check_keyboard(keyboard: Option<&mut Keyboard>) -> Outcome {
+    let Some(Keyboard { bus, root, scan }) = keyboard else {
+        return Err(TakeoverError::new(Kind::SecureInput, "the X11 window has no accessible password information; no key was sent"));
+    };
+    if crate::policy::has_secure_recipient::<AtspiRef>() {
+        return Err(PasswordCheck::WrongRecipient.into());
+    }
+    // A role search catches changes that AT-SPI notifications can miss (for
+    // example a GtkEntry that becomes a password field without being replaced).
+    // A toolkit without Collection must prove absence with a new bounded scan.
+    let indexed = bus.collection_has_password(root).ok();
+    if !scan.check(bus, root, indexed.is_some())?.has_fields() && indexed != Some(true) {
+        return Ok(());
+    }
+    // An inactive window need not report its logical keyboard focus. A scan
+    // finding a password field is not permission to send when focus is unknown.
+    if let Some(el) = bus.focused_below(root).map_err(|_| PasswordCheck::QueryFailed)? {
+        let (role, words) = bus.role_and_state(&el).map_err(|_| PasswordCheck::QueryFailed)?;
+        if state::has(&words, state::FOCUSED)
+            && !state::has(&words, state::DEFUNCT)
+            && !state::has(&words, state::STALE)
+            && el != *root
+        {
+            if crate::roles::normalize_atspi_role(&role, false) == "securetextfield" {
+                return Err(PasswordCheck::Focused.into());
+            }
+            return Ok(());
+        }
+    }
+    Err(TakeoverError::new(
+        Kind::SecureInput,
+        "the X11 window contains a password field and does not report a verified nonsecure keyboard focus; no key was sent",
+    ))
 }
 
 struct Text {
@@ -136,13 +184,13 @@ struct Text {
 
 impl Mpx {
     pub(in crate::backend::linux) fn new(
-        target: &WindowInfo<AtspiRef>, bus: Option<&Bus>,
+        target: &WindowInfo<AtspiRef>, bus: Option<Arc<Bus>>,
     ) -> Result<Self, TakeoverError> {
         let server = Xserver::connect().map_err(not_sent)?;
         let window = if let Some(id) = native::window_id(&target.element) {
             server.native_id(id).map_err(|e| not_sent(e.message))?
         } else {
-            bus.and_then(|bus| server.match_window(bus, &server.candidates(), target))
+            bus.as_deref().and_then(|bus| server.match_window(bus, &server.candidates(), target))
                 .ok_or_else(|| not_sent("cannot identify the target X11 window"))?
         };
         if server.client_pid(window) != Some(target.app.pid) {
@@ -152,8 +200,13 @@ impl Mpx {
             return Err(TakeoverError::new(Kind::Obstructed, reason));
         }
         let pid = target.app.pid;
-        let toolkit = Toolkit::detect(pid, bus, &target.element)?;
-        Ok(Self { server, window, pid, toolkit, worker: None, text: None })
+        let toolkit = Toolkit::detect(pid, bus.as_deref(), &target.element)?;
+        let keyboard = bus.map(|bus| Keyboard {
+            bus,
+            root: target.element.clone(),
+            scan: PasswordCache::default(),
+        });
+        Ok(Self { server, window, pid, toolkit, keyboard, worker: None, text: None })
     }
 
     fn worker(&mut self) -> Result<&mut Worker, TakeoverError> {
@@ -177,10 +230,19 @@ impl Mpx {
         Ok((x as i16, y as i16))
     }
 
-    fn with_input(&mut self, points: Vec<Point>, run: impl FnOnce(&mut Worker) -> Outcome) -> Outcome {
-        let worker = self.worker()?;
+    fn with_input(
+        &mut self,
+        points: Vec<Point>,
+        keys: bool,
+        run: impl FnOnce(&mut Worker, Option<&mut Keyboard>) -> Outcome,
+    ) -> Outcome {
+        if keys {
+            check_keyboard(self.keyboard.as_mut())?;
+        }
+        self.worker()?;
+        let worker = self.worker.as_mut().expect("guard is open");
         worker.send_op(Op::Begin(points))?;
-        let result = run(worker);
+        let result = run(worker, self.keyboard.as_mut());
         let end = worker.send_op(Op::End);
         result.and(end)
     }
@@ -205,7 +267,10 @@ fn keyboard_point(worker: &mut Worker) -> Result<Point, TakeoverError> {
     }
 }
 
-fn keys_down(worker: &mut Worker, keys: &[u8], at: Point) -> Outcome {
+fn keys_down(worker: &mut Worker, keys: &[u8], at: Point, keyboard: Option<&mut Keyboard>) -> Outcome {
+    if !keys.is_empty() {
+        check_keyboard(keyboard)?;
+    }
     for &key in keys { worker.send_op(Op::Down(Hold::Key(key), at))?; }
     Ok(())
 }
@@ -221,9 +286,9 @@ impl InputSession for Mpx {
         let keys = input::pointer_keys(&self.server, opts.modifiers, &opts.keys)?;
         let at = self.point(x, y)?;
         input::wait_stop(Duration::ZERO, stop)?;
-        self.with_input(vec![at], |w| {
+        self.with_input(vec![at], !keys.is_empty(), |w, keyboard| {
             w.send_op(Op::Move(at))?;
-            keys_down(w, &keys, at)?;
+            keys_down(w, &keys, at, keyboard)?;
             let button = Hold::Button(input::button_code(opts.button));
             for i in 0..opts.count {
                 if i != 0 { input::wait_stop(Duration::from_millis(35), stop)?; }
@@ -239,7 +304,7 @@ impl InputSession for Mpx {
         self.toolkit.require(false, "pointer motion")?;
         let at = self.point(x, y)?;
         input::wait_stop(Duration::ZERO, stop)?;
-        self.with_input(vec![at], |w| {
+        self.with_input(vec![at], false, |w, _| {
             w.send_op(Op::Move(at))?;
             input::wait_stop(Duration::from_millis(20), stop)
         })
@@ -257,9 +322,9 @@ impl InputSession for Mpx {
         let samples = input::drag_samples(&points, duration);
         let footprint = std::iter::once(at).chain(samples.iter().map(|&(pt,_)|pt)).collect();
         input::wait_stop(Duration::ZERO, stop)?;
-        self.with_input(footprint, |w| {
+        self.with_input(footprint, !keys.is_empty(), |w, keyboard| {
             w.send_op(Op::Move(at))?;
-            keys_down(w, &keys, at)?;
+            keys_down(w, &keys, at, keyboard)?;
             let button = Hold::Button(input::button_code(opts.button));
             w.send_op(Op::Down(button, at))?;
             let started = Instant::now();
@@ -282,9 +347,9 @@ impl InputSession for Mpx {
         if axes.iter().all(|(count,_)| *count == 0) { return Ok(()); }
         let at = self.point(x,y)?;
         input::wait_stop(Duration::ZERO, stop)?;
-        self.with_input(vec![at], |w| {
+        self.with_input(vec![at], !keys.is_empty(), |w, keyboard| {
             w.send_op(Op::Move(at))?;
-            keys_down(w, &keys, at)?;
+            keys_down(w, &keys, at, keyboard)?;
             for (count, button) in axes {
                 let hold = Hold::Button(button);
                 for _ in 0..count {
@@ -298,15 +363,33 @@ impl InputSession for Mpx {
     }
 
     fn key(&mut self, combo: &KeyCombo, hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
-        self.toolkit.require(combo.modifiers.is_empty() && hold.is_zero()
-            && matches!(combo.key, Key::Char(c) if c.is_ascii_graphic()), "key chords or holds")?;
-        keys_allowed(&[combo.key], combo.modifiers)?;
-        let keys = input::pointer_keys(&self.server, combo.modifiers, &[combo.key])?;
+        self.hold_keys(std::slice::from_ref(combo), hold, stop)
+    }
+
+    fn hold_keys(&mut self, combos: &[KeyCombo], hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
+        let alt_held = combos.iter().any(|combo| combo.modifiers.alt);
+        for combo in combos {
+            let modifiers = Modifiers { alt: alt_held, ..combo.modifiers };
+            keys_allowed(&[combo.key], modifiers)?;
+        }
+        let map = self.server.keymap().map_err(not_sent)?;
+        if self.toolkit != Toolkit::Gtk {
+            self.toolkit.require(
+                combos.iter().all(|combo| {
+                    combo.modifiers.is_empty()
+                        && matches!(combo.key, Key::Char(c) if c.is_ascii_graphic()
+                            && map.lookup(keymap::symbol(c)).is_some_and(|stroke| !stroke.shift))
+                }),
+                "keys outside unmodified ASCII",
+            )?;
+        }
+        let keys = input::key_bundle(&map, combos)?;
         input::wait_stop(Duration::ZERO, stop)?;
-        self.with_input(Vec::new(), |w| {
+        self.with_input(Vec::new(), true, |w, keyboard| {
             let at = keyboard_point(w)?;
             w.send_op(Op::Move(at))?;
-            keys_down(w, &keys, at)?;
+            keys_down(w, &keys, at, keyboard)?;
+            // End and the guard's pipe-close handler both drain the same journal in reverse.
             input::wait_stop(hold.max(Duration::from_millis(10)), stop)
         })
     }
@@ -337,6 +420,7 @@ impl InputSession for Mpx {
 
     fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Outcome {
         let Text { map, missing } = self.text.take().ok_or_else(|| not_sent("the X11 text was not preflighted"))?;
+        check_keyboard(self.keyboard.as_mut())?;
         let window = self.window;
         // Open the worker before borrowing the original connection for the
         // keymap lease. The lease is restored only after the client responds.
@@ -347,10 +431,16 @@ impl InputSession for Mpx {
             let at = keyboard_point(worker)?;
             let mut send = |codes: &[u8]| {
                 let shift_code = map.lookup(KEYSYM_SHIFT_L).map(|stroke| stroke.keycode);
+                let mut sent = false;
                 run(&mut |piece| {
+                    check_keyboard(self.keyboard.as_mut()).map_err(|err| {
+                        if sent {
+                            TakeoverError::new(err.kind, "the X11 keyboard destination could no longer be verified as nonsecure; stopped before sending the remaining text")
+                        } else {
+                            err
+                        }
+                    })?;
                     for c in piece.chars() {
-                        // The engine checks whether the recipient's focused field
-                        // is still nonsecure before each piece is requested.
                         worker.send_op(Op::Move(at))?;
                         let sym = keymap::symbol(c);
                         let (code, shift, mapped_symbol) = match map.lookup(sym) {
@@ -360,6 +450,7 @@ impl InputSession for Mpx {
                         };
                         let shift = if shift { shift_code.ok_or_else(|| TakeoverError::failed("no Shift key in the X11 layout"))?.into() } else { None };
                         worker.send_op(Op::Tap { code, shift, at, mapped_symbol })?;
+                        sent = true;
                     }
                     Ok(())
                 })

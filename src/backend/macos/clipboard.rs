@@ -1,10 +1,28 @@
-//! Plain and rich access to the general pasteboard.
+//! Plain clipboard access and lossless, lazy temporary pasteboard items.
 
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
-use objc2_foundation::NSString;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::backend::{BackendError, BackendResult, PasteClipboard, PasteStatus};
+use core_foundation_sys::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, DeclaredClass};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType, NSPasteboardTypeHTML,
+    NSPasteboardTypeString, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSData, NSObject, NSString};
+
+use crate::backend::clipboard_process::{
+    self, too_large, Activity, Child, Provider as ClipboardProvider, LIMIT, TICK,
+};
+use crate::backend::{BackendError, BackendResult, ErrorKind, PasteClipboard};
+
+const TRANSIENT: &str = "org.nspasteboard.TransientType";
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
 
 pub fn read() -> BackendResult<Option<String>> {
     autoreleasepool(|_| Ok(read_from(&NSPasteboard::generalPasteboard())))
@@ -22,67 +40,9 @@ pub fn write_rich(text: &str, html: &str) -> BackendResult<()> {
     autoreleasepool(|_| write_rich_to(&NSPasteboard::generalPasteboard(), text, html))
 }
 
-struct Temporary {
-    generation: isize,
-    text: Option<String>,
-    html: Option<String>,
-}
-
-impl PasteClipboard for Temporary {
-    fn finish(self: Box<Self>) -> BackendResult<PasteStatus> {
-        autoreleasepool(|_| {
-            let board = NSPasteboard::generalPasteboard();
-            let restored = board.changeCount() == self.generation;
-            if restored {
-                replace(&board, self.text.as_deref(), self.html.as_deref())?;
-            }
-            // AppKit does not report which process read an eager pasteboard item.
-            Ok(PasteStatus { requested: false, restored })
-        })
-    }
-}
-
-pub(super) fn begin(text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
-    autoreleasepool(|_| {
-        let board = NSPasteboard::generalPasteboard();
-        let before = board.changeCount();
-        let mut original = Temporary {
-            generation: before,
-            text: read_from(&board),
-            html: read_html_from(&board),
-        };
-        if board.changeCount() != before {
-            return Err(BackendError::failed("the clipboard changed while saving its contents"));
-        }
-        original.generation = board.clearContents();
-        if let Err(e) = put_formats(&board, text, html) {
-            Box::new(original).finish()?;
-            return Err(e);
-        }
-        Ok(Box::new(original) as Box<dyn PasteClipboard>)
-    })
-}
-
-fn replace(board: &NSPasteboard, text: Option<&str>, html: Option<&str>) -> BackendResult<()> {
-    board.clearContents();
-    put_formats(board, text, html)
-}
-
-fn put_formats(board: &NSPasteboard, text: Option<&str>, html: Option<&str>) -> BackendResult<()> {
-    // SAFETY: AppKit exports these initialized pasteboard type constants.
-    if text.is_some_and(|s| !board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeString }))
-        || html.is_some_and(|s| !board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeHTML }))
-    {
-        return Err(BackendError::failed("could not write the requested pasteboard formats"));
-    }
-    Ok(())
-}
-
 fn read_html_from(board: &NSPasteboard) -> Option<String> {
     // SAFETY: AppKit exports this initialized pasteboard type constant.
-    board
-        .stringForType(unsafe { NSPasteboardTypeHTML })
-        .map(|value| value.to_string())
+    board.stringForType(unsafe { NSPasteboardTypeHTML }).map(|value| value.to_string())
 }
 
 fn write_rich_to(board: &NSPasteboard, text: &str, html: &str) -> BackendResult<()> {
@@ -91,17 +51,13 @@ fn write_rich_to(board: &NSPasteboard, text: &str, html: &str) -> BackendResult<
     if board.setString_forType(&NSString::from_str(html), unsafe { NSPasteboardTypeHTML }) {
         Ok(())
     } else {
-        Err(BackendError::failed(
-            "the pasteboard accepted plain text but not HTML",
-        ))
+        Err(BackendError::failed("the pasteboard accepted plain text but not HTML"))
     }
 }
 
 pub(super) fn read_from(board: &NSPasteboard) -> Option<String> {
     // SAFETY: AppKit exports this initialized pasteboard type constant.
-    board
-        .stringForType(unsafe { NSPasteboardTypeString })
-        .map(|value| value.to_string())
+    board.stringForType(unsafe { NSPasteboardTypeString }).map(|value| value.to_string())
 }
 
 pub(super) fn write_to(board: &NSPasteboard, text: &str) -> BackendResult<()> {
@@ -111,10 +67,212 @@ pub(super) fn write_to(board: &NSPasteboard, text: &str) -> BackendResult<()> {
     if board.setString_forType(&text, unsafe { NSPasteboardTypeString }) {
         Ok(())
     } else {
-        Err(BackendError::failed(
-            "could not write text to the macOS pasteboard",
-        ))
+        Err(BackendError::failed("could not write text to the macOS pasteboard"))
     }
+}
+
+fn protected(ty: &str) -> bool {
+    [CONCEALED, TRANSIENT, "org.nspasteboard.AutoGeneratedType", "de.petermaurer.TransientPasteboardType",
+        "com.agilebits.onepassword", "com.apple.pasteboard.promised-file-url", "com.apple.pasteboard.promised-file-content-type"]
+        .iter().any(|p| ty.eq_ignore_ascii_case(p))
+}
+
+#[derive(Default)]
+struct Callback {
+    armed: AtomicBool,
+    last: Mutex<Option<Instant>>,
+}
+
+struct LazyItem {
+    formats: Vec<(String, Vec<u8>)>,
+    activity: Arc<Callback>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "A11yAutopilotLazyPasteboardItem"]
+    #[thread_kind = AnyThread]
+    #[ivars = LazyItem]
+    struct Provider;
+
+    unsafe impl NSObjectProtocol for Provider {}
+
+    unsafe impl NSPasteboardItemDataProvider for Provider {
+        #[unsafe(method(pasteboard:item:provideDataForType:))]
+        fn provide(&self, _: Option<&NSPasteboard>, item: &NSPasteboardItem, ty: &NSPasteboardType) {
+            let state = self.ivars();
+            let ty_name = ty.to_string();
+            let Some((_, bytes)) = state.formats.iter().find(|(name, _)| name == &ty_name) else { return; };
+            let armed = state.activity.armed.load(Ordering::Acquire);
+            if item.setData_forType(&NSData::with_bytes(bytes), ty) && armed {
+                *state.activity.last.lock().unwrap() = Some(Instant::now());
+            }
+        }
+    }
+);
+
+type Items = Vec<Vec<(String, Vec<u8>)>>;
+
+struct Temporary {
+    board: Retained<NSPasteboard>,
+    generation: isize,
+    marker: String,
+    saved: Items,
+    callback: Arc<Callback>,
+    provider: Option<Retained<Provider>>,
+    activity: Activity,
+}
+
+impl Temporary {
+    fn new(board: Retained<NSPasteboard>) -> Self {
+        Self {
+            board,
+            generation: 0,
+            marker: format!("io.github.a11y-autopilot.paste.{}", std::process::id()),
+            saved: Vec::new(),
+            callback: Arc::new(Callback::default()),
+            provider: None,
+            activity: Activity::default(),
+        }
+    }
+}
+
+impl ClipboardProvider for Temporary {
+    fn snapshot(&mut self) -> BackendResult<()> {
+        autoreleasepool(|_| {
+            let board = &self.board;
+            let generation = board.changeCount();
+            let items = board.pasteboardItems().unwrap_or_default();
+            let types: Vec<_> = items.iter().map(|item| item.types()).collect();
+            let board_types = board.types();
+            if types.iter().flat_map(|types| types.iter()).any(|ty| protected(&ty.to_string()))
+                || board_types.as_ref().is_some_and(|types| types.iter().any(|ty| protected(&ty.to_string())))
+            {
+                return Err(BackendError::new(ErrorKind::Permission, "the pasteboard is marked concealed or transient; paste did not read or replace it"));
+            }
+            if items.is_empty() && board_types.is_some_and(|types| !types.is_empty()) {
+                return Err(BackendError::unsupported("the current pasteboard does not provide a lossless item snapshot"));
+            }
+            let mut remaining = LIMIT;
+            let mut saved = Vec::with_capacity(items.len());
+            for (item, types) in items.iter().zip(types) {
+                let mut formats = Vec::with_capacity(types.len());
+                for ty in &types {
+                    if board.changeCount() != generation { return Err(changed()); }
+                    let data = item.dataForType(&ty).ok_or_else(|| {
+                        BackendError::unsupported("a pasteboard item would not provide an advertised format; nothing was replaced")
+                    })?;
+                    remaining = remaining.checked_sub(data.length()).ok_or_else(too_large)?;
+                    formats.push((ty.to_string(), data.to_vec()));
+                }
+                saved.push(formats);
+            }
+            if board.changeCount() != generation { return Err(changed()); }
+            self.saved = saved;
+            self.generation = generation;
+            Ok(())
+        })
+    }
+
+    fn install(&mut self, text: Option<Vec<u8>>, html: Option<Vec<u8>>, pid: Option<u32>) -> BackendResult<()> {
+        if pid.is_none() {
+            return Err(BackendError::unsupported("the macOS provider only serves temporary paste items"));
+        }
+        autoreleasepool(|_| {
+            let item = NSPasteboardItem::new();
+            for ty in [CONCEALED, TRANSIENT, &self.marker] {
+                if !item.setData_forType(&NSData::with_bytes(&[]), &NSString::from_str(ty)) {
+                    return Err(BackendError::failed("AppKit refused a temporary pasteboard marker"));
+                }
+            }
+            let mut formats = Vec::new();
+            // SAFETY: AppKit exports both initialized pasteboard type constants.
+            if let Some(text) = text { formats.push((unsafe { NSPasteboardTypeString }.to_string(), text)); }
+            if let Some(html) = html { formats.push((unsafe { NSPasteboardTypeHTML }.to_string(), html)); }
+            let types: Vec<_> = formats.iter().map(|(name, _)| NSString::from_str(name)).collect();
+            // SAFETY: the provider's ivars are initialized before NSObject's initializer.
+            let provider: Retained<Provider> = unsafe {
+                msg_send![super(Provider::alloc().set_ivars(LazyItem { formats, activity: self.callback.clone() })), init]
+            };
+            if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &NSArray::from_retained_slice(&types)) {
+                return Err(BackendError::failed("AppKit refused a lazy pasteboard item"));
+            }
+            let objects = NSArray::from_retained_slice(&[ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)]);
+            if self.board.changeCount() != self.generation { return Err(changed()); }
+            self.generation = self.board.clearContents();
+            if !self.board.writeObjects(&objects) {
+                self.restore()?;
+                return Err(BackendError::failed("AppKit refused the temporary pasteboard item"));
+            }
+            self.generation = self.board.changeCount();
+            if !self.board.types().is_some_and(|types| types.iter().any(|ty| ty.to_string() == self.marker)) {
+                return Err(changed());
+            }
+            self.provider = Some(provider);
+            Ok(())
+        })
+    }
+
+    fn pump(&mut self, wait: Duration) -> BackendResult<()> {
+        let start = Instant::now();
+        // SAFETY: this helper's main thread services AppKit's lazy callbacks.
+        autoreleasepool(|_| unsafe {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait.min(TICK).as_secs_f64(), 1)
+        });
+        thread::sleep(wait.min(TICK).saturating_sub(start.elapsed()));
+        self.activity.uncertain = *self.callback.last.lock().unwrap();
+        Ok(())
+    }
+
+    fn arm(&mut self) {
+        self.callback.armed.store(true, Ordering::Release);
+    }
+
+    fn owned(&mut self) -> BackendResult<bool> {
+        Ok(self.board.changeCount() == self.generation)
+    }
+
+    fn activity(&self) -> &Activity { &self.activity }
+
+    fn restore(&mut self) -> BackendResult<bool> {
+        autoreleasepool(|_| {
+            if !self.owned()? { return Ok(false); }
+            let mut native = Vec::with_capacity(self.saved.len());
+            for formats in &self.saved {
+                let item = NSPasteboardItem::new();
+                for (ty, data) in formats {
+                    if !item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(ty)) {
+                        return Err(BackendError::failed("AppKit did not accept an original pasteboard format"));
+                    }
+                }
+                native.push(ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item));
+            }
+            let native = NSArray::from_retained_slice(&native);
+            if !self.owned()? { return Ok(false); }
+            self.generation = self.board.clearContents();
+            if !self.saved.is_empty() && !self.board.writeObjects(&native) {
+                return Err(BackendError::failed("AppKit did not restore the original pasteboard items"));
+            }
+            self.provider = None;
+            Ok(true)
+        })
+    }
+
+    fn persistent_owner(&self) -> bool { false }
+}
+
+fn changed() -> BackendError {
+    BackendError::stale("the pasteboard changed while saving it; nothing was replaced")
+}
+
+pub fn run_clipboard_provider() -> ExitCode {
+    clipboard_process::run_clipboard_provider(|| {
+        autoreleasepool(|_| Ok(Box::new(Temporary::new(NSPasteboard::generalPasteboard())) as Box<dyn ClipboardProvider>))
+    })
+}
+
+pub(super) fn prepare(text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
+    Ok(Box::new(Child::spawn(true, text, html)?))
 }
 
 #[cfg(test)]
@@ -122,16 +280,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lazy_named_pasteboard_restores_all_items_and_rejects_concealed_offers() {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let make = |ty: &str, bytes: &[u8]| {
+                let item = NSPasteboardItem::new();
+                assert!(item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(ty)));
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
+            };
+            let original = NSArray::from_retained_slice(&[
+                make("public.png", &[0, 31, 255]), make("public.file-url", b"file:///a%20file"),
+            ]);
+            assert!(board.writeObjects(&original));
+            let mut temporary = Temporary::new(board.clone());
+            temporary.snapshot().unwrap();
+            temporary.install(Some("한글".as_bytes().to_vec()), None, Some(std::process::id())).unwrap();
+            temporary.arm();
+            assert_eq!(read_from(&board).as_deref(), Some("한글"));
+            assert!(temporary.callback.last.lock().unwrap().is_some());
+            assert!(temporary.restore().unwrap());
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items.objectAtIndex(0).dataForType(&NSString::from_str("public.png")).unwrap().to_vec(), [0, 31, 255]);
+            assert_eq!(items.objectAtIndex(1).dataForType(&NSString::from_str("public.file-url")).unwrap().to_vec(), b"file:///a%20file");
+            board.clearContents();
+            assert!(board.writeObjects(&NSArray::from_retained_slice(&[make(CONCEALED, &[])])));
+            assert!(matches!(Temporary::new(board.clone()).snapshot(), Err(e) if e.kind == ErrorKind::Permission));
+            // SAFETY: this is a named, isolated test pasteboard.
+            let _: () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
+        });
+    }
+
+    #[test]
     fn rich_clipboard_retains_plain_and_html_representations() {
         autoreleasepool(|_| {
             let board = NSPasteboard::pasteboardWithUniqueName();
             write_rich_to(&board, "한글", "<strong>한글</strong>").unwrap();
             assert_eq!(read_from(&board).as_deref(), Some("한글"));
-            assert_eq!(
-                read_html_from(&board).as_deref(),
-                Some("<strong>한글</strong>")
-            );
-            // SAFETY: this is the named test pasteboard; the call invalidates no Rust borrow.
+            assert_eq!(read_html_from(&board).as_deref(), Some("<strong>한글</strong>"));
+            // SAFETY: this is a named, isolated test pasteboard.
             let _: () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
         });
     }

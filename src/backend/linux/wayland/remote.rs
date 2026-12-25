@@ -598,6 +598,31 @@ impl RemoteDesktop {
         block_on(self.close_async())
     }
 
+    pub(in crate::backend::linux) fn has_gnome_sharing_indicator(&self) -> bool {
+        let Some(session) = self.session.as_ref().filter(|_| !self.streams.is_empty()) else {
+            return false;
+        };
+        block_on(timed(CALL_WAIT, async {
+            use zbus::fdo::DBusProxy;
+            use zbus::names::BusName;
+
+            let dbus = DBusProxy::new(&self.conn).await.ok()?;
+            dbus.get_name_owner(BusName::from_static_str("org.gnome.Shell").ok()?).await.ok()?;
+            // Resolve the running portal implementation without activating it.
+            // Its copy of this particular session proves which backend is in use.
+            let owner = dbus.get_name_owner(
+                BusName::from_static_str("org.freedesktop.impl.portal.desktop.gnome").ok()?,
+            ).await.ok()?;
+            self.conn.call_method(
+                Some(owner.as_str()),
+                session,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.impl.portal.Session", "version"),
+            ).await.ok()
+        })).flatten().is_some()
+    }
+
     /// Open the authorized PipeWire graph; the socket cannot see unshared nodes.
     pub fn screencast_socket(&self) -> Result<OwnedFd, TakeoverError> {
         block_on(async {

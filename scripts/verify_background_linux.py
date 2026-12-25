@@ -210,7 +210,7 @@ def exercise(binary, session, rounds):
             stop(app)
 
 
-def exercise_mpx(binary, repetitions):
+def exercise_mpx(binary, repetitions, safety_case=None):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     target_title = "AX Compare MPX Canvas"
     receipt = runtime / "mpx-canvas.json"
@@ -237,7 +237,9 @@ def exercise_mpx(binary, repetitions):
     try:
         client.initialize()
         apps.append(subprocess.Popen([
-            sys.executable, str(ROOT / "tests/fixtures/compare_gtk.py"), "mpx", str(receipt),
+            sys.executable, str(ROOT / "tests/fixtures/compare_gtk.py"),
+            f"mpx-{safety_case}" if safety_case in ("password", "password-transition") else "mpx",
+            str(receipt),
         ]))
         until(receipt.exists, timeout=10)
         apps.append(subprocess.Popen([
@@ -257,6 +259,64 @@ def exercise_mpx(binary, repetitions):
         at = screenshot_point(client, target, target["x"] + 60, target["y"] + 50)["at"]
         end = {**at, "x": at["x"] + 100, "y": at["y"] + 70}
         baseline = x_snapshot()
+        if safety_case == "password":
+            for step in (action("key", key="w", holdMs=100), action("type", text="wd")):
+                report = call(client, "desktop_run", plan(step))
+                assert [f["reason"] for f in report["failures"]] in (["secure_field"], ["secure_input"]), report
+                assert state()["text"] == "" and state()["passwordLength"] == 0, state()
+                assert x_snapshot() == baseline
+            print("x11 password: keyboard and type refused before the MPX seat was opened")
+            return
+        if safety_case == "password-transition":
+            report = call(client, "desktop_run", plan(action("type", text="abcdefghijklmnopsecret")))
+            assert [f["reason"] for f in report["failures"]] in (["secure_field"], ["secure_input"]), (report, state())
+            received = until(lambda: (s if (s := state())["text"] == "abcdefghijklmnop" else None))
+            assert received["passwordLength"] == 0, received
+            print("x11 password: stopped after the first piece when a password field gained focus")
+            return
+        if safety_case == "idle":
+            run(action("click", at=at))
+            report = call(client, "desktop_run", {
+                **plan(action("click", at=at, background=False, takeover=True)),
+                "waitForIdleMs": 25, "idleTimeoutMs": 500,
+            })
+            assert report["done"] == 1 and not report["failures"], report
+            until(lambda: state()["release"] == 2)
+            xdotool("mousemove", 1024, 700)
+            subprocess.run(["xprop", "-root", "-remove", "_A11Y_AUTOPILOT_X11_BACKGROUND_DEVICES_V1"],
+                           check=True, timeout=3)
+            report = call(client, "desktop_run", {
+                **plan(action("click", at=at, background=False, takeover=True)),
+                "waitForIdleMs": 25, "idleTimeoutMs": 500,
+            })
+            assert [f["reason"] for f in report["failures"]] == ["user_activity_unavailable"], report
+            print("x11 idle: accepts the retained MPX seat only when its ownership mark matches")
+            return
+        if safety_case == "release":
+            import fcntl
+
+            def helpers():
+                ids = {pid for worker in Path(f"/proc/{client.proc.pid}/task").iterdir()
+                       for pid in (worker / "children").read_text().split()}
+                return [pid for pid in sorted(ids) if Path(f"/proc/{pid}/cmdline").read_bytes()
+                        .rstrip(b"\0").endswith(b"\0release-input")]
+
+            run(action("click", at=at, background=False, takeover=True))
+            original = helpers()
+            assert len(original) == 1, original
+            # The resting helper must not keep the global flock between plans.
+            with open(os.environ["A11Y_AUTOPILOT_LOCK_FILE"], "r+") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            step = action("click", at=at, background=False, takeover=True, holdMs=5000)
+            client.send_request("tools/call", {"name": "desktop_run", "arguments": plan(step)})
+            until(lambda: state()["held"] == [1])
+            assert helpers() == original
+            client.proc.kill()
+            assert client.proc.wait(timeout=3) == -signal.SIGKILL
+            until(lambda: not state()["held"], timeout=1)
+            print("x11 release: same helper reused without holding the lock between plans; "
+                  "ordinary takeover button released after MCP SIGKILL")
+            return
         clipboard = "X11 foreground clipboard"
         call(client, "desktop_clipboard", {"action": "write", "text": clipboard})
 
@@ -275,6 +335,17 @@ def exercise_mpx(binary, repetitions):
         assert first["drag"] and first["motion"] and first["scroll"] == 2 and not first["held"], first
         seat = x_snapshot()
         assert seat[:4] == baseline[:4] and len(seat[4]) == len(baseline[4]) + 4, (baseline, seat)
+
+        run(action("key", keys=["alt+w", "tab"], holdMs=120), reasons=("background_unavailable",))
+        key_downs = [[True, "w"], [True, "d"]]
+        key_events = key_downs + [[False, "d"], [False, "w"]]
+        run(action("key", keys=["w", "d"], holdMs=120))
+        events = until(lambda: (events if len(events := state()["keyEvents"]) >= 4 else None))
+        assert [e[:2] for e in events] == key_events, events
+        held_ms = (events[2][2] - events[1][2]) % (1 << 32)
+        assert held_ms >= 120, events
+        print(f"x11 MPX: GTK3 key events {key_events}; both keys held for {held_ms} ms", flush=True)
+        assert x_snapshot() == seat
 
         # Exact X11 hit testing must refuse a covered coordinate without even
         # submitting motion to the covering app.
@@ -318,14 +389,19 @@ def exercise_mpx(binary, repetitions):
 
         # A new MCP server should be able to use the same MPX pair after the
         # guard independently releases the interrupted hold.
-        for field in ("held", "keyDown"):
-            step = (action("click", at=at, holdMs=2000) if field == "held"
-                    else action("key", key="F9", holdMs=2000))
+        crash_checks = [
+            (action("click", at=at, holdMs=2000),
+             lambda: state()["held"] == [1], lambda: not state()["held"]),
+            (action("key", keys=["w", "d"], holdMs=2000),
+             lambda: [e[:2] for e in state()["keyEvents"][4:]] == key_downs,
+             lambda: [e[:2] for e in state()["keyEvents"][4:]] == key_events),
+        ]
+        for step, pressed, released in crash_checks:
             client.send_request("tools/call", {"name": "desktop_run", "arguments": plan(step)})
-            until(lambda: state()[field])
+            until(pressed)
             client.proc.kill()
             assert client.proc.wait(timeout=3) == -signal.SIGKILL
-            until(lambda: not state()[field])
+            until(released)
             client.close()
             client = McpClient(binary)
             client.initialize()
@@ -334,8 +410,9 @@ def exercise_mpx(binary, repetitions):
             at = screenshot_point(client, target, target["x"] + 60, target["y"] + 50)["at"]
             run(action("click", at=at))
             assert x_snapshot() == seat
+        print(f"x11 MPX: GTK3 key events after MCP SIGKILL {state()['keyEvents'][4:]}", flush=True)
         print(f"x11 MPX: canvas input and {repetitions} repeats preserved core input and focus; "
-              "occlusion, SIGSTOP/resume, SIGKILL release and seat reuse passed", flush=True)
+              "occlusion, ordered key hold, SIGSTOP/resume, SIGKILL release and seat reuse passed", flush=True)
     finally:
         client.close()
         for app in reversed(apps):
@@ -349,14 +426,17 @@ def main():
     parser.add_argument("--rounds", type=int, default=10, choices=range(1, 20))
     parser.add_argument("--native", action="store_true", help="run the X11 native MPX scenario only")
     parser.add_argument("--repetitions", type=int, default=200)
+    parser.add_argument("--safety-case", choices=["password", "password-transition", "release", "idle"])
     args = parser.parse_args()
+    if args.safety_case and not args.native:
+        parser.error("--safety-case needs --native")
     if args.native and (args.session != "x11" or args.repetitions < 1):
         parser.error("--native needs --session x11 and at least one repetition")
     binary = str(args.bin.resolve(strict=True))
     if os.environ.get("A11Y_BACKGROUND_PROBE_CHILD") == "1":
         assert Path(os.environ["A11Y_AUTOPILOT_LOCK_FILE"]).parent == Path(os.environ["XDG_RUNTIME_DIR"])
         if args.native:
-            exercise_mpx(binary, args.repetitions)
+            exercise_mpx(binary, args.repetitions, args.safety_case)
         else:
             exercise(binary, args.session, args.rounds)
     else:
@@ -366,6 +446,8 @@ def main():
         if args.native:
             env["A11Y_X11_CHECK_SHUTDOWN"] = "1"
             extra = ["--native", "--repetitions", str(args.repetitions)]
+            if args.safety_case:
+                extra += ["--safety-case", args.safety_case]
         os.execve(launch, [str(launch), sys.executable, __file__, "--bin", binary,
                            "--session", args.session, "--rounds", str(args.rounds), *extra], env)
 

@@ -8,6 +8,7 @@ mod audio;
 mod background;
 pub mod banner;
 mod clipboard;
+pub use clipboard::run_clipboard_provider;
 mod desktop_apps;
 mod exported_menu;
 mod native;
@@ -22,6 +23,8 @@ mod wayland;
 mod x11;
 
 pub(crate) use x11::release_guard_event;
+#[doc(hidden)]
+pub use wayland::{run_held_input_worker, HELD_INPUT_WORKER};
 #[doc(hidden)]
 pub use x11::background::{run_child as run_x11_background_guard, SUBCOMMAND as X11_BACKGROUND_GUARD};
 #[doc(hidden)]
@@ -1131,8 +1134,8 @@ impl Backend for LinuxBackend {
         desktop_apps::open(request)
     }
 
-    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
-        clipboard::begin(text, html)
+    fn prepare_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
+        clipboard::prepare(text, html)
     }
 
     fn clipboard_read(&self) -> BackendResult<Option<String>> {
@@ -1239,16 +1242,17 @@ impl Backend for LinuxBackend {
     }
 
     fn control_guard(&self) -> Result<Box<dyn InputGuard>, TakeoverError> {
-        if session_kind() != SessionKind::X11 {
-            return Err(TakeoverError::unavailable(
-                "persistent control needs a global Escape-key monitor; this Wayland compositor does not expose one",
-            ));
+        match session_kind() {
+            SessionKind::Wayland => wayland::control_guard(&self.wayland_activity),
+            SessionKind::Headless => Err(TakeoverError::unavailable(NO_DISPLAY)),
+            SessionKind::X11 => {
+                let guard = x11::control_guard();
+                if !guard.can_watch_held() {
+                    return Err(TakeoverError::unavailable("cannot monitor physical Escape on this X11 desktop"));
+                }
+                Ok(guard)
+            }
         }
-        let guard = x11::control_guard();
-        if !guard.can_watch_held() {
-            return Err(TakeoverError::unavailable("cannot monitor physical Escape on this X11 desktop"));
-        }
-        Ok(guard)
     }
 
     fn idle_check(&self, quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
@@ -1457,8 +1461,17 @@ impl Backend for LinuxBackend {
         self.takeover_support()?;
         let bus = self.bus().map_err(|e| TakeoverError::failed(e.message))?;
         match session_kind() {
-            SessionKind::Wayland => wayland::begin(bus, target, self.wayland_activity.clone()),
+            SessionKind::Wayland => wayland::begin(bus, target, self.wayland_activity.clone(), false),
             _ => Ok(Box::new(x11::begin(bus, target)?)),
         }
+    }
+
+    fn begin_gesture(&self, window: &WindowInfo<AtspiRef>) -> Result<Box<dyn InputSession>, TakeoverError> {
+        if session_kind() != SessionKind::Wayland {
+            return self.begin_takeover(SessionTarget::Window(window));
+        }
+        self.takeover_support()?;
+        let bus = self.bus().map_err(|e| TakeoverError::failed(e.message))?;
+        wayland::begin(bus, SessionTarget::Window(window), self.wayland_activity.clone(), true)
     }
 }

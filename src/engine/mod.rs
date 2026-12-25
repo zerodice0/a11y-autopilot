@@ -63,6 +63,7 @@ pub struct ToolError {
     pub code: &'static str,
     pub message: String,
     reason: Option<&'static str>,
+    warnings: Vec<String>,
 }
 
 impl ToolError {
@@ -71,6 +72,7 @@ impl ToolError {
             code,
             message: message.into(),
             reason: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -79,10 +81,18 @@ impl ToolError {
         self
     }
 
+    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings.extend(warnings);
+        self
+    }
+
     pub fn to_json(&self) -> Value {
         let mut value = json!({ "error": self.code, "message": self.message });
         if let Some(reason) = self.reason {
             value["reason"] = json!(reason);
+        }
+        if !self.warnings.is_empty() {
+            value["warnings"] = json!(self.warnings);
         }
         value
     }

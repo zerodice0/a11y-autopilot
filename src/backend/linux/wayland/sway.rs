@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::kwin::{Snapshot, Window};
+use crate::backend::{TakeoverError, TakeoverErrorKind};
 
 pub(super) struct Sway {
     socket: PathBuf,
@@ -62,6 +63,19 @@ impl Sway {
         let mut snapshot = Snapshot { active: None, pointer: None, windows: Vec::new(), displays: Vec::new() };
         root.append(&mut snapshot, false, false);
         Ok(snapshot)
+    }
+
+    pub(super) fn check_keyboard_focus(&self, window: &str) -> Result<(), TakeoverError> {
+        #[derive(Deserialize)]
+        struct Seat { focus: u64 }
+        let seats: Vec<Seat> = self.request(101, "").map_err(TakeoverError::failed)?;
+        // GET_SEATS reports 0 when a layer or another non-tree surface holds
+        // focus. Without a seat-to-device match only a single seat is safe.
+        if !matches!(seats.as_slice(), [seat] if seat.focus != 0 && window.parse() == Ok(seat.focus)) {
+            return Err(TakeoverError::new(TakeoverErrorKind::FocusLost,
+                "sway IPC could not verify keyboard focus on the target window; a layer surface may have focus"));
+        }
+        Ok(())
     }
 
     pub(super) fn activate(&self, id: &str, expected: Option<&str>) -> Result<Snapshot, String> {

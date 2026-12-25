@@ -14,6 +14,7 @@ mod background;
 pub mod banner;
 mod capture;
 mod clipboard;
+pub use clipboard::run_clipboard_provider;
 mod input;
 mod launch;
 mod power;
@@ -311,6 +312,46 @@ fn same_window(a: &AxElement, b: &AxElement) -> bool {
         || (a.pid() == b.pid()
             && a.window_number()
                 .is_some_and(|id| b.window_number() == Some(id)))
+}
+
+/// AX is a different hit test from mouse delivery: a click-through NSPanel can
+/// still be returned by the system-wide AX query. Skip only our own panels,
+/// then ask the app receiving input, not another global AX query.
+fn screen_ax_hit(x: f64, y: f64, timeout: f32) -> BackendResult<Option<AxElement>> {
+    let system = AxElement::system_wide();
+    system.set_timeout(timeout);
+    let hit = system.element_at(x, y);
+    let owned = |pid: u32| crate::overlay::owns_surface(pid as i32);
+    let obscured = match hit.as_ref().ok().and_then(|el| el.as_ref()).and_then(AxElement::pid) {
+        Some(pid) => owned(pid),
+        None => crate::overlay::has_surfaces() && background::onscreen_windows().is_none_or(|windows| {
+            windows.iter().any(|w| owned(w.pid) && w.rect.contains(x, y))
+        }),
+    };
+    if !obscured {
+        return hit.map_err(|e| backend_error(e, "finding an element at the point"));
+    }
+    let unverified = || BackendError::failed("cannot verify the element under the annotation panel");
+    let (number, pid) = background::pointer_window_at(synth::CgPoint { x, y })
+        .map_err(|e| BackendError::failed(e.message))?
+        .ok_or_else(unverified)?;
+    let app = apps::app_info(pid, String::new()).ok_or_else(unverified)?;
+    if let Some(reason) = crate::safety::forbidden_reason(&app) {
+        return Err(BackendError::new(ErrorKind::Permission, reason));
+    }
+    let ax = application(&app);
+    ax.set_timeout(timeout);
+    let hit = ax.element_at(x, y)
+        .map_err(|e| backend_error(e, "finding the element under the annotation panel"))?
+        .filter(|el| el.pid() == Some(pid))
+        .ok_or_else(unverified)?;
+    let window_id = hit.element_attribute("AXWindow").ok().flatten()
+        .as_ref().and_then(AxElement::window_number)
+        .or_else(|| hit.window_number());
+    if window_id != Some(number) {
+        return Err(unverified());
+    }
+    Ok(Some(hit))
 }
 
 fn contains_element(window: &WindowInfo<AxElement>, el: &AxElement) -> bool {
@@ -990,8 +1031,7 @@ impl Backend for MacBackend {
         x: f64,
         y: f64,
     ) -> BackendResult<Option<ScreenHit<AxElement>>> {
-        let Some(hit) = AxElement::system_wide().element_at(x, y)
-            .map_err(|e| backend_error(e, "finding an element at the point"))?
+        let Some(hit) = screen_ax_hit(x, y, AX_TIMEOUT_SECONDS)?
         else {
             return Ok(None);
         };
@@ -1005,9 +1045,7 @@ impl Backend for MacBackend {
     }
 
     fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<AxElement>> {
-        let hit = AxElement::system_wide()
-            .element_at(x, y)
-            .map_err(|e| backend_error(e, "finding an element at the point"))?;
+        let hit = screen_ax_hit(x, y, AX_TIMEOUT_SECONDS)?;
         let Some(hit) = hit else { return Ok(None) };
         let app = hit
             .pid()
@@ -1343,8 +1381,8 @@ impl Backend for MacBackend {
         })
     }
 
-    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
-        clipboard::begin(text, html)
+    fn prepare_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
+        clipboard::prepare(text, html)
     }
 
     fn clipboard_read(&self) -> BackendResult<Option<String>> {

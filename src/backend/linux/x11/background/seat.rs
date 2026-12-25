@@ -21,6 +21,7 @@ const POINTER: &[u8] = b"a11y-autopilot background pointer";
 const KEYBOARD: &[u8] = b"a11y-autopilot background keyboard";
 const TEST_POINTER: &[u8] = b"a11y-autopilot background XTEST pointer";
 const TEST_KEYBOARD: &[u8] = b"a11y-autopilot background XTEST keyboard";
+const STAMP: &[u8] = b"_A11Y_AUTOPILOT_X11_BACKGROUND_DEVICES_V1";
 
 pub(super) type Point = (i16, i16);
 pub(super) type Result<T, E = String> = std::result::Result<T, E>;
@@ -109,8 +110,12 @@ struct Devices {
 
 fn devices(server: &Xserver) -> Result<Option<Devices>> {
     let list = rpc(server.conn.xinput_xi_query_device(xi::Device::ALL).map(|r| r.reply()))?;
+    background_devices(&list.infos)
+}
+
+fn background_devices(infos: &[xi::XIDeviceInfo]) -> Result<Option<Devices>> {
     let find = |name: &[u8], kind| -> Result<Option<&xi::XIDeviceInfo>> {
-        let mut matches = list.infos.iter().filter(|d| d.name == name);
+        let mut matches = infos.iter().filter(|d| d.name == name);
         let first = matches.next();
         if matches.next().is_some() || first.is_some_and(|d| !d.enabled || d.type_ != kind) {
             return Err("the X11 background input seat has ambiguous devices".into());
@@ -126,7 +131,7 @@ fn devices(server: &Xserver) -> Result<Option<Devices>> {
             p.attachment == k.deviceid && k.attachment == p.deviceid
             && tp.attachment == p.deviceid && tk.attachment == k.deviceid
             && tp.deviceid < 128 && tk.deviceid < 128
-            && !list.infos.iter().any(|d| {
+            && !infos.iter().any(|d| {
                 (d.attachment == p.deviceid || d.attachment == k.deviceid)
                     && ![p.deviceid, k.deviceid, tp.deviceid, tk.deviceid].contains(&d.deviceid)
             }) => Ok(Some(Devices {
@@ -135,6 +140,31 @@ fn devices(server: &Xserver) -> Result<Option<Devices>> {
             })),
         _ => Err("the background X11 seat has changed or is attached to another device".into()),
     }
+}
+
+impl Devices {
+    fn stamp(self) -> [u32; 4] {
+        [
+            self.pointer.into(),
+            self.keyboard.into(),
+            self.test_pointer.into(),
+            self.test_keyboard.into(),
+        ]
+    }
+
+    fn matches_stamp(self, server: &Xserver, stamp: u32) -> Result<bool> {
+        let claimed = rpc(server.conn.get_property(false, server.root, stamp, xp::AtomEnum::CARDINAL, 0, 4)
+            .map(|r| r.reply()))?;
+        Ok(claimed.bytes_after == 0 && claimed.value32().is_some_and(|v| v.eq(self.stamp())))
+    }
+}
+
+pub(in crate::backend::linux::x11) fn owned_pointer(
+    server: &Xserver, infos: &[xi::XIDeviceInfo],
+) -> Option<u16> {
+    let pair = background_devices(infos).ok()??;
+    let stamp = atom(server, STAMP).ok()?;
+    pair.matches_stamp(server, stamp).ok()?.then_some(pair.pointer)
 }
 
 #[derive(PartialEq)]
@@ -178,7 +208,7 @@ impl Seat {
         }
         server.check_xtest()?;
         let lease = atom(&server, b"_A11Y_AUTOPILOT_X11_BACKGROUND_OWNER")?;
-        let stamp = atom(&server, b"_A11Y_AUTOPILOT_X11_BACKGROUND_DEVICES_V1")?;
+        let stamp = atom(&server, STAMP)?;
         let owner = x(conn.generate_id(), "allocating X11 background seat lease")?;
         let pair = atomic(&server, || {
             wm_check(&server)?;
@@ -194,12 +224,7 @@ impl Seat {
                 &xp::CreateWindowAux::new()).map(|r| r.check()))?;
             rpc(conn.set_selection_owner(owner, lease, x11rb::CURRENT_TIME).map(|r| r.check()))?;
             if let Some(pair) = devices(&server)? {
-                let claimed = rpc(conn.get_property(false, server.root, stamp, xp::AtomEnum::CARDINAL, 0, 4)
-                    .map(|r| r.reply()))?;
-                if claimed.value32().is_some_and(|v| v.eq([
-                    u32::from(pair.pointer), u32::from(pair.keyboard),
-                    u32::from(pair.test_pointer), u32::from(pair.test_keyboard),
-                ])) {
+                if pair.matches_stamp(&server, stamp)? {
                     return Ok(pair);
                 }
                 return Err("the existing X11 background seat was not created by this backend".into());
@@ -212,10 +237,8 @@ impl Seat {
             };
             rpc(conn.xinput_xi_change_hierarchy(&[change]).map(|r| r.check()))?;
             let pair = devices(&server)?.ok_or("the X server did not create the background seat")?;
-            rpc(conn.change_property32(xp::PropMode::REPLACE, server.root, stamp, xp::AtomEnum::CARDINAL, &[
-                u32::from(pair.pointer), u32::from(pair.keyboard),
-                u32::from(pair.test_pointer), u32::from(pair.test_keyboard),
-            ]).map(|r| r.check()))?;
+            rpc(conn.change_property32(xp::PropMode::REPLACE, server.root, stamp, xp::AtomEnum::CARDINAL, &pair.stamp())
+                .map(|r| r.check()))?;
             Ok(pair)
         })?;
         Ok(Self { server, target, devices: pair, xtest: xtest.major_opcode, event_base: xi.first_event,

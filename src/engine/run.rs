@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::find::WindowFilter;
 use super::frames::FrameTarget;
 use super::plan::{
-    Condition, Delivery, Expect, Item, Keys, Op, PasteFormat, Pixel, Place, Point, RunArgs, RunObserve,
+    Condition, Delivery, Expect, Item, Keys, Op, Pixel, Place, Point, RunArgs, RunObserve,
     StateCheck, Step, Target, TextMatch, WindowRef,
 };
 use super::refs::{format_ref, format_window_id};
@@ -38,6 +38,7 @@ use crate::safety;
 
 mod flow;
 mod focus;
+mod paste;
 mod unordered;
 
 use flow::{PlanFlow, Skipped};
@@ -231,6 +232,7 @@ struct StepFailure {
     detail: Option<String>,
     expected: Option<String>,
     actual: Option<String>,
+    delivery: InputDelivery,
 }
 
 /// Non-local exit of a step: the item failed, or the whole run must stop.
@@ -240,12 +242,40 @@ enum Flow {
     Stop(StopReason),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputDelivery {
+    NotSent,
+    MaybeSent,
+}
+
+impl Flow {
+    fn delivery(mut self, delivery: InputDelivery) -> Self {
+        if let Self::Fail(failure) = &mut self {
+            failure.delivery = delivery;
+        }
+        self
+    }
+
+    fn not_sent(self) -> Self {
+        self.delivery(InputDelivery::NotSent)
+    }
+
+    fn maybe_sent(self) -> Self {
+        self.delivery(InputDelivery::MaybeSent)
+    }
+}
+
+fn unsent(reason: &'static str, detail: impl Into<String>) -> Flow {
+    fail(reason, detail).not_sent()
+}
+
 fn fail(reason: &'static str, detail: impl Into<String>) -> Flow {
     Flow::Fail(StepFailure {
         reason,
         detail: Some(detail.into()),
         expected: None,
         actual: None,
+        delivery: InputDelivery::MaybeSent,
     })
 }
 
@@ -276,7 +306,18 @@ fn press_flow(e: BackendError, label: &str) -> Flow {
 }
 
 fn takeover_flow(e: &TakeoverError, label: &str) -> Flow {
-    fail(e.kind.reason(), format!("{label}: {}", e.message))
+    let failure = fail(e.kind.reason(), format!("{label}: {}", e.message));
+    if e.kind == TakeoverErrorKind::BackgroundUnavailable {
+        // This backend error explicitly guarantees no delivery.
+        failure.not_sent()
+    } else {
+        failure
+    }
+}
+
+fn can_retry_background(failure: &StepFailure) -> bool {
+    failure.delivery == InputDelivery::NotSent
+        && failure.reason == TakeoverErrorKind::BackgroundUnavailable.reason()
 }
 
 fn tool_flow(e: ToolError) -> Flow {
@@ -318,6 +359,12 @@ pub(super) const TYPE_CHUNK_CHARS: usize = 16;
 
 const INPUT_DECLINED: &str = "keyboard input was declined by the plan";
 
+enum KeyboardRecipient<'a, E> {
+    Focused,
+    Direct,
+    SecureFocus(&'a E),
+}
+
 fn record_input_decline(declined: &mut Option<Flow>, flow: Flow) -> TakeoverError {
     let kind = if matches!(flow, Flow::Stop(_)) {
         TakeoverErrorKind::Stopped
@@ -336,6 +383,7 @@ fn keyboard_result<E>(
     if let Some(flow) = declined {
         if let Some(e) = result.err().filter(|e| e.message != INPUT_DECLINED) {
             ctx.warnings.push(e.message);
+            return Err(flow.maybe_sent());
         }
         return Err(flow);
     }
@@ -421,7 +469,10 @@ impl SessionSlot {
         }
         match self {
             Self::Active(_) => Ok(()),
-            Self::Failed(e) => Err(takeover_flow(e, "start input session")),
+            Self::Failed(e) => Err(match e.kind {
+                TakeoverErrorKind::Unavailable => takeover_flow(e, "start input session").not_sent(),
+                _ => takeover_flow(e, "start input session"),
+            }),
             Self::NotStarted => unreachable!("session was started"),
         }
     }
@@ -517,6 +568,7 @@ struct RunCtx<'a, E> {
     lease: Option<RunLease>,
     shared_lease: bool,
     recover_input: bool,
+    lost_lease: bool,
 }
 
 impl<'a, E> RunCtx<'a, E> {
@@ -552,6 +604,7 @@ impl<'a, E> RunCtx<'a, E> {
             lease: None,
             shared_lease: false,
             recover_input: false,
+            lost_lease: false,
         }
     }
     fn input_slot(&mut self, route: Route) -> &mut SessionSlot {
@@ -702,7 +755,11 @@ impl<B: Backend> Engine<B> {
             }
         };
 
-        let recover_input = !reads_only && (cfg!(target_os = "macos")
+        #[cfg(target_os = "linux")]
+        let x11 = crate::backend::x11_logic::session_kind() == crate::backend::x11_logic::SessionKind::X11;
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
+        let recover_input = !reads_only && (cfg!(target_os = "macos") || x11
             || args.items.iter().flat_map(|item| &item.steps)
                 .any(|step| step.any(&|step| matches!(step.op, Op::Gesture(_)))));
         let shared_releases = lease.filter(|_| recover_input)
@@ -755,8 +812,7 @@ impl<B: Backend> Engine<B> {
             let limit = matches!(&result, Err(Flow::Fail(f)) if f.reason == "step_limit");
             if record_item(&mut report, item, ctx.step, result) {
                 ctx.flow.locate_failure(&mut report, ctx.step);
-                if limit || args.stop_on_mismatch || report.stopped.is_some()
-                    || (!reads_only && !ctx.shared_lease && ctx.lease.is_none()) {
+                if limit || args.stop_on_mismatch || report.stopped.is_some() || ctx.lost_lease {
                     break;
                 }
             }
@@ -826,9 +882,6 @@ impl<B: Backend> Engine<B> {
             }
             Route::Takeover => {
                 self.check_takeover_allowed()?;
-                if matches!(ctx.takeover, SessionSlot::NotStarted) && !ctx.idle.quiet.is_zero() {
-                    self.wait_for_idle(ctx)?;
-                }
                 let target = match &ctx.current {
                     Current::Window(_, win) => SessionTarget::Window(win),
                     Current::Display(_) => SessionTarget::Screen,
@@ -840,7 +893,7 @@ impl<B: Backend> Engine<B> {
 
     fn check_takeover_allowed(&self) -> Result<(), Flow> {
         if self.takeover_policy() == Takeover::Refuse {
-            return Err(fail("takeover_refused", policy::TAKEOVER_REFUSAL));
+            return Err(unsent("takeover_refused", policy::TAKEOVER_REFUSAL));
         }
         Ok(())
     }
@@ -853,6 +906,7 @@ impl<B: Backend> Engine<B> {
         ctx.end_sessions();
         ctx.guard = Box::new(NoGuard);
         drop(ctx.lease.take());
+        ctx.lost_lease = true;
         let mut probe = self.backend.idle_check(ctx.idle.quiet).map_err(unavailable)?;
         if let Some(warning) = probe.warning {
             ctx.warn(warning);
@@ -883,6 +937,7 @@ impl<B: Backend> Engine<B> {
                     }
                     if idle().map_err(unavailable)? && Instant::now() <= deadline {
                         ctx.lease = lock.map(|lock| RunLease::new(lock, ctx.recover_input));
+                        ctx.lost_lease = false;
                         ctx.guard = guard;
                         ctx.warnings.extend(ctx.guard.warnings());
                         return self.check_stop(ctx);
@@ -896,6 +951,42 @@ impl<B: Backend> Engine<B> {
             }
             thread::sleep(left.min(self.cfg.poll_interval));
         }
+    }
+
+    fn prepare_takeover(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        preserve_focus: bool,
+    ) -> Result<(), Flow> {
+        self.check_takeover_allowed()?;
+        if !matches!(ctx.takeover, SessionSlot::NotStarted) || ctx.idle.quiet.is_zero() {
+            return Ok(());
+        }
+        let focus_lost = || unsent("focus_lost", "keyboard focus changed or could not be verified around the idle wait; no input was sent");
+        let before = if preserve_focus {
+            Some(self.idle_focus(ctx).ok_or_else(focus_lost)?)
+        } else {
+            None
+        };
+        self.wait_for_idle(ctx)?;
+        if let Current::Window(id, previous) = &ctx.current {
+            let window = self.backend.windows(&previous.app)
+                .map_err(|e| backend_flow(e, "refreshing the target window").not_sent())?
+                .into_iter().find(|w| w.element == previous.element && w.app.pid == previous.app.pid)
+                .ok_or_else(|| unsent("window_gone", "the target window changed during the idle wait"))?;
+            if safety::forbidden_reason(&window.app).is_some() {
+                return Err(unsent("forbidden_app", safety::FORBIDDEN_REASON));
+            }
+            ctx.current = Current::Window(*id, window);
+        }
+        // Cached candidates may have been removed or recycled during the wait.
+        ctx.tracked = None;
+        ctx.live = None;
+        ctx.read_live = false;
+        if before.is_some_and(|before| self.idle_focus(ctx) != Some(before)) {
+            return Err(focus_lost());
+        }
+        self.check_stop(ctx)
     }
 
     fn effective_delivery(&self, ctx: &RunCtx<'_, B::Element>, delivery: Delivery) -> Delivery {
@@ -969,6 +1060,7 @@ impl<B: Backend> Engine<B> {
             }
             Op::Activate => {
                 ctx.current.window()?;
+                self.prepare_takeover(ctx, false)?;
                 self.begin_session(ctx, Route::Takeover)?;
                 ctx.takeover.active().keep_in_front();
                 if ctx.pending_focus.is_none() {
@@ -1021,63 +1113,72 @@ impl<B: Backend> Engine<B> {
                     })
                     .map_err(|e| backend_flow(e, "menu bar"))?
             }
+            Op::Paste { content, format } => self.paste_step(ctx, step, content, *format),
             Op::Click { .. }
             | Op::Move(_)
             | Op::Drag { .. }
             | Op::Scroll { .. }
             | Op::Key { .. }
-            | Op::Type(_)
-            | Op::Paste { .. } => {
+            | Op::Type(_) => {
                 if matches!(ctx.current, Current::Display(_))
                     || (step.delivery.takeover && !step.delivery.background)
                 {
                     self.check_takeover_allowed()?;
                 }
-                let input = self.prepare_input(ctx, step)?;
-                let before = step
-                    .menu
-                    .as_ref()
-                    .map(|_| self.open_menus(ctx))
-                    .transpose()?;
-                self.check_cancel(ctx)?;
                 let delivery = self.effective_delivery(ctx, step.delivery);
-                let secure = match &input {
-                    PreparedInput::Focus(resolved, true) => Some(&resolved.element),
-                    _ => None,
-                };
-                let route = if let Some(element) = secure {
-                    if matches!(&step.op, Op::Paste { .. }) {
-                        return Err(fail("secure_field", "paste cannot write to a password field; use type, setValue or insertText"));
+                let preserve_focus = step.target.is_none()
+                    && matches!(step.op, Op::Key { .. } | Op::Type(_));
+                let mut password_target = None;
+                self.deliver(ctx, delivery, preserve_focus, |ctx, route| {
+                    let input = self.prepare_input(ctx, step).map_err(Flow::not_sent)?;
+                    if password_target.as_ref().is_some_and(|previous| {
+                        !matches!(&input, PreparedInput::Focus(target, true) if &target.element == previous)
+                    }) {
+                        return Err(unsent("secure_field", "the explicit password target changed; no key was sent"));
                     }
-                    if matches!(&step.op, Op::Type(text) if text.contains(['\r', '\n', '\t'])) {
-                        return Err(fail("invalid_step", "type cannot send focus-changing control characters to an explicit password field; use key for a separate action"));
+                    let before = step.menu.as_ref()
+                        .map(|_| self.open_menus(ctx))
+                        .transpose().map_err(Flow::not_sent)?;
+                    self.check_stop(ctx)?;
+                    if let PreparedInput::Focus(resolved, true) = &input {
+                        if matches!(&step.op, Op::Type(text) if text.contains(['\r', '\n', '\t'])) {
+                            return Err(unsent("invalid_step", "type cannot send focus-changing control characters to an explicit password field; use key for a separate action"));
+                        }
+                        let element = &resolved.element;
+                        let before = self.backend.secure_length(element);
+                        let result = policy::with_secure_recipient(element, || {
+                            self.begin_session(ctx, route)?;
+                            self.synthetic_step(ctx, step, &input, route)
+                        });
+                        if matches!(route, Route::Background) && delivery.takeover
+                            && matches!(&result, Err(Flow::Fail(f)) if can_retry_background(f))
+                        {
+                            password_target = Some(element.clone());
+                        }
+                        result.map_err(protect_secure_error)?;
+                        let expected = match &step.op {
+                            Op::Type(text) => before.and_then(|n| n.checked_add(self.backend.text_unit(element).of(text))),
+                            _ => None,
+                        };
+                        self.confirm_secure_length(ctx, element, before, expected, matches!(step.op, Op::Key { .. }))?;
+                    } else {
+                        self.begin_session(ctx, route)?;
+                        self.synthetic_step(ctx, step, &input, route)?;
                     }
-                    let before = self.backend.secure_length(element);
-                    let result = policy::with_secure_recipient(element, || {
-                        self.deliver(ctx, delivery, |ctx, route| self.synthetic_step(ctx, step, &input, route))
-                    });
-                    self.focus_changed(ctx, Some(PendingFocus::secure(element.clone())));
-                    let route = result.map_err(protect_secure_error)?;
-                    let expected = match &step.op {
-                        Op::Type(text) => before.and_then(|n| n.checked_add(self.backend.text_unit(element).of(text))),
-                        _ => None,
-                    };
-                    self.confirm_secure_length(ctx, element, before, expected, matches!(step.op, Op::Key { .. }))?;
-                    route
-                } else {
-                    self.deliver(ctx, delivery, |ctx, route| self.synthetic_step(ctx, step, &input, route))?
-                };
-                if let Some((path, before)) = step.menu.as_ref().zip(before) {
-                    self.finish_menu(ctx, path, &before, Some(route), Delivery::default())?;
-                }
-                Ok(())
+                    if let Some((path, before)) = step.menu.as_ref().zip(before) {
+                        self.finish_menu(ctx, path, &before, Some(route), Delivery::default())
+                            .map_err(Flow::maybe_sent)?;
+                    }
+                    Ok(())
+                })
             }
             op => {
                 let target = step
                     .target
                     .as_ref()
                     .ok_or_else(|| fail("invalid_step", "step has no target"))?;
-                let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
+                let (resolved, info) = self.resolve_verified(ctx, target, ReadOpts::IDENTITY)
+                    .map_err(Flow::not_sent)?;
                 if !matches!(op, Op::Read(_)) {
                     if ctx
                         .current
@@ -1148,7 +1249,8 @@ impl<B: Backend> Engine<B> {
                             }
                         }
                         if let Some((path, before)) = step.menu.as_ref().zip(before) {
-                            self.finish_menu(ctx, path, &before, None, step.delivery)?;
+                            self.finish_menu(ctx, path, &before, None, step.delivery)
+                                .map_err(Flow::maybe_sent)?;
                         }
                         Ok(())
                     }
@@ -1245,7 +1347,11 @@ impl<B: Backend> Engine<B> {
     ) -> Result<(), Flow> {
         self.check_stop(ctx)?;
         let expected = self.backend.write_secure(element, write).map_err(|error| {
-            protect_secure_error(backend_flow(error, "password field"))
+            if let Some(hint) = error.preflight {
+                unsent("secure_field", hint)
+            } else {
+                protect_secure_error(backend_flow(error, "password field"))
+            }
         })?;
         self.confirm_secure_length(ctx, element, None, expected, false)
     }
@@ -1314,7 +1420,7 @@ impl<B: Backend> Engine<B> {
             let now = Instant::now();
             if now >= deadline {
                 if windows.is_empty() {
-                    return Err(fail(
+                    return Err(unsent(
                         "no_window",
                         "no window matches; check app and title with desktop_windows",
                     ));
@@ -1326,7 +1432,7 @@ impl<B: Backend> Engine<B> {
                         format!("{} {:?} {:?}", format_window_id(*id), w.app.name, w.title)
                     })
                     .collect::<Vec<_>>();
-                return Err(fail(
+                return Err(unsent(
                     "ambiguous_window",
                     format!(
                         "{} windows match: {}; narrow app or title",
@@ -1344,41 +1450,30 @@ impl<B: Backend> Engine<B> {
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
         delivery: Delivery,
+        preserve_focus: bool,
         mut action: impl FnMut(&mut RunCtx<'_, B::Element>, Route) -> Result<(), Flow>,
-    ) -> Result<Route, Flow> {
+    ) -> Result<(), Flow> {
         if delivery.background {
-            match self
-                .begin_session(ctx, Route::Background)
-                .and_then(|()| action(ctx, Route::Background))
-            {
-                Ok(()) => return Ok(Route::Background),
-                Err(Flow::Fail(f))
-                    if delivery.takeover
-                        && f.reason == TakeoverErrorKind::BackgroundUnavailable.reason() =>
-                {
-                    self.check_stop(ctx)?;
-                    self.begin_session(ctx, Route::Takeover)?;
-                    if !ctx.used_fallback {
-                        ctx.warnings.push(
-                            "Background input was unavailable; used takeover instead.".into(),
-                        );
-                        ctx.used_fallback = true;
+            match action(ctx, Route::Background) {
+                Err(Flow::Fail(f)) if can_retry_background(&f) => {
+                    if self.takeover_policy() == Takeover::Refuse {
+                        return Err(unsent("takeover_refused", policy::TAKEOVER_REFUSAL));
                     }
-                    action(ctx, Route::Takeover)?;
-                    return Ok(Route::Takeover);
+                    if !delivery.takeover {
+                        return Err(Flow::Fail(f));
+                    }
                 }
-                Err(Flow::Fail(f))
-                    if self.takeover_policy() == Takeover::Refuse
-                        && f.reason == TakeoverErrorKind::BackgroundUnavailable.reason() =>
-                {
-                    return Err(fail("takeover_refused", policy::TAKEOVER_REFUSAL));
-                }
-                Err(other) => return Err(other),
+                result => return result,
             }
         }
-        self.begin_session(ctx, Route::Takeover)?;
+        self.check_stop(ctx)?;
+        self.prepare_takeover(ctx, preserve_focus)?;
         action(ctx, Route::Takeover)?;
-        Ok(Route::Takeover)
+        if delivery.background && !ctx.used_fallback {
+            ctx.warnings.push("Background input was unavailable; used takeover instead.".into());
+            ctx.used_fallback = true;
+        }
+        Ok(())
     }
 
     fn prepare_input<'a>(
@@ -1523,24 +1618,8 @@ impl<B: Backend> Engine<B> {
                 }
                 result
             }
-            (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input, None),
+            (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input),
             (Op::Type(text), input) => self.type_step(ctx, route, text, input),
-            (Op::Paste { content, format }, input) => {
-                let combo = KeyCombo::parse(if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" })
-                    .expect("standard paste shortcut");
-                let rendered;
-                let formats = match format {
-                    PasteFormat::Text => (Some(content.as_str()), None),
-                    PasteFormat::Html => (None, Some(content.as_str())),
-                    PasteFormat::Markdown => {
-                        let mut html = String::new();
-                        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(content));
-                        rendered = html;
-                        (None, Some(rendered.as_str()))
-                    }
-                };
-                self.key_step(ctx, route, &Keys::Chord(combo), Duration::ZERO, input, Some(formats))
-            }
             _ => unreachable!("not a synthetic step"),
         }
     }
@@ -1552,21 +1631,19 @@ impl<B: Backend> Engine<B> {
         keys: &Keys,
         hold: Duration,
         input: &PreparedInput<'_, B::Element>,
-        paste: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<(), Flow> {
         self.check_stop(ctx)?;
         let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
         let mut declined = None;
         let mut pending = None;
         let mut run = |send: &mut crate::backend::takeover::KeySender<'_>| {
-            let direct = self
-                .focus_for_input(ctx, input, route)
+            let direct = self.bind_background_recipient(ctx, input, route)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
-            if !direct {
-                self.confirm_focus(ctx)
-                    .map_err(|flow| record_input_decline(&mut declined, flow))?;
-            }
-            let shifts_focus = !direct && match keys {
+            let recipient = self.focus_for_input(ctx, input, direct)
+                .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            self.confirm_recipient(ctx, &recipient)
+                .map_err(|flow| record_input_decline(&mut declined, flow))?;
+            let shifts_focus = match keys {
                 Keys::Simultaneous(_) => true,
                 Keys::Chord(combo) => !combo.modifiers.is_empty()
                     || !matches!(
@@ -1584,58 +1661,23 @@ impl<B: Backend> Engine<B> {
                             | Key::PageDown
                     ),
             };
-            let next = shifts_focus.then(|| self.before_focus_change(ctx, FocusRisk::Possible));
+            let next = match &recipient {
+                KeyboardRecipient::SecureFocus(element) => {
+                    Some(Some(PendingFocus::after_secure_input((*element).clone(), shifts_focus)))
+                }
+                KeyboardRecipient::Focused if shifts_focus => {
+                    Some(self.before_focus_change(ctx, FocusRisk::Possible))
+                }
+                _ => None,
+            };
             self.check_stop(ctx)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
-            let clipboard = paste.map(|(text, html)| {
-                self.backend.begin_paste(text, html).map_err(|e| {
-                    record_input_decline(&mut declined, backend_flow(e, "preparing paste clipboard"))
-                })
-            }).transpose()?;
-            let mut attempted = false;
+            pending = next;
             let mut reason = None;
-            let result = (|| {
-                if let Some(clipboard) = &clipboard {
-                    // Clipboard IPC can block; recheck the live destination
-                    // immediately before releasing a shortcut into the app.
-                    if !direct {
-                        self.confirm_focus(ctx)
-                            .map_err(|flow| record_input_decline(&mut declined, flow))?;
-                    }
-                    self.check_stop(ctx)
-                        .map_err(|flow| record_input_decline(&mut declined, flow))?;
-                    clipboard.arm();
-                }
-                attempted = true;
-                pending = next;
-                send(&mut || {
-                    reason = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut()));
-                    reason.is_some()
-                })
-            })();
-            if let Some(clipboard) = clipboard {
-                let waited = if reason.is_none() && attempted && !matches!(&result, Err(e) if e.kind == TakeoverErrorKind::BackgroundUnavailable) {
-                    self.sleep_checked(ctx, Duration::from_millis(250))
-                } else {
-                    Ok(())
-                };
-                let restored = clipboard.finish();
-                if let Some(flow) = waited.err().or_else(|| reason.map(Flow::Stop)) {
-                    if let Err(e) = restored {
-                        ctx.warnings.push(format!("Could not restore the paste clipboard: {}", e.message));
-                    }
-                    return Err(record_input_decline(&mut declined, flow));
-                }
-                let status = restored.map_err(|e| {
-                    record_input_decline(&mut declined, backend_flow(e, "restoring paste clipboard"))
-                })?;
-                if attempted && !status.requested {
-                    ctx.warnings.push("Paste clipboard read could not be confirmed.".into());
-                }
-                if !status.restored {
-                    ctx.warnings.push("Clipboard changed during paste; the newer selection was left alone.".into());
-                }
-            }
+            let result = send(&mut || {
+                reason = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut()));
+                reason.is_some()
+            });
             if let Some(reason) = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut())) {
                 return Err(record_input_decline(&mut declined, Flow::Stop(reason)));
             }
@@ -1664,16 +1706,24 @@ impl<B: Backend> Engine<B> {
         if text.is_empty() {
             return Ok(());
         }
-        ctx.with_input(route, |s, _| s.check_text(text))?;
+        let direct = self.bind_background_recipient(ctx, input, route)?;
+        ctx.with_input(route, |s, _| s.check_text(text)).map_err(Flow::not_sent)?;
         // Keep one process-local key window prepared while checking live focus
         // before focusing the target and before each permitted piece.
         let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
         let mut declined = None;
         let result = session.active().type_transaction(&mut |send| {
-            let direct = self
-                .focus_for_input(ctx, input, route)
+            let recipient = self.focus_for_input(ctx, input, direct)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
-            self.type_pieces(ctx, text, direct, send, &mut declined)
+            let mut attempted = false;
+            let result = self.type_pieces(ctx, text, &recipient, &mut |piece| {
+                attempted = true;
+                send(piece)
+            }, &mut declined);
+            if let (true, KeyboardRecipient::SecureFocus(element)) = (attempted, recipient) {
+                self.focus_changed(ctx, Some(PendingFocus::after_secure_input(element.clone(), false)));
+            }
+            result
         });
         *ctx.input_slot(route) = session;
         keyboard_result(ctx, result, declined)
@@ -1683,14 +1733,17 @@ impl<B: Backend> Engine<B> {
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
         mut remaining: &str,
-        direct: bool,
+        recipient: &KeyboardRecipient<'_, B::Element>,
         send: &mut TextSender<'_>,
         declined: &mut Option<Flow>,
     ) -> Result<(), TakeoverError> {
         let mut sent = false;
+        let direct = matches!(recipient, KeyboardRecipient::Direct);
         let has_return = !direct && remaining.contains(['\r', '\n']);
         let mut editor = None;
-        let mut decline = |flow| record_input_decline(declined, flow);
+        let mut decline = |flow: Flow, sent| {
+            record_input_decline(declined, if sent { flow.maybe_sent() } else { flow })
+        };
         let control = |c| matches!(c, '\t' | '\r' | '\n');
         while !remaining.is_empty() {
             let end = remaining
@@ -1703,9 +1756,7 @@ impl<B: Backend> Engine<B> {
                 remaining[..end].find(control).map_or(end, |i| i.max(1))
             };
             let (piece, rest) = remaining.split_at(end);
-            if !direct {
-                self.confirm_focus(ctx).map_err(&mut decline)?;
-            }
+            self.confirm_recipient(ctx, recipient).map_err(|flow| decline(flow, sent))?;
             if !sent && has_return {
                 editor = self.typed_editor(ctx);
             }
@@ -1718,7 +1769,7 @@ impl<B: Backend> Engine<B> {
                         Some(editor)
                             if self
                                 .wait_for_typed_length(ctx, editor)
-                                .map_err(&mut decline)? =>
+                                .map_err(|flow| decline(flow, sent))? =>
                         {
                             Some(editor.before_return())
                         }
@@ -1734,7 +1785,7 @@ impl<B: Backend> Engine<B> {
             } else {
                 None
             };
-            self.check_stop(ctx).map_err(&mut decline)?;
+            self.check_stop(ctx).map_err(|flow| decline(flow, sent))?;
             let result = send(piece);
             if shifts_focus
                 && !matches!(&result, Err(e) if e.kind == TakeoverErrorKind::BackgroundUnavailable)
@@ -1742,7 +1793,7 @@ impl<B: Backend> Engine<B> {
                 self.focus_changed(ctx, pending);
             }
             if let Some(reason) = poll_stop(ctx.cancel, ctx.guard.as_mut()) {
-                return Err(decline(Flow::Stop(reason)));
+                return Err(decline(Flow::Stop(reason), sent));
             }
             if let Err(e) = result {
                 return Err(
@@ -1761,7 +1812,7 @@ impl<B: Backend> Engine<B> {
                     // can confirm a Return. Any mismatch keeps the normal guard.
                     if self
                         .wait_for_typed_length(ctx, tracked)
-                        .map_err(&mut decline)?
+                        .map_err(|flow| decline(flow, true))?
                     {
                         self.focus_changed(ctx, None);
                     } else {
@@ -1824,20 +1875,50 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn focus_for_input(
+    fn confirm_recipient(
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
+        recipient: &KeyboardRecipient<'_, B::Element>,
+    ) -> Result<(), Flow> {
+        match recipient {
+            KeyboardRecipient::Focused => self.confirm_focus(ctx),
+            KeyboardRecipient::Direct => Ok(()),
+            KeyboardRecipient::SecureFocus(element) => self.confirm_secure_focus(ctx, element),
+        }
+    }
+
+    fn bind_background_recipient(
+        &self,
+        ctx: &RunCtx<'_, B::Element>,
         input: &PreparedInput<'_, B::Element>,
         route: Route,
     ) -> Result<bool, Flow> {
-        let PreparedInput::Focus(resolved, secure) = input else {
-            if matches!(route, Route::Background) {
-                let (_, win) = ctx.current.window()?;
-                self.backend
-                    .background_target(win, None)
-                    .map_err(|e| takeover_flow(&e, "input"))?;
-            }
+        if !matches!(route, Route::Background) {
             return Ok(false);
+        }
+        let (_, win) = ctx.current.window()?;
+        let target = match input {
+            PreparedInput::Focus(resolved, _) => Some(&resolved.element),
+            _ => None,
+        };
+        self.backend.background_target(win, target)
+            .map(|bound| bound && target.is_some())
+            .map_err(|e| takeover_flow(&e, "input").not_sent())
+    }
+
+    fn focus_for_input<'a>(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        input: &'a PreparedInput<'_, B::Element>,
+        direct: bool,
+    ) -> Result<KeyboardRecipient<'a, B::Element>, Flow> {
+        let PreparedInput::Focus(resolved, secure) = input else {
+            return Ok(KeyboardRecipient::Focused);
+        };
+        let recipient = if *secure {
+            KeyboardRecipient::SecureFocus(&resolved.element)
+        } else {
+            KeyboardRecipient::Focused
         };
         let info = verify_read(
             resolved,
@@ -1850,19 +1931,11 @@ impl<B: Backend> Engine<B> {
             }
         }
         check_enabled(resolved, &info)?;
-        if matches!(route, Route::Background) {
-            self.check_cancel(ctx)?;
-            let (_, win) = ctx.current.window()?;
-            if self
-                .backend
-                .background_target(win, Some(&resolved.element))
-                .map_err(|e| takeover_flow(&e, &resolved.label))?
-            {
-                return Ok(true);
-            }
+        if direct {
+            return Ok(KeyboardRecipient::Direct);
         }
         if info.states.focused {
-            return Ok(*secure);
+            return Ok(recipient);
         }
         self.check_cancel(ctx)?;
         let focus_error = |e: BackendError| {
@@ -1905,7 +1978,7 @@ impl<B: Backend> Engine<B> {
             }
             if info.states.focused {
                 check_enabled(resolved, &info)?;
-                return Ok(*secure);
+                return Ok(recipient);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -2021,12 +2094,19 @@ impl<B: Backend> Engine<B> {
                 };
                 let send = |ctx: &mut RunCtx<'_, B::Element>, route| {
                     self.check_stop(ctx)?;
+                    if !self.open_menus(ctx)?.iter().any(|menu| roots.contains(menu)) {
+                        return Ok(());
+                    }
+                    self.begin_session(ctx, route)?;
+                    if !self.open_menus(ctx)?.iter().any(|menu| roots.contains(menu)) {
+                        return Ok(());
+                    }
                     ctx.with_input(route, |s, stop| s.key(&escape, Duration::ZERO, stop))
                 };
                 let cleanup = match route {
                     Some(route) => send(ctx, route),
                     None if cleanup_delivery != Delivery::default() => {
-                        self.deliver(ctx, cleanup_delivery, send).map(|_| ())
+                        self.deliver(ctx, cleanup_delivery, false, send)
                     }
                     None => Err(fail(
                         "menu_cleanup",
@@ -2034,7 +2114,7 @@ impl<B: Backend> Engine<B> {
                     )),
                 };
                 if let Err(error) = cleanup {
-                    if let Flow::Stop(_) = error {
+                    if matches!(error, Flow::Stop(_)) || ctx.lost_lease {
                         return Err(error);
                     }
                     if let Flow::Fail(f) = error {
@@ -2076,13 +2156,14 @@ impl<B: Backend> Engine<B> {
                     detail: None,
                     expected: Some(expect.describe_expected()),
                     actual: Some(actual),
+                    delivery: InputDelivery::NotSent,
                 },
                 Err(Flow::Fail(f)) if is_transient(f.reason) => f,
                 Err(other) => return Err(other),
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Flow::Fail(last));
+                return Err(Flow::Fail(last).not_sent());
             }
             let wait = remaining.min(self.cfg.poll_interval);
             // GTK and other apps can omit events; still poll at the existing
@@ -2572,7 +2653,7 @@ impl<B: Backend> Engine<B> {
             } else {
                 format!("no element matches {label}: only {count} candidates before nth")
             };
-            return fail("not_found", detail);
+            return unsent("not_found", detail);
         }
         let refs = self.refs.lock().unwrap();
         let shown: Vec<_> = matches()
@@ -2827,7 +2908,7 @@ fn present(found: bool, expected: bool) -> Eval {
 
 fn check_enabled<E>(resolved: &Resolved<E>, info: &NodeInfo) -> Result<(), Flow> {
     if info.states.disabled {
-        return Err(fail(
+        return Err(unsent(
             "disabled",
             format!("{} is disabled; nothing was sent", resolved.label),
         ));
@@ -2933,7 +3014,7 @@ fn verify_read<E>(
 ) -> Result<NodeInfo, Flow> {
     match result {
         Ok(info) if info.role == r.role && info.name == r.name => Ok(info),
-        Ok(info) => Err(fail(
+        Ok(info) => Err(unsent(
             "stale_ref",
             format!(
                 "{} was {} but now reads as {}; nothing was sent",
@@ -2942,7 +3023,7 @@ fn verify_read<E>(
                 describe_identity(&info.role, info.name.as_deref())
             ),
         )),
-        Err(e) if e.kind == ErrorKind::Stale => Err(fail(
+        Err(e) if e.kind == ErrorKind::Stale => Err(unsent(
             "stale_ref",
             format!("{} no longer exists; nothing was sent", r.label),
         )),

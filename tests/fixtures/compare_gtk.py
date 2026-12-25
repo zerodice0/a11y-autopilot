@@ -143,14 +143,24 @@ class MpxCanvas(Gtk.Window):
         super().__init__(title='AX Compare MPX Canvas')
         self.set_default_size(320, 240)
         self.counts = dict(press=0, release=0, double=0, right=0, middle=0,
-                           modified=0, motion=0, drag=0, scroll=0, key=0, keyDown=False, text='')
+                           modified=0, motion=0, drag=0, scroll=0, key=0, text='')
         self.held = set()
+        self.key_events = []
         self.previous = None
         area = Gtk.DrawingArea(can_focus=True)
         area.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
         area.connect('event', self.on_event)
         area.connect('draw', self.draw_surface)
-        self.add(area)
+        self.password = None
+        if mode in ('mpx-password', 'mpx-password-transition'):
+            layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            layout.pack_start(area, True, True, 0)
+            self.password = Gtk.Entry(visibility=mode == 'mpx-password-transition')
+            self.password.get_accessible().set_name('Background Password')
+            layout.pack_start(self.password, False, False, 0)
+            self.add(layout)
+        else:
+            self.add(area)
         self.show_all()
         area.grab_focus()
         self.cursors = [Gdk.Cursor.new_from_name(self.get_display(), name)
@@ -165,6 +175,10 @@ class MpxCanvas(Gtk.Window):
 
     def on_event(self, _area, e):
         kind = e.type
+        if kind in (Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE):
+            name = Gdk.keyval_name(e.keyval)
+            if name in ('w', 'd'):
+                self.key_events.append([kind == Gdk.EventType.KEY_PRESS, name, e.time])
         if kind == Gdk.EventType.BUTTON_PRESS:
             self.held.add(e.button.button)
             self.counts['press'] += 1
@@ -189,16 +203,18 @@ class MpxCanvas(Gtk.Window):
         elif kind == Gdk.EventType.KEY_PRESS:
             if e.keyval == Gdk.KEY_F9:
                 self.counts['key'] += 1
-                self.counts['keyDown'] = True
             codepoint = Gdk.keyval_to_unicode(e.keyval)
             if codepoint:
                 self.counts['text'] += chr(codepoint)
-        elif kind == Gdk.EventType.KEY_RELEASE and e.keyval == Gdk.KEY_F9:
-            self.counts['keyDown'] = False
+                if mode == 'mpx-password-transition' and self.counts['text'] == 'abcdefghijklmnop':
+                    self.password.set_visibility(False)
+                    self.password.grab_focus()
         return False
 
     def report(self):
-        data = json.dumps(dict(self.counts, held=sorted(self.held)), ensure_ascii=False, sort_keys=True)
+        data = json.dumps(dict(self.counts, held=sorted(self.held), keyEvents=self.key_events,
+                               passwordLength=self.password.get_text_length() if self.password else 0),
+                          ensure_ascii=False, sort_keys=True)
         if data != self.previous:
             temporary = state.with_suffix('.part')
             temporary.write_text(data, encoding='utf-8')
@@ -207,6 +223,6 @@ class MpxCanvas(Gtk.Window):
         return GLib.SOURCE_CONTINUE
 
 
-app = MpxCanvas() if mode == 'mpx' else CompareFixture()
+app = MpxCanvas() if mode in ('mpx', 'mpx-password', 'mpx-password-transition') else CompareFixture()
 app.show_all()
 Gtk.main()

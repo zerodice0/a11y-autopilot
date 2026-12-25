@@ -184,8 +184,9 @@ pub fn capture(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture>
 }
 
 fn generic_capture(display: &DisplayInfo, region: Option<Rect>) -> BackendResult<Capture> {
-    verify_display(outputs::displays().map_err(BackendError::failed)?, display)?;
-    let pixels = match outputs::capture_protocol().map_err(BackendError::failed)? {
+    let (live, protocol) = outputs::displays_for_capture(&display.id).map_err(BackendError::failed)?;
+    verify_display(live, display)?;
+    let pixels = match protocol {
         Some(outputs::CaptureProtocol::Ext) => umbriel_capture::capture(
             umbriel_capture::Target::Display(&display.id),
         ).map_err(BackendError::failed)?,

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use x11rb::protocol::xproto::{self, ConnectionExt as _, Window};
 
-use super::super::{native, password::PasswordCheck};
-use super::{guard, keymap, scan_password_fields, windows::Xserver, AtspiRef, Bus, PasswordScan};
+use super::super::{native, password::{PasswordCache, PasswordCheck, PASSWORD_RESCAN}};
+use super::{guard, keymap, windows::Xserver, AtspiRef, Bus};
 use crate::backend::takeover::{
     Button, ClickOpts, DragOpts, GestureKey, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
     TakeoverErrorKind as Kind, TextTransaction,
@@ -21,7 +21,6 @@ use crate::safety;
 const KEY_HOLD: Duration = Duration::from_millis(10);
 const CLICK_GAP: Duration = Duration::from_millis(35);
 const CURSOR_TOLERANCE: i32 = 3;
-const PASSWORD_RESCAN: Duration = Duration::from_millis(250);
 const STOP_SLICE: Duration = Duration::from_millis(20);
 const POINTER_WINDOW_WAIT: Duration = Duration::from_millis(500);
 
@@ -45,7 +44,8 @@ struct Target {
 struct FocusScan {
     window: Window,
     at: Instant,
-    scan: PasswordScan,
+    root: Option<AtspiRef>,
+    scan: PasswordCache,
 }
 
 pub struct X11Takeover {
@@ -121,6 +121,9 @@ pub fn begin(
         .into_iter()
         .map(|d| d.bounds)
         .collect();
+    crate::release_guard::prepare().map_err(|e| {
+        TakeoverError::unavailable(format!("cannot prepare the X11 input release helper: {e}"))
+    })?;
     let banner = Banner::start().map_err(|message| TakeoverError::new(Kind::Banner, message))?;
     let server = Arc::new(server);
     let feed = guard::current();
@@ -248,30 +251,22 @@ impl X11Takeover {
     }
 
     fn check_password(&mut self, window: Window, pid: u32) -> Result<(), TakeoverError> {
-        if let Some(cached) = self
-            .password_scan
-            .as_ref()
-            .filter(|c| c.window == window && c.at.elapsed() < PASSWORD_RESCAN)
-        {
-            let result = cached.scan.check_focus(&self.bus);
-            if result != Err(PasswordCheck::Disappeared) {
-                return result.map_err(Into::into);
-            }
+        if self.password_scan.as_ref().is_none_or(|scan| scan.window != window || scan.at.elapsed() >= PASSWORD_RESCAN) {
+            self.password_scan = Some(FocusScan {
+                window,
+                root: self.password_root(window, pid)?,
+                at: Instant::now(),
+                scan: PasswordCache::default(),
+            });
         }
-        let (scan, result) = self.password_root(window, pid)?.map_or_else(
-            || {
-                let scan = PasswordScan::default();
-                let result = scan.check_focus(&self.bus);
-                (scan, result)
-            },
-            |root| scan_password_fields(&self.bus, &root),
-        );
-        self.password_scan = Some(FocusScan {
-            window,
-            at: Instant::now(),
-            scan,
-        });
-        result.map_err(Into::into)
+        let cached = self.password_scan.as_mut().expect("password scan was prepared");
+        match cached.root.as_ref() {
+            Some(root) => cached.scan.check(&self.bus, root, true).map(|_| ()).map_err(Into::into),
+            None if crate::policy::has_secure_recipient::<AtspiRef>() => {
+                Err(PasswordCheck::WrongRecipient.into())
+            }
+            None => Ok(()),
+        }
     }
 
     fn ready(&mut self, keyboard: bool) -> Result<(), TakeoverError> {
@@ -407,6 +402,21 @@ fn keycode_of(map: &KeyMap, symbol: u32, name: &str) -> Result<u8, TakeoverError
 
 fn held_keys(map: &KeyMap, m: Modifiers, extra: &[Key]) -> Result<Vec<u8>, TakeoverError> {
     let mut keys = Vec::with_capacity(4 + extra.len());
+    append_held_keys(map, m, extra, &mut keys)?;
+    Ok(keys)
+}
+
+pub(super) fn key_bundle(map: &KeyMap, combos: &[KeyCombo]) -> Result<Vec<u8>, TakeoverError> {
+    let mut keys = Vec::with_capacity(combos.len());
+    for combo in combos {
+        append_held_keys(map, combo.modifiers, &[combo.key], &mut keys)?;
+    }
+    Ok(keys)
+}
+
+fn append_held_keys(
+    map: &KeyMap, m: Modifiers, extra: &[Key], keys: &mut Vec<u8>,
+) -> Result<(), TakeoverError> {
     for (on, symbol, name) in [
         (m.ctrl, KEYSYM_CONTROL_L, "Control"),
         (m.alt, KEYSYM_ALT_L, "Alt"),
@@ -414,7 +424,10 @@ fn held_keys(map: &KeyMap, m: Modifiers, extra: &[Key]) -> Result<Vec<u8>, Takeo
         (m.meta, KEYSYM_SUPER_L, "Super"),
     ] {
         if on {
-            keys.push(keycode_of(map, symbol, name)?);
+            let code = keycode_of(map, symbol, name)?;
+            if !keys.contains(&code) {
+                keys.push(code);
+            }
         }
     }
     for &key in extra {
@@ -433,7 +446,7 @@ fn held_keys(map: &KeyMap, m: Modifiers, extra: &[Key]) -> Result<Vec<u8>, Takeo
             keys.push(stroke.keycode);
         }
     }
-    Ok(keys)
+    Ok(())
 }
 
 pub(super) fn pointer_keys(
@@ -795,10 +808,7 @@ impl InputSession for X11Takeover {
     ) -> Result<(), TakeoverError> {
         self.ready(true)?;
         let map = self.server.keymap().map_err(TakeoverError::failed)?;
-        let mut keys = Vec::new();
-        for combo in combos {
-            keys.extend(held_keys(&map, combo.modifiers, &[combo.key])?);
-        }
+        let keys = key_bundle(&map, combos)?;
         wait_stop(Duration::ZERO, stop)?;
         let mut held = Held::new(&self.server, &self.feed);
         held.down_keys(&keys)?;

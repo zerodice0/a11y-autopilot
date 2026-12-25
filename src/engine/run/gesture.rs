@@ -85,11 +85,18 @@ impl<B: Backend> Engine<B> {
         ctx: &mut RunCtx<'_, B::Element>,
         steps: &[GestureStep],
     ) -> Result<(), Flow> {
+        self.check_takeover_allowed()?;
         ctx.current.window()?;
         self.check_stop(ctx)?;
-        self.begin_session(ctx, Route::Takeover)?;
+        ctx.end_sessions();
+        if !ctx.idle.quiet.is_zero() {
+            self.wait_for_idle(ctx)?;
+        }
+        let (_, window) = ctx.current.window()?;
+        ctx.takeover.start(|| self.backend.begin_gesture(window))?;
         let deadline = Instant::now() + MAX_DURATION;
-        let mut motion = Motion::new(checked_frame(self.backend(), ctx.current.window()?.1)?);
+        let bounds = checked_frame(self.backend(), window).inspect_err(|_| ctx.end_sessions())?;
+        let mut motion = Motion::new(bounds);
         ctx.guard.set_held(true);
         let result = self.gesture_steps(ctx, &mut motion, steps, deadline);
         let released = ctx.takeover.active().gesture_release();
@@ -97,8 +104,9 @@ impl<B: Backend> Engine<B> {
         if ctx.show_cursor && !motion.held_buttons.is_empty() {
             self.overlay.cancel_cursor();
         }
-        if result.is_err() || released.is_err() {
-            ctx.end_sessions();
+        ctx.end_sessions();
+        if let (Err(_), Err(error)) = (&result, &released) {
+            ctx.warnings.push(error.message.clone());
         }
         result.and_then(|()| released.map_err(|err| takeover_flow(&err, "releasing gesture")))
     }
@@ -330,10 +338,12 @@ impl<B: Backend> ActiveGesture<B> {
         let fd = lock.as_ref().or(control).expect("gesture holds an input lease").raw_fd();
         let releases = crate::release_guard::install(fd);
         let mut takeover = SessionSlot::NotStarted;
-        takeover.start(|| engine.backend.begin_takeover(SessionTarget::Window(&win))).map_err(flow_error)?;
-        let bounds = checked_frame(engine.backend(), &win).map_err(flow_error)?;
+        takeover.start(|| engine.backend.begin_gesture(&win)).map_err(flow_error)?;
         guard.set_held(true);
-        monitor(guard.as_mut(), takeover.active()).map_err(flow_error)?;
+        let bounds = checked_frame(engine.backend(), &win).and_then(|bounds| {
+            monitor(guard.as_mut(), takeover.active())?;
+            Ok(bounds)
+        }).map_err(|error| flow_error(error).with_warnings(takeover.finish()))?;
         Ok(Self {
             current: Current::Window(id, win),
             backend: Arc::clone(&engine.backend),
@@ -363,7 +373,7 @@ impl<B: Backend> ActiveGesture<B> {
         steps: &[GestureStep],
         screenshot: bool,
         cancel: &CancelToken,
-    ) -> Result<Vec<GestureScreenshot>, ToolError> {
+    ) -> Result<(Vec<GestureScreenshot>, Vec<String>), ToolError> {
         let guard = std::mem::replace(&mut self.guard, Box::new(crate::backend::NoGuard));
         let mut ctx = RunCtx::new(self.current.clone(), cancel, guard, engine.cfg.default_settle);
         ctx.show_cursor = self.cursor.is_some();
@@ -376,7 +386,10 @@ impl<B: Backend> ActiveGesture<B> {
         });
         self.takeover = ctx.takeover;
         self.guard = ctx.guard;
-        result.map(|()| ctx.screenshots).map_err(flow_error)
+        match result {
+            Ok(()) => Ok((ctx.screenshots, ctx.warnings)),
+            Err(error) => Err(flow_error(error).with_warnings(ctx.warnings)),
+        }
     }
 
     pub(crate) fn finish(mut self) -> Vec<String> {

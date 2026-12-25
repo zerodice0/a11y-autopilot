@@ -55,7 +55,7 @@ pub fn call<B: Backend>(
         "desktop_run" => return Some(finish(run(engine, args, cancel))),
         "desktop_screenshot" => screenshot,
         "desktop_record" => record::call,
-        "desktop_annotate" => |engine, args, _| super::annotate::annotate(engine, args),
+        "desktop_annotate" => super::annotate::annotate,
         "desktop_apps" => |engine, args, _| apps::apps(engine, args),
         "desktop_open" => apps::open,
         "desktop_clipboard" => clipboard,

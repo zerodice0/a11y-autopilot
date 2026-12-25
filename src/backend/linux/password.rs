@@ -10,6 +10,7 @@ use crate::roles::normalize_atspi_role;
 
 const PASSWORD_SCAN_NODES: usize = 3000;
 const PASSWORD_SCAN_BUDGET: Duration = Duration::from_millis(1500);
+pub(super) const PASSWORD_RESCAN: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PasswordCheck {
@@ -72,6 +73,9 @@ pub(super) struct PasswordScan {
 }
 
 impl PasswordScan {
+    pub(super) fn has_fields(&self) -> bool {
+        !self.fields.is_empty()
+    }
     pub(super) fn check_focus(&self, bus: &Bus) -> Result<(), PasswordCheck> {
         self.check_focus_before(bus, Instant::now() + PASSWORD_SCAN_BUDGET)
     }
@@ -103,6 +107,47 @@ impl PasswordScan {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Cache discovery, never focus. A live field check is required even for a cache
+/// hit. Structural notifications invalidate it before the TTL where available.
+#[derive(Default)]
+pub(super) struct PasswordCache(Option<CachedScan>);
+
+struct CachedScan {
+    at: Instant,
+    position: Option<crate::backend::Position>,
+    scan: PasswordScan,
+}
+
+impl PasswordCache {
+    pub(super) fn check(
+        &mut self, bus: &Bus, root: &AtspiRef, reuse_empty: bool,
+    ) -> Result<&PasswordScan, PasswordCheck> {
+        let cached = self.0.as_mut().and_then(|entry| {
+            if entry.at.elapsed() >= PASSWORD_RESCAN || (!reuse_empty && !entry.scan.has_fields()) {
+                return None;
+            }
+            if let Some(position) = entry.position {
+                let (changes, current) = bus.changes(root, position)?;
+                if !changes.is_empty() {
+                    return None;
+                }
+                entry.position = Some(current);
+            }
+            let result = entry.scan.check_focus(bus);
+            (result != Err(PasswordCheck::Disappeared)).then_some(result)
+        });
+        if let Some(result) = cached {
+            result?;
+        } else {
+            let position = bus.follow(root);
+            let (scan, result) = scan_password_fields(bus, root);
+            self.0 = Some(CachedScan { at: Instant::now(), position, scan });
+            result?;
+        }
+        Ok(&self.0.as_ref().expect("password scan was prepared").scan)
     }
 }
 

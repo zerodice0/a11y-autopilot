@@ -272,16 +272,28 @@ impl Canvas {
         }
     }
 
-    pub(super) fn draw(&mut self, shape: &Shape, style: Style, offset: Point, reveal: f64) {
-        let offset = (offset.0 - self.1.0, offset.1 - self.1.1);
+    fn draw(&mut self, shape: &Shape, style: Style, offset: Point, reveal: f64) {
+        let _ = self.draw_checked(shape, style, offset, reveal, &|| Ok(()));
+    }
+
+    pub(super) fn draw_checked(
+        &mut self,
+        shape: &Shape,
+        style: Style,
+        origin: Point,
+        reveal: f64,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        check()?;
+        let offset = (origin.0 - self.1.0, origin.1 - self.1.1);
         let map = |p: Point| (p.0 + offset.0, p.1 + offset.1);
         match shape {
             Shape::Rect(r) => {
                 if style.line > 0.0 {
                     let fill = Style { color: [style.color[0], style.color[1], style.color[2], style.color[3] / 4], ..style };
-                    self.draw(&Shape::Box(*r, true), fill, (offset.0 + self.1.0, offset.1 + self.1.1), reveal);
+                    self.draw_checked(&Shape::Box(*r, true), fill, origin, reveal, check)?;
                 }
-                self.draw(&Shape::Box(*r, style.line == 0.0), style, (offset.0 + self.1.0, offset.1 + self.1.1), reveal);
+                self.draw_checked(&Shape::Box(*r, style.line == 0.0), style, origin, reveal, check)?;
             }
             Shape::Box(r, true) => {
                 let r = shifted(*r, offset);
@@ -347,6 +359,7 @@ impl Canvas {
             Shape::Path(points, arrow) => {
                 let end = (points.len() - 1) as f64 * reveal;
                 for (i, pair) in points.windows(2).enumerate() {
+                    check()?;
                     let t = (end - i as f64).clamp(0.0, 1.0);
                     if t == 0.0 {
                         break;
@@ -387,7 +400,7 @@ impl Canvas {
                 let (x, y) = map(*center);
                 let sweep = sweep * reveal;
                 if sweep == 0.0 {
-                    return;
+                    return Ok(());
                 }
                 let p = style.line / 2.0 + 0.5;
                 self.area(shifted(shape.bounds(style), offset), style.color, |px, py| {
@@ -399,11 +412,12 @@ impl Canvas {
                     }
                 });
             }
-            Shape::Text(at, run, platter) => self.text(map(*at), run, *platter, style, reveal),
+            Shape::Text(at, run, platter) => self.text(map(*at), run, *platter, style, reveal, check)?,
         }
+        Ok(())
     }
 
-    fn text(&mut self, (x, y): Point, run: &TextRun, platter: bool, style: Style, reveal: f64) {
+    fn text(&mut self, (x, y): Point, run: &TextRun, platter: bool, style: Style, reveal: f64, check: &impl Fn() -> Result<(), String>) -> Result<(), String> {
         if platter {
             let mut color = [20, 22, 30, style.color[3]];
             if style.color[0].max(style.color[1]).max(style.color[2]) < 100 {
@@ -412,15 +426,19 @@ impl Canvas {
             let radius = style.font * 0.35;
             let rect = shifted(padded(run.bounds, radius), (x, y));
             self.area(padded(rect, 1.0), color, |px, py| {
+                // Zero-width and zero-height text runs can leave the two
+                // mathematically equal endpoints a few ulps out of order.
+                let nearest = |value: f64, lo: f64, hi: f64| value.clamp(lo, hi.max(lo));
                 let nearest = (
-                    px.clamp(rect.x + radius, rect.x + rect.width - radius),
-                    py.clamp(rect.y + radius, rect.y + rect.height - radius),
+                    nearest(px, rect.x + radius, rect.x + rect.width - radius),
+                    nearest(py, rect.y + radius, rect.y + rect.height - radius),
                 );
                 radius + 0.5 - (px - nearest.0).hypot(py - nearest.1)
             });
         }
         let count = (run.count as f64 * reveal).ceil() as usize;
         for (_, glyph) in run.glyphs.iter().take_while(|(i, _)| *i < count) {
+            check()?;
             let bounds = glyph.px_bounds();
             let left = (x + f64::from(bounds.min.x)).round() as i32;
             let top = (y + f64::from(bounds.min.y)).round() as i32;
@@ -432,6 +450,7 @@ impl Canvas {
             }
             glyph.draw(|x, y, alpha| self.plot(left + x as i32, top + y as i32, style.color, alpha.into()));
         }
+        Ok(())
     }
 }
 
@@ -492,4 +511,20 @@ pub(crate) fn argb(pixel: &[u8]) -> u32 {
         premultiply(pixel[1]),
         premultiply(pixel[2]),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_advance_platter_keeps_a_panel_without_panicking() {
+        let run = TextRun { glyphs: Vec::new(), bounds: Rect::new(0.0, 0.0, 0.0, 4.0), count: 1, points: 0 };
+        let mut canvas = Canvas::new(120, 25).unwrap();
+        canvas.draw(&Shape::Text((100.0, 11.0), Arc::new(run), true),
+            Style { color: [255; 4], line: 3.0, font: 4.0 }, (0.0, 0.0), 1.0);
+        let pixels = canvas.finish();
+        assert!(pixels.rgba[(12 * 120 + 100) * 4 + 3] > 0);
+        assert_eq!(pixels.rgba[(12 * 120 + 97) * 4 + 3], 0);
+    }
 }

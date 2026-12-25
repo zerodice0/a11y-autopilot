@@ -16,6 +16,10 @@ use std::io::Write;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod clipboard_process;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use clipboard_process::CLIPBOARD_PROVIDER;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod takeover;
@@ -207,6 +211,8 @@ pub enum ErrorKind {
 pub struct BackendError {
     pub kind: ErrorKind,
     pub message: String,
+    /// A refusal before delivery with a fixed message safe even for secret input.
+    pub(crate) preflight: Option<&'static str>,
 }
 
 impl BackendError {
@@ -214,6 +220,16 @@ impl BackendError {
         Self {
             kind,
             message: message.into(),
+            preflight: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn unsupported_preflight(hint: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Unsupported,
+            message: hint.into(),
+            preflight: Some(hint),
         }
     }
     pub fn stale(message: impl Into<String>) -> Self {
@@ -498,11 +514,21 @@ pub struct PasteStatus {
 }
 
 pub trait PasteClipboard {
-    /// Ignore requests made before the shortcut (for example, by clipboard managers).
-    fn arm(&self) {}
+    /// Install only if the source observed while taking the snapshot is still current.
+    fn install(&mut self, pid: u32) -> BackendResult<()>;
 
-    /// Restore only while this transaction still owns the temporary selection.
-    fn finish(self: Box<Self>) -> BackendResult<PasteStatus>;
+    /// Disregard reads before the keystroke, e.g. clipboard history prefetches.
+    fn arm(&mut self) -> BackendResult<()> {
+        Ok(())
+    }
+
+    /// After possible delivery, never expose the prior offer to a late paste.
+    /// Cancellation stops the caller's wait, not the provider's cleanup.
+    fn finish(
+        self: Box<Self>,
+        maybe_delivered: bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> BackendResult<PasteStatus>;
 }
 
 /// The platform specific half of the server.
@@ -933,8 +959,8 @@ pub trait Backend: Send + Sync + 'static {
         Err(BackendError::unsupported("opening apps is not supported"))
     }
 
-    /// Installs a temporary clipboard selection for a verified keyboard transaction.
-    fn begin_paste(
+    /// Snapshots the clipboard without altering it; rejects protected offers.
+    fn prepare_paste(
         &self,
         _text: Option<&str>,
         _html: Option<&str>,
@@ -1042,6 +1068,14 @@ pub trait Backend: Send + Sync + 'static {
         Err(TakeoverError::unavailable(
             "this backend cannot send synthetic input",
         ))
+    }
+
+    /// Starts a window takeover able to release retained input after server death.
+    fn begin_gesture(
+        &self,
+        window: &WindowInfo<Self::Element>,
+    ) -> Result<Box<dyn InputSession>, TakeoverError> {
+        self.begin_takeover(SessionTarget::Window(window))
     }
 
     /// Selects the recipient of the next background key or type without

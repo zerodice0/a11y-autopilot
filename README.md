@@ -1,12 +1,12 @@
 # a11y-autopilot
 
-접근성(AX) API로 데스크톱 앱을 조작하는 MCP 서버입니다. 접근성으로 되지 않는 조작에 한해, 계획이 명시한 단계에서만 키보드·마우스 입력을 합성해서 보냅니다(아래 「합성 입력」). omp와 pi가 같은 바이너리를 MCP stdio 서버로 등록해서 함께 쓰도록 만들었습니다. macOS(AX)와 Linux(AT-SPI2)를 지원하고, 접근성 도구는 Linux의 Wayland와 X11에서 같은 방식으로 동작합니다. 합성 입력은 macOS, Linux X11, KDE Wayland(KWin), Umbriel에서 보낼 수 있습니다. 환경마다 되는 일은 아래 「지원 범위」 표에 있습니다.
+접근성(AX) API로 데스크톱 앱을 조작하는 MCP 서버입니다. 접근성으로 되지 않는 조작에 한해, 계획이 명시한 단계에서만 키보드·마우스 입력을 합성해서 보냅니다(아래 「합성 입력」). omp와 pi가 같은 바이너리를 MCP stdio 서버로 등록해서 함께 쓰도록 만들었습니다. macOS(AX)와 Linux(AT-SPI2)를 지원하고, 접근성 도구는 Linux의 Wayland와 X11에서 같은 방식으로 동작합니다. 합성 입력은 macOS, Linux X11, KDE Wayland(KWin), Umbriel, sway, GNOME에서 보낼 수 있습니다. 환경마다 되는 일은 아래 「지원 범위」 표에 있습니다.
 
 ## 목적
 
 omp 내장 `computer` 기능은 입력 호출 하나마다 0.5초 안팎의 고정 시간이 듭니다. 그래서 계산기의 버튼을 하나씩 눌러 곱셈 10개를 계산하는 작업에 40초가 넘게 걸립니다. 이 서버는 계획 전체를 서버 안에서 실행합니다. 단계마다 모델이나 프로세스 사이를 오가지 않으므로, 같은 작업이 1초 안에 끝납니다.
 
-- 기본 조작은 접근성 API의 action, value, text 인터페이스로만 합니다. 합성 키보드·포인터 입력은 계획의 단계가 `background: true`나 `takeover: true`로 허용할 때만 보냅니다. `takeover`는 사용자의 포인터와 키보드를 점유하므로 모든 화면 위쪽에 배너를 띄웁니다. `background`는 대상 창에만 입력을 전달하며, Linux에서는 접근성 동작으로 바꿀 수 있는 입력만 처리합니다.
+- 기본 조작은 접근성 API의 action, value, text 인터페이스로만 합니다. 합성 키보드·포인터 입력은 계획의 단계가 `background: true`나 `takeover: true`로 허용할 때만 보냅니다(서버의 환경 변수로 기본 방식을 정할 수 있습니다. 아래 「서버의 입력 정책」). `takeover`는 사용자의 포인터와 키보드를 점유하므로 모든 화면 위쪽에 배너를 띄웁니다. `background`는 대상 창에만 입력을 전달합니다. Linux에서는 입력을 접근성 동작으로 바꿔 보내고, X11에서 확인된 툴킷의 창에는 별도의 포인터와 키보드로도 보냅니다.
 - 접근성 단계는 대상 앱이 맨 앞에 있을 필요가 없으며, 사용자의 맨 앞 앱과 포인터를 건드리지 않습니다. 점유 단계는 대상 앱을 앞으로 가져오고, 끝나면 앞에 있던 앱과 포인터 위치를 되돌립니다.
 - Linux에서는 앱을 비공개 데스크톱에서 열어 사용자의 화면, 포인터, 키보드, 클립보드를 건드리지 않고 조작할 수 있습니다(아래 「비공개 데스크톱(Linux)」).
 - 접근성 요소가 없는 앱은 스크린샷을 찍고 그 이미지의 픽셀 좌표로 조작합니다(아래 「접근성이 없는 앱」).
@@ -18,12 +18,15 @@ omp 내장 `computer` 기능은 입력 호출 하나마다 0.5초 안팎의 고�
 | 환경 | 접근성 읽기·동작 | 창 캡처 | takeover 입력 | background 입력 | 포인터 복원 | 한글 `type` |
 | --- | --- | --- | --- | --- | --- | --- |
 | macOS | 지원(AX) | 그 창만 찍습니다. | 지원(CGEvent) | 지원(제한이 있습니다) | 지원 | 지원 |
-| Linux X11 | 지원(AT-SPI2) | 그 창만 찍습니다. Composite 확장을 쓸 수 없으면 다른 창이 덮은 창은 찍지 못합니다. | 지원(XTest) | 접근성 동작으로만 지원 | 지원 | 지원 |
+| Linux X11 | 지원(AT-SPI2) | 그 창만 찍습니다. Composite 확장을 쓸 수 없으면 다른 창이 덮은 창은 찍지 못합니다. | 지원(XTest) | 접근성 동작을 지원합니다. Openbox에서는 GTK 3·GTK 4 창(직접 그린 화면 포함)에 포인터와 키도 보내고, Chromium·Electron 창에는 일부만 보냅니다. Qt 창은 접근성 동작만 됩니다. | 지원 | 지원 |
 | Linux KDE Wayland(KWin) | 지원(AT-SPI2) | 그 창만 찍습니다(`install` 필요). 실패하면 포털 스크린샷에서 잘라 냅니다. | 지원(RemoteDesktop 포털) | 접근성 동작으로만 지원 | 지원 | 지원(KWin과 libei의 글자 입력 기능이 필요합니다) |
 | Linux Umbriel | 지원(AT-SPI2) | 그 창만 찍습니다. | 지원(가상 키보드·포인터 프로토콜) | 접근성 동작으로만 지원 | 지원 | 지원 |
-| 그 밖의 Wayland 컴포지터 | 지원(AT-SPI2) | 포털의 전체 화면만 받으며, 그 이미지는 좌표로 쓸 수 없습니다. | 없음 | `key`와 `type`만 접근성 동작으로 지원 | 해당 없음 | `background`로만 지원 |
+| Linux sway | 지원(AT-SPI2) | 화면에서 창 자리를 잘라 냅니다. 위에 겹친 창도 보이고, 창이 화면 하나 안에 완전히 들어 있어야 합니다. | 지원(가상 키보드·포인터 프로토콜) | 접근성 동작으로만 지원 | 지원(커서 위치를 읽을 수 있을 때) | 지원 |
+| Linux GNOME(Wayland) | 지원(AT-SPI2) | 포털의 전체 화면만 받으며, 그 이미지는 좌표로 쓸 수 없습니다. 화면(`display`) 캡처는 좌표로 쓸 수 있습니다. | 화면(`display`)을 대상으로만 지원(RemoteDesktop 포털) | `key`와 `type`만 접근성 동작으로 지원 | 없음 | `background`로만 지원 |
 
-사용자의 입력을 감지해 실행을 멈추는 기능은 macOS와 Linux X11에서 쓸 수 있고, KWin과 Umbriel에서는 점유 중에만 쓸 수 있습니다. 지금 세션에서 무엇을 쓸 수 있는지는 `desktop_info`가 알려 줍니다. 자세한 조건은 아래 「플랫폼별 차이와 한계」에 있습니다.
+그 밖의 Wayland 컴포지터는 제공하는 프로토콜에 따라 다릅니다. 가상 키보드·포인터 프로토콜이나 RemoteDesktop 포털이 있으면 GNOME처럼 `display`를 대상으로 점유할 수 있고, 화면 캡처 프로토콜이나 ScreenCast 포털이 있으면 `display` 이미지를 좌표로 쓸 수 있습니다. 실제로 확인한 환경은 격리한 GNOME 51.2와 sway 1.12이며, 다른 컴포지터(labwc 등)는 확인하지 않았습니다.
+
+사용자의 입력을 감지해 실행을 멈추는 기능은 macOS와 Linux X11에서 쓸 수 있고, Wayland에서는 점유 중에만, 컴포지터가 필요한 프로토콜을 제공할 때 쓸 수 있습니다(아래 「중단」). 지금 세션에서 무엇을 쓸 수 있는지는 `desktop_info`가 알려 줍니다. 자세한 조건은 아래 「플랫폼별 차이와 한계」에 있습니다.
 
 ## 빌드와 실행
 
@@ -44,29 +47,33 @@ Chrome은 확장의 네이티브 호스트로 이 바이너리를 `a11y-autopilo
 1. `desktop_windows`로 창 id를 얻습니다. 앱이 실행 중이 아니면 `desktop_open`으로 엽니다. 대상 앱에 창이 하나뿐이고 `{role, name}`으로 요소를 지정할 수 있으면 이 단계를 건너뛰고 `desktop_run`에 `app`을 줍니다.
 2. `desktop_observe`로 창의 접근성 트리와 `[ref=eN]` 핸들을 읽습니다. 찾는 요소가 정해져 있으면 `desktop_find`로 그 요소만 찾습니다. 요소 이름을 이미 알고 있으면 건너뛸 수 있습니다.
 3. `desktop_run`으로 계획 전체를 한 번에 실행하고, 실패한 항목만 돌려받습니다. 결과의 `window`에는 계획이 끝난 창의 id가 들어 있어서 이후 호출에 그대로 쓸 수 있습니다.
-4. 접근성 트리에 필요한 요소가 없으면 `desktop_screenshot`으로 이미지를 받고, 그 픽셀 좌표를 `desktop_run`의 `at`에 줍니다.
+4. 접근성 트리에 필요한 요소가 없으면 `desktop_screenshot`으로 이미지를 받고, 그 픽셀 좌표를 `desktop_run`의 `at`에 줍니다. GNOME에서는 창 대신 화면(`display`)을 찍고 같은 `display`로 실행합니다.
 
 ## 도구 계약
 
-창 하나를 받는 도구는 `window`(창 id)와 `app`(앱 이름) 중 정확히 하나로 창을 지정합니다. `app`은 그 앱의 창이 하나일 때만 쓸 수 있습니다. `desktop_run`, `desktop_screenshot`, `desktop_record`는 `display`(화면)도 받습니다.
+창 하나를 받는 도구는 `window`(창 id)와 `app`(앱 이름) 중 정확히 하나로 창을 지정합니다. `app`은 그 앱의 창이 하나일 때만 쓸 수 있습니다. `desktop_run`, `desktop_screenshot`, `desktop_record`, `desktop_annotate`, `desktop_find`는 `display`(화면)도 받습니다. `active`와 `all`을 받는지는 도구마다 다르므로 각 절에서 설명합니다.
+
+입력을 보낸 뒤의 첫 `desktop_observe`, `desktop_find`, `desktop_screenshot`은 화면이 갱신되도록 잠깐 기다립니다(Linux는 최대 0.6초, macOS는 최대 1.5초). 그보다 늦게 바뀌는 값은 `expect`나 `wait`로 확인합니다.
 
 ### `desktop_info {}`
 
 데스크톱 세션의 상태를 확인합니다.
 
 - `platform`은 `macos`, `linux-wayland`, `linux-x11`, `linux-headless` 중 하나입니다.
-- `displays`는 화면마다 `id`, `name`, `x`, `y`, `width`, `height`, `scale`, `primary`를 담습니다. 이 `id`를 `desktop_run`, `desktop_screenshot`, `desktop_record`의 `display`에 씁니다.
-- `capabilities`는 `capture`, `frames`(프레임 녹화), `audio`(시스템 오디오 녹음), `takeover`, `background`, `clipboard`, `userInputWatch`를 담습니다. 쓸 수 있으면 `true`이고, 쓸 수 없으면 이유를 적은 글자입니다.
+- `displays`는 화면마다 `id`, `name`, `x`, `y`, `width`, `height`, `scale`, `primary`를 담습니다. 이 `id`를 다른 도구의 `display`에 씁니다.
+- `capabilities`는 `capture`, `frames`(프레임 녹화), `audio`(시스템 오디오 녹음), `takeover`, `background`, `clipboard`, `userInputWatch`를 담습니다. 쓸 수 있으면 `true`이고, 쓸 수 없으면 이유를 적은 글자입니다. 서버가 비밀번호 필드 입력을 허용하면 `secureFieldInput: true`가 더 나옵니다.
+- 서버에 입력 정책을 정했으면 `takeoverPolicy`에 그 값이 나옵니다(아래 「서버의 입력 정책」).
 - `focusedWindow`는 포커스가 있는 창이며 형식은 `desktop_windows`의 행과 같습니다. 화면 잠금(`screenLocked`), 화면 절전(`displayAsleep`, macOS), 보안 입력(`secureInput`, macOS)은 알 수 있을 때만 나옵니다. 읽지 못한 것이 있으면 `warnings`에 이유를 적습니다.
 
-### `desktop_windows {app?, title?, waitMs?}`
+### `desktop_windows {app?, title?, titlePattern?, waitMs?}`
 
-실행 중인 앱의 최상위 창을 나열합니다. Linux에서는 접근성 버스에 등록하지 않은 앱의 창도 X 서버나 컴포지터(KWin, Umbriel)에서 읽어 함께 나열합니다.
+실행 중인 앱의 최상위 창을 나열합니다. Linux에서는 접근성 버스에 등록하지 않은 앱의 창도 X 서버나 컴포지터(KWin, Umbriel, sway)에서 읽어 함께 나열합니다.
 
 | 인자 | 설명 |
 | --- | --- |
 | `app` | 앱 이름, 번들 ID 또는 프로세스 이름입니다. 대소문자를 구분하지 않으며, 정확히 일치하는 앱이 있으면 그 앱만 고르고 없으면 이름에 포함된 앱을 고릅니다. macOS에서는 지역화된 이름(`계산기`), 번들 ID(`com.apple.calculator`), 프로세스 이름(`Calculator`)이 모두 맞습니다. |
 | `title` | 창 제목에 포함된 글자입니다. 대소문자를 구분하지 않습니다. |
+| `titlePattern` | 창 제목과 맞춰 볼 정규식입니다. 대소문자를 구분하고, 앵커가 없으면 제목의 일부만 맞아도 됩니다. `title`과 함께 쓸 수 없습니다. |
 | `waitMs` | 조건에 맞는 창이 나타날 때까지 기다리는 최대 시간입니다. 기본값은 0이고 10000까지 쓸 수 있습니다. |
 
 결과 형식의 예시입니다. 위치와 크기는 예로 든 값입니다.
@@ -110,9 +117,9 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 - 창 틀 말고는 접근성 요소가 없으면 스크린샷과 `at` 좌표를 쓰라는 안내 줄이 붙습니다.
 - 비밀번호 필드(`securetextfield`)의 값은 읽지도 돌려주지도 않습니다. 이름은 120자, 값은 200자를 넘으면 앞부분만 싣고 남은 글자 수를 적습니다.
 
-### `desktop_find {window | app, role?, name?, value?, limit?, at?, focused?}`
+### `desktop_find {window | app | display, role?, name?, value?, limit?, at?, focused?}`
 
-창에서 조건에 맞는 요소만 찾습니다. 결과는 `desktop_observe`와 같은 형식의 줄이며, ref도 똑같이 쓸 수 있습니다. 찾는 방식은 세 가지이고 한 호출에 하나만 씁니다.
+조건에 맞는 요소만 찾습니다. 창을 지정하면 결과는 `desktop_observe`와 같은 형식의 줄이며, ref도 똑같이 쓸 수 있습니다. 찾는 방식은 세 가지이고 한 호출에 하나만 씁니다.
 
 | 인자 | 설명 |
 | --- | --- |
@@ -122,6 +129,19 @@ window w1 "계산기" · app 계산기 (com.apple.calculator) · pid 19539 · 34
 | `focused` | `true`이면 포커스가 있는 요소를 돌려줍니다. |
 
 노드는 5000개까지 훑습니다. 창을 끝까지 읽지 못했으면 결과에 `partial search`라고 적으므로, 이때는 찾지 못했더라도 요소가 없다고 판단하지 않습니다.
+
+어느 창인지 모를 때는 창 없이 두 가지로 찾을 수 있습니다.
+
+- `{"focused": true}`는 시스템 전체에서 키보드 포커스가 있는 요소를 찾습니다.
+- `{"display": "all", "at": {"x": -10, "y": 30}}`은 화면의 한 지점에 있는 요소를 찾습니다. `display`는 화면 id, `active`, `all` 중 하나입니다. `at`에 `frame`이 없으면 전역 화면 좌표이고(주 화면의 왼쪽이나 위에 있는 화면은 음수입니다), `frame`을 주면 그 스크린샷의 픽셀 좌표입니다.
+
+결과는 창과 요소를 함께 담으며, 찾지 못하면 `window`와 `element`가 `null`입니다. 지점이 화면 밖이면 `offscreen`, 안전 정책이 거절하는 앱이면 `forbidden_app`입니다.
+
+```json
+{"window": {"id": "w1", "app": "계산기", "title": "계산기", "focused": true}, "element": "- button \"7\" [ref=e18] actions=press", "ref": "e18"}
+```
+
+Umbriel과 sway는 창이 겹친 순서를 알려 주지 않으므로, 한 지점에 창이 여럿이면 추측하지 않고 오류를 돌려줍니다. GNOME처럼 창의 위치를 알려 주지 않는 컴포지터에서는 화면 좌표로 찾을 수 없습니다.
 
 ### `desktop_inspect {ref, fullText?}`
 
@@ -168,7 +188,7 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 
 쓰면 그 데스크톱의 클립보드에 있던 내용이 사라지며, 서버는 이전 내용을 되돌리지 않습니다. Wayland에서는 컴포지터가 `ext-data-control-v1`이나 `wlr-data-control` 프로토콜을 지원해야 합니다.
 
-### `desktop_run {window | app | display, items, settleMs?, stopOnMismatch?, unordered?, observe?, showCursor?}`
+### `desktop_run {window | app | display, items, settleMs?, stopOnMismatch?, unordered?, observe?, showCursor?, waitForIdleMs?, idleTimeoutMs?}`
 
 계획 전체를 서버 안에서 실행합니다. 대상은 `window`, `app`, `display` 중 정확히 하나로 지정합니다. 둘 이상 주거나 모두 생략하면 아무것도 실행하지 않고 `invalid_arguments`를 돌려줍니다.
 
@@ -199,17 +219,19 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | --- | --- |
 | `window` | `desktop_windows`가 돌려준 창 id입니다(예: `w1`). |
 | `app` | 앱 이름, 번들 ID 또는 프로세스 이름입니다. 일치 규칙은 `desktop_windows`의 `app`과 같고, 그 앱의 창에서 바로 실행하므로 `desktop_windows`를 먼저 부를 필요가 없습니다. 창 id는 `desktop_windows`가 돌려주는 것과 같은 값으로 등록됩니다. 안전 정책이 거절하는 앱은 고를 수 없습니다(`forbidden_app`). |
-| `display` | `desktop_info`가 돌려준 화면 id 또는 `active`입니다. `active`는 포커스가 있는 창의 화면이고, 그런 창이 없으면 주 화면입니다. 아래 「화면을 대상으로 하는 계획」을 참고하세요. |
+| `display` | `desktop_info`가 돌려준 화면 id, `active`, `all` 중 하나입니다. `active`는 포커스가 있는 창의 화면이고, 그런 창이 없으면 주 화면입니다. `all`은 모든 화면을 합친 영역입니다. 아래 「화면을 대상으로 하는 계획」을 참고하세요. |
 | `items[].id` | 실패 보고에 그대로 돌려줍니다. 생략하면 항목의 순번입니다. |
 | `items[].steps` | 순서대로 실행할 단계입니다. 아래 표를 참고하세요. |
 | `items[].expect` | 단계를 모두 마친 뒤 확인할 조건입니다. |
 | `settleMs` | `expect`가 참이 될 때까지 기다리는 최대 시간입니다. 기본값은 1000 ms이고 60000 ms까지 쓸 수 있으며, 10 ms 간격으로 다시 읽습니다. |
 | `stopOnMismatch` | `true`이면 처음 실패한 항목에서 멈춥니다. 기본값은 `false`입니다. `unordered`와 함께 쓰면 새 항목을 시작하지 않을 뿐, 이미 시작한 항목은 끝까지 실행될 수 있습니다. |
-| `unordered` | `true`이면 서로 독립인 항목을 최대 12개까지 동시에 실행합니다. 항목 안에서는 단계와 `expect`의 순서를 지킵니다. 대상은 `window`나 `app`이어야 하고 단계는 `menu`가 없는 접근성 `press`와 `setValue`만 쓸 수 있으며, 어기면 `invalid_arguments`입니다. 실패는 항목 순서로 보고합니다. 기본값은 `false`입니다. |
+| `unordered` | `true`이면 서로 독립인 항목을 최대 12개까지 동시에 실행합니다. 항목 안에서는 단계와 `expect`의 순서를 지킵니다. 대상은 `window`나 `app`이어야 하고 단계는 `menu`가 없는 접근성 `press`와 `setValue`만 쓸 수 있으며, 변수와 `optional: true`는 쓸 수 없습니다. 어기면 `invalid_arguments`입니다. 실패는 항목 순서로 보고합니다. 기본값은 `false`입니다. |
 | `observe` | 계획이 끝난 뒤 마지막 창을 읽어 결과의 `observation`에 글자로 담습니다. `true`는 전체 트리를, `"diff"`는 직전 관찰과의 차이를 돌려줍니다. 실패한 항목이 있어도 읽고, 취소되면 읽지 않습니다. |
-| `showCursor` | `true`이면 포인터 단계와 접근성 `press`의 위치에 실제 포인터와 별개인 커서를 보여 줍니다. 클릭은 이 커서를 통과하고, 서버가 찍는 이미지에는 나오지 않습니다. 환경 변수 `A11Y_AUTOPILOT_CURSOR=1`로 항상 켤 수 있습니다. 기본값은 `false`입니다. |
+| `showCursor` | `true`이면 포인터 단계와 접근성 `press`의 위치에 실제 포인터와 별개인 커서를 보여 줍니다. 클릭은 이 커서를 통과하고, 서버가 찍는 이미지에는 나오지 않습니다. 환경 변수 `A11Y_AUTOPILOT_CURSOR=1`로 항상 켤 수 있습니다. 기본값은 `false`입니다. 모양과 동작은 아래 `desktop_annotate`의 「커서 표시」를 참고하세요. |
+| `waitForIdleMs` | 점유를 시작하기 전에 사용자의 입력이 이 시간 동안 없었는지 확인합니다. 기본값은 0(기다리지 않음)이고 60000까지 쓸 수 있습니다. 아래 「점유의 시작과 종료」를 참고하세요. |
+| `idleTimeoutMs` | `waitForIdleMs`의 조건을 기다리는 최대 시간입니다. 기본값은 30000이고 60000까지 쓸 수 있습니다. |
 
-접근성으로 하는 단계의 `op`는 다음과 같습니다. 물음표가 붙은 필드는 생략할 수 있습니다.
+접근성으로 하는 단계의 `op`는 다음과 같습니다. 물음표가 붙은 필드는 생략할 수 있습니다. 모든 단계에는 `optional: true`를 붙일 수 있습니다(아래 「분기, 반복과 변수」).
 
 | op | 필드 | 동작 |
 | --- | --- | --- |
@@ -220,24 +242,27 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `selectText` | `target`, 선택 범위, `place?` | 텍스트의 일부를 선택합니다. 범위는 `text`(같은 글자가 여럿이면 앞뒤 글자인 `prefix`, `suffix`로 구분), `start`와 `end`(글자 위치), `all: true` 중 하나로 정합니다. `place`가 `"before"`나 `"after"`이면 선택하지 않고 그 앞이나 뒤에 캐럿을 둡니다. 기본값은 `"select"`입니다. |
 | `focus` | `target` | 요소에 포커스를 줍니다. |
 | `menu` | `path` | 메뉴 막대의 명령을 메뉴를 열지 않고 실행합니다(예: `["파일", "저장"]`). |
-| `window` | `title?`, `app?`, `timeoutMs?` | 조건에 맞는 창이 정확히 하나가 될 때까지 기다린 뒤, 이후 단계와 항목을 그 창에서 실행합니다. `title`과 `app` 중 하나는 있어야 합니다. 대화상자나 새 창으로 넘어갈 때 씁니다. |
-| `read` | `target`, `as?` | 요소의 값을 읽어 결과의 `reads`에 담습니다. 이름은 `as`이고, 생략하면 항목의 `id`입니다(이미 쓴 이름이면 `<id>.<단계>`). |
+| `window` | `title?` 또는 `titlePattern?`, `app?`, `timeoutMs?` | 조건에 맞는 창이 정확히 하나가 될 때까지 기다린 뒤, 이후 단계와 항목을 그 창에서 실행합니다. `title`, `titlePattern`, `app` 중 하나는 있어야 하고 `title`과 `titlePattern`은 함께 쓸 수 없습니다. 대화상자나 새 창으로 넘어갈 때 씁니다. |
+| `read` | `target`, `as?` | 요소의 값을 읽어 결과의 `reads`에 담습니다. 이름은 `as`이고, 생략하면 항목의 `id`입니다(이미 쓴 이름이면 `<id>.<단계>`). `as`를 주면 그 이름의 변수로도 쓸 수 있습니다. |
 | `wait` | `ms` 또는 `until`, `timeoutMs?` | `ms`만큼 멈추거나, `until`(아래 `expect`와 같은 형식)이 참이 될 때까지 기다립니다. `timeoutMs`의 기본값은 `settleMs`이고, 한 번에 60초까지 쓸 수 있습니다. |
+| `if`, `repeat`, `forEach`, `set` | 아래 「분기, 반복과 변수」 참고 | 조건에 따라 단계를 고르거나, 단계를 반복하거나, 값을 변수에 담습니다. |
 
-키보드·포인터 입력을 합성하는 단계의 `op`는 다음과 같습니다. `activate`와 `bringHere`에는 `takeover: true`가, 나머지 단계에는 `background: true`나 `takeover: true`가 있어야 합니다(아래 「합성 입력」).
+키보드·포인터 입력을 합성하는 단계의 `op`는 다음과 같습니다. `activate`, `bringHere`, `gesture`에는 `takeover: true`가, 나머지 단계에는 `background: true`나 `takeover: true`가 있어야 합니다(아래 「합성 입력」).
 
 | op | 필드 | 동작 |
 | --- | --- | --- |
 | `click` | `target` 또는 `at`, `button?`, `count?`, `modifiers?`, `keys?`, `holdMs?`, `menu?` | 요소나 스크린샷 좌표를 클릭합니다. `button`은 `left`(기본값), `right`, `middle`이고 `count`는 1~3입니다. `modifiers`와 `keys`는 클릭하는 동안 누르고 있을 수정 키와 키의 배열입니다. `holdMs`는 단추를 누르고 있을 시간이며 100000까지이고 `count`가 1일 때만 쓸 수 있습니다. |
 | `move` | `target` 또는 `at` | 포인터를 옮깁니다. 마우스를 올려야 나타나는 화면에 씁니다. |
-| `drag` | `from`과 `to` 또는 `path`, `button?`, `modifiers?`, `keys?`, `durationMs?` | 끌어다 놓습니다. `from`, `to`와 `path`(2개 이상)의 각 점은 `{"x", "y", "frame"?}` 좌표나 대상 객체입니다. `durationMs`는 60000까지입니다. |
+| `drag` | `from`과 `to` 또는 `path`, `button?`, `modifiers?`, `keys?`, `durationMs?` | 끌어다 놓습니다. `from`, `to`와 `path`(2개 이상)의 각 점은 `{"x", "y", "frame"?}` 좌표나 대상 객체입니다. `durationMs`는 60000까지입니다. 생략하면 X11은 약 150 ms, KWin은 약 300 ms, macOS는 이동에 최소 300 ms를 쓰고 놓기 전에 50 ms를 기다립니다. 더 짧게 주면 앱이 끌어다 놓기를 받지 못할 수 있습니다. |
 | `scroll` | `target` 또는 `at`, `dx?`, `dy?`, `modifiers?` | 픽셀 단위로 스크롤합니다. `dx`는 양수가 오른쪽, `dy`는 양수가 아래쪽이고 둘 중 하나는 0이 아니어야 합니다. Linux에서는 100픽셀을 휠 한 칸으로 바꾸며 최소 한 칸을 보냅니다. |
-| `key` | `key`, `target?`, `holdMs?` | 키 조합을 보냅니다(예: `return`, `escape`, `cmd+shift+g`, `ctrl+a`). |
+| `key` | `key` 또는 `keys`, `target?`, `holdMs?` | 키 조합을 보냅니다(예: `return`, `escape`, `cmd+shift+g`, `ctrl+a`). `keys`에 배열을 주면(예: `["w", "d"]`) 적은 순서대로 눌러 `holdMs` 동안 함께 누르고 있다가 역순으로 뗍니다. `holdMs`는 100000까지입니다. |
 | `type` | `text`, `target?` | 글자를 키보드 이벤트로 입력합니다. 줄바꿈과 탭도 되며 한 단계에 10000자까지입니다. 한글을 입력할 수 있는 환경은 위 「지원 범위」를 참고하세요. |
+| `paste` | `content`, `format`, `target?` | 글자나 서식 있는 내용을 클립보드로 붙여 넣고 원래 클립보드를 되돌립니다. 아래 「붙여넣기」를 참고하세요. |
+| `gesture` | `steps`, `takeover: true` | 키와 단추를 누른 채 여러 동작을 이어서 합니다. 아래 「제스처」를 참고하세요. |
 | `activate` | `takeover: true` | 창을 앞으로 가져오고, 실행이 끝나도 앞에 있던 앱으로 되돌리지 않습니다. |
-| `bringHere` | `takeover: true` | 창을 지금 보이는 가상 데스크톱(macOS는 Space)으로 옮깁니다. 창을 활성화하지 않고 배너도 띄우지 않습니다. 옮긴 뒤에는 이전 frame을 쓸 수 없으므로 스크린샷을 다시 찍습니다. X11과 KWin에서 쓸 수 있습니다. macOS는 시험한 27.2에서 WindowServer가 다른 앱의 창을 옮기지 않아 `action_unsupported`로 실패하며, `activate`로 그 창의 Space로 가라고 안내합니다. Umbriel에서는 쓸 수 없습니다. |
+| `bringHere` | `takeover: true` | 창을 지금 보이는 가상 데스크톱(macOS는 Space)으로 옮깁니다. 창을 활성화하지 않고 배너도 띄우지 않습니다. 옮긴 뒤에는 이전 frame을 쓸 수 없으므로 스크린샷을 다시 찍습니다. X11과 KWin에서 쓸 수 있습니다. macOS는 시험한 27.2에서 WindowServer가 다른 앱의 창을 옮기지 않아 `action_unsupported`로 실패하며, `activate`로 그 창의 Space로 가라고 안내합니다. KWin이 아닌 Wayland 컴포지터에서는 쓸 수 없습니다. |
 
-- `key`와 `type`은 `target`이 없으면 키보드 포커스가 있는 곳으로 갑니다. `target`이 있으면 비밀번호 필드가 아닌지 확인하고 포커스를 준 뒤, 포커스가 실제로 옮겨 갔을 때만 입력합니다. 옮겨 가지 않으면 아무것도 보내지 않고 `focus_failed`로 실패합니다.
+- `key`, `type`, `paste`는 `target`이 없으면 키보드 포커스가 있는 곳으로 갑니다. `target`이 있으면 비밀번호 필드가 아닌지 확인하고 포커스를 준 뒤, 포커스가 실제로 옮겨 갔을 때만 입력합니다. 옮겨 가지 않으면 아무것도 보내지 않고 `focus_failed`로 실패합니다.
 - `click`, `press`, `perform`의 `menu`는 그 동작이 연 메뉴에서 고를 항목의 경로입니다. 예를 들어 오른쪽 클릭에 `"menu": ["이름 바꾸기"]`를 붙이면 컨텍스트 메뉴의 항목까지 한 단계로 누릅니다. 메뉴가 2초 안에 열리지 않으면 `no_menu`로 실패하고, 항목을 고르지 못하면 열린 메뉴를 닫습니다. `press`와 `perform`은 `menu`가 있을 때만 `background`나 `takeover`를 함께 받으며, 메뉴를 닫는 Escape를 보내는 데 씁니다.
 - 메뉴 경로의 글자는 대소문자까지 같은 항목을 먼저 고르고, 없으면 대소문자를 무시합니다. 끝의 `…`나 `...`는 무시합니다.
 
@@ -253,6 +278,8 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 
 `nth`가 없는데 여러 요소가 맞으면 `ambiguous` 오류입니다. 편의상 `"target": "e12"`나 단계에 `ref`, `role`, `name`, `contains`, `nth`를 직접 쓰는 형태도 받습니다. `value`는 `target` 객체 안에만 쓸 수 있습니다. `{role, name}` 대상은 실행을 시작한 뒤 처음 쓸 때 창을 한 번만 훑어서 찾고, 찾지 못하면 한 번 더 훑습니다. Linux의 GTK 3 앱에서는 앞선 호출에서 읽은 요소 목록을 다시 써서 창을 훑지 않습니다(아래 「Linux」 참고).
 
+`forEach`로 찾은 요소는 `{"var": "이름"}`으로 지정합니다.
+
 `expect`는 `target`과 다음 중 하나로 이루어집니다.
 
 | 조건 | 의미 |
@@ -261,7 +288,7 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `pattern` | 요소의 값이 이 정규식에 맞아야 합니다(앵커가 없으면 일부만 맞아도 됩니다). |
 | `state` | `checked`, `unchecked`, `selected`, `unselected`, `enabled`, `disabled`, `focused`, `unfocused`, `exists`, `gone` 중 하나입니다. `exists`와 `gone`은 요소가 있는지 없는지를 확인합니다. |
 
-창이 나타나거나 닫혔는지는 `target` 대신 `window`로 확인합니다. 예: `{"window": {"title": "저장"}, "state": "gone"}`. `window`에는 `title`과 `app` 중 하나 이상을 주고, `state`는 `exists`나 `gone`이어야 합니다.
+창이 나타나거나 닫혔는지는 `target` 대신 `window`로 확인합니다. 예: `{"window": {"title": "저장"}, "state": "gone"}`. `window`에는 `title`, `titlePattern`, `app` 중 하나 이상을 주고(`title`과 `titlePattern`은 함께 쓸 수 없습니다), `state`는 `exists`나 `gone`이어야 합니다.
 
 결과는 실패한 항목만 담습니다.
 
@@ -270,7 +297,7 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
  "failures": [{"id": "137x4", "reason": "expect_mismatch", "expected": "548", "actual": "547"}]}
 ```
 
-`window`는 계획이 끝난 창의 id입니다. `window` 단계로 창을 옮겼으면 옮긴 창입니다. `display`로 시작해 창에 들어가지 않은 계획은 `window` 대신 `display`가 들어 있습니다. `read` 단계가 읽은 값은 `reads`에 이름별로 들어 있습니다. `observe`를 주었는데 창을 읽지 못했으면 실행 결과는 그대로 두고 `observationError`에 `error`와 `message`를 담습니다. `done`은 단계를 모두 실행했고 조건도 참이었던 항목의 수입니다. 실패 항목은 항상 `id`와 `reason`을 담고, 단계에서 실패했으면 `step`(0부터 센 단계 번호)과 `op`를, 조건이 맞지 않았으면 `expected`와 `actual`을, 설명이 필요하면 `detail`을 더합니다. 중간에 멈추면 아직 실행하지 않은 항목의 수가 `notRun`에 나옵니다.
+`window`는 계획이 끝난 창의 id입니다. `window` 단계로 창을 옮겼으면 옮긴 창입니다. `display`로 시작해 창에 들어가지 않은 계획은 `window` 대신 `display`가 들어 있습니다. `read` 단계가 읽은 값은 `reads`에 이름별로 들어 있습니다. `observe`를 주었는데 창을 읽지 못했으면 실행 결과는 그대로 두고 `observationError`에 `error`와 `message`를 담습니다. `done`은 단계를 모두 실행했고 조건도 참이었던 항목의 수입니다. 실패 항목은 항상 `id`와 `reason`을 담고, 단계에서 실패했으면 `step`(0부터 센 단계 번호. 본문 안의 단계이면 아래 「분기, 반복과 변수」의 배열)과 `op`를, 조건이 맞지 않았으면 `expected`와 `actual`을, 설명이 필요하면 `detail`을 더합니다. 중간에 멈추면 아직 실행하지 않은 항목의 수가 `notRun`에 나옵니다.
 
 | 실패 사유 | 의미 |
 | --- | --- |
@@ -286,10 +313,15 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `invalid_range` | `selectText`의 글자를 찾지 못했거나 `start`와 `end`가 텍스트의 범위를 벗어났습니다. |
 | `no_menu`, `not_a_command` | 메뉴 막대가 없거나 메뉴가 열리지 않았습니다. 또는 경로의 마지막 항목이 명령이 아니라 하위 메뉴입니다. |
 | `no_window`, `ambiguous_window`, `forbidden_app` | `window` 단계의 조건에 맞는 창이 제한 시간까지 없거나 둘 이상이거나, 안전 정책이 거절하는 앱의 창입니다. |
+| `repeat_limit`, `step_limit` | `repeat`가 `maxTimes`번 안에 끝나지 않았거나, 계획이 단계를 10,000개 넘게 실행했습니다. `step_limit`이면 계획 전체를 멈춥니다. |
+| `no_capture`, `unknown_variable`, `invalid_variable_value` | `set`의 정규식이 값에 맞지 않았거나, 실행 중에 변수의 값이 없거나, 변수를 넣은 결과가 그 필드의 형식에 맞지 않습니다. |
 | `no_frame`, `unknown_frame`, `outside_frame`, `no_coordinates`, `stale_frame` | `at` 좌표를 쓸 수 없습니다. 아래 「스크린샷 좌표」를 참고하세요. |
 | `expect_mismatch`, `wait_timeout` | `settleMs`(또는 `timeoutMs`) 안에 조건이 참이 되지 않았습니다. 마지막으로 읽은 값이 `actual`입니다. |
 | `app_busy`, `backend_error`, `permission_denied` | 앱이 응답하지 않았거나 접근성 호출이 실패했거나 권한이 없습니다. |
 | `background_unavailable` | 그 입력은 대상 창에만 전달할 수 없습니다. 아무것도 보내지 않습니다. 아래 「합성 입력」을 참고하세요. |
+| `takeover_refused` | 서버의 입력 정책이 점유를 금지합니다. 아무것도 보내지 않습니다. 아래 「서버의 입력 정책」을 참고하세요. |
+| `user_active`, `user_activity_unavailable`, `window_gone` | `waitForIdleMs`를 기다리는 동안 사용자가 입력을 멈추지 않았거나, 사용자의 입력을 확인할 수 없는 환경이거나, 대상 창이 사라졌습니다. 점유를 시작하지 않습니다. 앞의 두 사유이면 남은 항목도 실행하지 않고 `notRun`에 셉니다. |
+| `paste_uncertain` | 붙여넣기를 보냈을 수 있지만 앱이 클립보드를 읽었는지 확인하지 못했습니다. 다시 보내지 말고 결과를 확인합니다. |
 | `banner_failed`, `activation_failed`, `secure_input`, `focus_lost`, `obstructed`, `occluded`, `offscreen`, `input_failed` | 합성 입력 단계가 실패했습니다. 아래 「합성 입력」을 참고하세요. (`secure_field`는 합성 입력에서는 키보드 포커스가 비밀번호 필드에 있는 경우입니다.) |
 
 `app`으로 창을 고르지 못하거나 계획을 시작할 수 없으면 아무것도 실행하지 않고 도구 오류를 돌려줍니다.
@@ -301,14 +333,15 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `ambiguous_window` | `app`에 맞는 창이 둘 이상입니다. 메시지에 후보 창의 id와 제목이 들어 있으므로, 그 id를 `window`로 주고 다시 호출합니다. 예: `app 'Calculator' matches 2 windows: w1 "Calculator" (Calculator), w3 "Scientific" (Calculator); nothing was run, call again with window set to one of these ids`. |
 | `forbidden_app` | `app`이 안전 정책이 거절하는 앱입니다. |
 | `unknown_display`, `no_display` | `display`에 맞는 화면이 없습니다. |
-| `takeover_unavailable` | 계획에 `takeover`로만 보낼 수 있는 단계가 있는데 이 세션은 점유를 할 수 없습니다(KWin과 Umbriel이 아닌 Wayland 컴포지터, 디스플레이 없음, XTEST 확장이 없는 X 서버, macOS 권한 없음). 계획의 어떤 항목도 실행하기 전에 거절합니다. |
+| `takeover_unavailable` | 계획에 `takeover`로만 보낼 수 있는 단계가 있는데 이 세션은 점유를 할 수 없습니다(가상 입력 프로토콜도 RemoteDesktop 포털도 없는 Wayland 컴포지터, 디스플레이 없음, XTEST 확장이 없는 X 서버, macOS 권한 없음). 계획의 어떤 항목도 실행하기 전에 거절합니다. GNOME처럼 창의 위치를 알 수 없는 환경에서 창을 대상으로 점유하면 그 단계가 같은 사유로 실패하므로 `display`를 대상으로 지정합니다. |
+| `gesture_active` | `desktop_gesture`가 입력을 누르고 있는 동안에는 입력을 보내는 계획을 실행하지 않습니다. |
 
 실행이 중간에 멈추면 결과에 `stopped`가 붙고 도구 결과가 오류(`isError`)로 표시됩니다.
 
 | `stopped.reason` | 의미 |
 | --- | --- |
 | `cancelled` | 클라이언트가 `notifications/cancelled`를 보냈습니다. 다음 단계를 보내기 전에 멈춥니다. 취소된 요청에는 MCP 규약대로 응답하지 않습니다. |
-| `user_intervened` | macOS와 Linux X11에서 대상 앱이 맨 앞에 있는 동안 사용자가 키를 누르거나 클릭했습니다. 점유 중에는 대상 앱이 항상 맨 앞이므로 사용자의 키 하나, 클릭 하나가 멈춥니다. KWin과 Umbriel에서는 점유 중에 사용자의 입력을 감지했습니다(아래 「중단」). 서버 자신이 보낸 합성 입력은 세지 않습니다. |
+| `user_intervened` | macOS와 Linux X11에서 대상 앱이 맨 앞에 있는 동안 사용자가 키를 누르거나 클릭했습니다. 점유 중에는 대상 앱이 항상 맨 앞이므로 사용자의 키 하나, 클릭 하나가 멈춥니다. Wayland에서는 점유 중에 사용자의 입력을 감지했습니다(아래 「중단」). 서버 자신이 보낸 합성 입력은 세지 않습니다. |
 | `user_abort` | macOS와 Linux X11에서 Esc를 1초 안에 두 번 눌렀습니다. 어느 앱에서든 멈춥니다. 점유 중에는 첫 번째 Esc가 먼저 `user_intervened`로 멈추는 경우가 많습니다. |
 | `input_busy` | 다른 프로세스가 입력 잠금을 5초 넘게 쥐고 있어서 아무것도 실행하지 않았습니다. |
 
@@ -316,11 +349,117 @@ macOS와 X11에서 입력 감시를 만들 수 없으면(권한이나 XInput2 �
 
 **화면을 대상으로 하는 계획**
 
-`display`를 주면 창을 정하지 않고 화면의 스크린샷 좌표로 조작합니다. 창 목록에 없는 데스크톱 요소를 누른 뒤 새로 열린 창으로 넘어갈 때 씁니다. `window` 단계로 창에 들어가기 전에는 `at`을 쓰는 `click`, `move`, `drag`, `scroll`, `target`이 없는 `key`와 `type`, `wait`(`ms`나 창 조건), `window`만 쓸 수 있습니다. 합성 입력은 `takeover: true`로만 보내며 계획 전체에 `background`를 쓸 수 없습니다.
+`display`를 주면 창을 정하지 않고 화면의 스크린샷 좌표로 조작합니다. 창 목록에 없는 데스크톱 요소를 누른 뒤 새로 열린 창으로 넘어갈 때, 그리고 GNOME처럼 창을 직접 점유할 수 없는 환경에서 씁니다. `window` 단계로 창에 들어가기 전에는 `at`을 쓰는 `click`, `move`, `drag`, `scroll`, `target`이 없는 `key`, `type`, `paste`, `wait`(`ms`나 창 조건), `window`와, 요소를 쓰지 않는 `if`, `repeat`, `forEach`, `set`만 쓸 수 있습니다. 합성 입력은 `takeover: true`로만 보내며 계획 전체에 `background`를 쓸 수 없습니다.
+
+`display: "all"`은 `desktop_screenshot {"display": "all"}`로 받은 frame과 함께 씁니다. 화면이 없는 빈 곳에 입력하면 `offscreen`이고, 화면 배치가 바뀌었으면 `stale_frame`입니다.
+
+**분기, 반복과 변수**
+
+화면의 상태에 따라 달라지는 작업을 모델이 다시 판단하지 않고 한 계획으로 실행할 때 씁니다.
+
+| op | 필드 | 동작 |
+| --- | --- | --- |
+| `if` | `when`, `then`, `else?`, `timeoutMs?` | `when`(`expect`와 같은 형식)이 참이면 `then`의 단계를, 거짓이면 `else`의 단계를 실행합니다. `timeoutMs`를 주면 그 시간 안에 참이 되기를 기다리고, 생략하면 한 번만 확인합니다. |
+| `repeat` | `steps`와, `times`·`until`·`whilst` 중 하나, `maxTimes?` | `times`(1~1000)번 반복하거나, `until`이 참이 될 때까지 또는 `whilst`가 참인 동안 반복합니다. `until`은 단계를 실행한 뒤에, `whilst`는 실행하기 전에 확인합니다. `maxTimes`는 `until`과 `whilst`의 반복 한도이며 기본값은 100, 최댓값은 1000입니다. |
+| `forEach` | `in`, `as`, `steps` | 목록의 값마다 단계를 실행합니다. `in`은 값이나 평평한 객체의 배열이거나, 창에서 요소를 찾는 `{"find": {role?, name?, contains?, value?}, "limit"?}`입니다. `as`는 각 값의 변수 이름입니다. |
+| `set` | `as`와, `value` 또는 `target`, `pattern?` | 값을 변수에 담습니다. `target`을 주면 요소의 값을 담고, `pattern`까지 주면 정규식의 첫 번째 캡처 그룹만 담습니다. `read`와 달리 결과의 `reads`에는 넣지 않습니다. |
+
+예를 들어 다음 계획은 「나중에」 단추가 있으면 누르고, 이름에 「보관」이 들어간 체크박스를 20개까지 켜고, 「다음」 단추를 누를 수 있는 동안 계속 누릅니다.
+
+```json
+{
+  "app": "메일",
+  "items": [
+    {"id": "select-all", "steps": [
+      {"op": "if", "when": {"target": {"role": "button", "name": "나중에"}, "state": "exists"},
+       "then": [{"op": "press", "target": {"role": "button", "name": "나중에"}}]},
+      {"op": "forEach", "in": {"find": {"role": "checkbox", "contains": "보관"}, "limit": 20}, "as": "row",
+       "steps": [{"op": "setValue", "target": {"var": "row"}, "value": true}]},
+      {"op": "repeat", "whilst": {"target": {"role": "button", "name": "다음"}, "state": "enabled"}, "maxTimes": 20,
+       "steps": [{"op": "press", "target": {"role": "button", "name": "다음"}}]}
+    ]}
+  ]
+}
+```
+
+다음 계획은 화면의 글자에서 주문 번호만 뽑아 검색란에 넣습니다.
+
+```json
+{
+  "window": "w1",
+  "items": [
+    {"id": "order", "steps": [
+      {"op": "set", "as": "order", "target": {"role": "statictext", "contains": "주문"}, "pattern": "주문 번호 ([0-9]+)"},
+      {"op": "setValue", "target": {"role": "textfield", "name": "검색"}, "value": "${order}"}
+    ], "expect": {"target": {"role": "textfield", "name": "검색"}, "pattern": "^${order}$"}}
+  ]
+}
+```
+
+- 조건의 대상 요소가 없으면 거짓이고, `gone`만 참입니다. 맞는 요소가 둘 이상이거나 창을 끝까지 읽지 못했으면 어느 쪽도 실행하지 않고 실패합니다.
+- `forEach`의 `find`는 실행하기 전에 한 번만 찾아 목록을 고정합니다. `limit`은 10,000까지입니다. 요소는 `{"var": "row"}`로 지정하고, 이름과 역할은 `${row.name}`, `${row.role}`, 값은 `${row.value}`로 씁니다. 동작 직전에 창과 역할, 이름을 다시 확인하며, 바뀌었으면 다른 요소로 바꾸지 않고 `stale_ref`로 실패합니다.
+- 변수는 `${이름}`이나 `${이름.필드}`로 씁니다. 이름은 영문자, 숫자, 밑줄로 짓습니다. 대상의 `name`·`contains`·`value`, 단계의 `text`·`value`·`content`·`key`·`pattern`, 메뉴 `path`, 창의 `title`·`titlePattern`, 조건의 `equals`·`pattern`에 쓸 수 있고, `keys` 배열에는 쓸 수 없습니다. 정규식 안에 넣은 값은 일반 글자로 다룹니다. `${`를 글자 그대로 쓰려면 `$${`로 적습니다.
+- 앞에서 정의하지 않은 이름을 쓰면 계획을 실행하지 않고 `invalid_arguments`로 거절합니다. 실행되지 않은 분기에서만 정의된 변수처럼 실행 중에 값이 없으면 그 단계가 `unknown_variable`로 실패합니다.
+- `optional: true`인 단계가 실패하면 이어서 실행하고, 결과의 `skipped`에 `{"id", "step", "reason"}`으로 남깁니다. 입력이나 동작을 보내지 않은 것이 확실한 실패(`not_found`, `wait_timeout`, `disabled`, `stale_ref`, `background_unavailable` 등)만 건너뜁니다. 비밀번호 필드와 금지 앱의 거절, 취소와 사용자 개입, `input_failed`, `step_limit`은 건너뛰지 않습니다.
+- 본문은 8단계까지 중첩할 수 있고, 한 계획이 실제로 실행하는 단계는 `if`와 반복 자신을 포함해 10,000개까지입니다. 반복할 때마다 취소와 사용자 개입을 확인합니다.
+- 본문 안의 단계가 실패하면 `step`은 `[2, "steps", 4, 0]`이나 `[0, "then", 1]` 같은 배열입니다. 앞의 것은 2번 단계의 다섯 번째 반복에서 첫 번째 단계를 뜻합니다. 번호는 모두 0부터 셉니다.
+
+**제스처**
+
+`gesture` 단계는 창 하나에서 단추와 키를 누른 채 이동, 스크롤, 화면 캡처를 이어서 합니다. 끌고 가는 도중에 나타나는 표시를 확인하거나, 수정 키를 누르고 끌거나, 방향을 바꿔 끌 때 씁니다. 입력 정책과 관계없이 `takeover: true`가 있어야 하고 `background`는 쓸 수 없습니다.
+
+```json
+{
+  "window": "w1",
+  "items": [
+    {"id": "draw", "steps": [
+      {"op": "gesture", "takeover": true, "steps": [
+        {"op": "keyDown", "key": "shift"},
+        {"op": "down", "at": {"x": 200, "y": 180, "frame": "f3"}},
+        {"op": "move", "at": {"x": 420, "y": 260, "frame": "f3"}, "durationMs": 300},
+        {"op": "screenshot", "as": "누른 상태"},
+        {"op": "move", "dx": 0, "dy": 80, "durationMs": 150},
+        {"op": "up"},
+        {"op": "keyUp", "key": "shift"}
+      ]}
+    ]}
+  ]
+}
+```
+
+| 제스처 op | 필드 | 동작 |
+| --- | --- | --- |
+| `down`, `up` | `down`은 `at` 또는 `target`, `button?` | 그 자리에서 단추를 누르고, `up`으로 뗍니다. `button`의 기본값은 `left`입니다. |
+| `move` | `at` 또는 `target`, 또는 `dx`와 `dy`, `durationMs?` | 포인터를 옮깁니다. `dx`와 `dy`는 마지막 위치에서 움직일 거리(화면 좌표)이며 둘 다 적습니다. 앞에서 위치를 정하지 않았으면 `invalid_gesture`로 실패합니다. |
+| `keyDown`, `keyUp` | `key` | 키나 수정 키 하나를 누르거나 뗍니다. `ctrl+a`처럼 조합하지 않고 `ctrl`과 `a`를 따로 누릅니다. |
+| `buttonDown`, `buttonUp` | `button` | 지금 위치에서 다른 단추를 누르거나 뗍니다. |
+| `scroll` | `at` 또는 `target`과, `dx`·`dy` 또는 `pages` | 스크롤합니다. `pages`는 대상 높이(좌표를 주면 창 높이)를 한 쪽으로 세어 세로로 스크롤합니다. |
+| `wait` | `ms` | 누른 채 기다립니다. |
+| `screenshot` | `as?` | 누른 채 창을 찍습니다. |
+
+- 한 제스처는 1~128단계이고 120초까지 이어집니다. 끝나거나 실패하거나 중단되면 누르고 있던 키와 단추를 모두 뗍니다.
+- 찍은 이미지는 결과에 함께 담기며, `screenshots`에 이미지 순서대로 `frame`, `width`, `height`, `target`과 `as`로 정한 이름을 적습니다.
+- 지점이 창 밖이면 `offscreen`입니다.
+- macOS, Linux X11, KWin, Umbriel에서 쓸 수 있습니다. 창의 포커스와 사용자의 입력을 확인할 수 없는 그 밖의 Wayland 컴포지터(sway, GNOME 포함)에서는 `takeover_unavailable`입니다. Umbriel에서는 실제 입력을 확인하지 않았습니다.
+
+화면을 보고 다음 동작을 정해야 하면 여러 호출에 걸쳐 누르고 있는 `desktop_gesture`를 씁니다.
+
+**붙여넣기**
+
+`paste` 단계는 `content`(10,000자까지)를 클립보드에 잠깐 넣고 붙여넣기 단축키(macOS는 `cmd+v`, Linux는 `ctrl+v`)를 보낸 뒤, 원래 클립보드를 되돌립니다. `format`은 `text`, `html`, `markdown` 중 하나이며 반드시 지정합니다. `markdown`은 HTML로 바꿔 넣으므로, `html`과 `markdown`은 서식 있는 붙여넣기를 받는 편집기에서만 됩니다.
+
+```json
+{"op": "paste", "target": {"role": "textarea", "name": "본문"}, "content": "## 회의록\n- 다음 회의: 금요일", "format": "markdown", "takeover": true}
+```
+
+- 원래 클립보드는 이미지와 파일 목록을 포함한 모든 형식을 합계 64 MiB까지 보관합니다. 보관할 수 없는 형식이 있거나, 비밀번호 관리자가 붙이는 숨김·일시 표시가 있으면 붙여 넣지 않고 실패합니다.
+- 앱이 약 3초 안에 내용을 읽은 것을 확인하지 못하면 `paste_uncertain`입니다. 늦게 읽는 앱을 위해 복원은 최대 약 30초까지 미루며, 서버가 종료되어도 도우미 프로세스가 복원합니다. 그사이에 사용자가 새로 복사했으면 새 내용을 그대로 두고 `warnings`에 적습니다.
+- macOS와 Wayland는 클립보드를 읽은 앱이 대상 앱인지 알려 주지 않습니다. 내용이 들어갔는지는 `expect`로 확인합니다.
+- 비밀번호 필드에는 어떤 설정에서도 붙여 넣지 않습니다(`secure_field`).
 
 ### 합성 입력: `background`와 `takeover`
 
-접근성으로 할 수 없는 조작(`AXPress`가 없는 웹 요소, 직접 그린 화면, 단축키, 파일 대화상자)을 위해 `click`, `move`, `drag`, `scroll`, `key`, `type` 단계가 있습니다. 이 단계들은 입력을 전달하는 방식을 반드시 지정해야 합니다. 지정하지 않으면 계획 전체를 `invalid_arguments`로 거절하고 아무것도 실행하지 않습니다. 접근성 단계(`press`, `setValue`, `insertText`, `focus`, `perform`, `menu`)로 되는 조작에는 합성 입력을 쓰지 않습니다.
+접근성으로 할 수 없는 조작(`AXPress`가 없는 웹 요소, 직접 그린 화면, 단축키, 파일 대화상자)을 위해 `click`, `move`, `drag`, `scroll`, `key`, `type`, `paste` 단계가 있습니다. 이 단계들은 입력을 전달하는 방식을 반드시 지정해야 합니다. 지정하지 않으면 계획 전체를 `invalid_arguments`로 거절하고 아무것도 실행하지 않습니다. 서버에 입력 정책을 정한 경우만 예외입니다(아래 「서버의 입력 정책」). 접근성 단계(`press`, `setValue`, `insertText`, `focus`, `perform`, `menu`)로 되는 조작에는 합성 입력을 쓰지 않습니다.
 
 | 지정 | 동작 |
 | --- | --- |
@@ -344,6 +483,28 @@ macOS와 X11에서 입력 감시를 만들 수 없으면(권한이나 XInput2 �
   ]
 }
 ```
+
+**서버의 입력 정책**
+
+서버를 띄우는 환경의 변수로 이 서버가 보내는 입력의 범위를 정합니다. 계획으로는 바꿀 수 없으므로, 바꾸려면 MCP 클라이언트 설정에서 환경 변수를 고치고 서버를 다시 시작합니다. `A11Y_AUTOPILOT_TAKEOVER`의 값은 다음과 같습니다.
+
+| 값 | 동작 |
+| --- | --- |
+| 지정하지 않음 | 단계마다 `background`나 `takeover`를 적어야 합니다. 모르는 값도 이와 같습니다. |
+| `refuse` | 점유하지 않습니다. 방식을 생략한 단계는 `background`로 보내고, 점유가 필요하면 `takeover_refused`로 실패합니다. `background`만 지정한 입력을 전달할 수 없을 때도 이 사유입니다. `activate`, `bringHere`, `gesture`, `desktop_gesture`, `desktop_control`의 `acquire`, `desktop_open`의 `activate: true`도 거절합니다. |
+| `fallback` | 방식을 생략한 단계는 `background`를 먼저 시도하고, 아무것도 보내지 않고 거절된 경우에만 점유합니다. 방식을 적은 단계는 적은 대로 보냅니다. |
+| `foreground` | 대상 창에 이미 포커스가 있으면 점유하고, 다른 창이면 `fallback`처럼 `background`를 먼저 시도합니다. 단계에 적은 방식보다 우선합니다. |
+| `always` | 항상 점유합니다. 단계에 `background: true`만 적었어도 점유합니다. |
+
+화면(`display`)을 대상으로 하는 계획은 `fallback`, `foreground`, `always`에서 점유로 보냅니다.
+
+`A11Y_AUTOPILOT_ALLOW_SECURE_INPUT=1`을 주면 비밀번호 필드에 글자를 넣을 수 있습니다. 기본으로는 거절합니다.
+
+- `target`으로 비밀번호 필드를 직접 지정한 `type`, `key`, 문자열 `setValue`, `insertText`만 허용합니다. 필드의 값을 읽거나 `expect`로 비교하는 것과 `paste`는 계속 거절합니다.
+- 입력한 결과는 플랫폼이 글자 수를 알려 줄 때 길이로만 확인하고, 확인하지 못하면 `warnings`에 적습니다. `type`의 글자에 줄바꿈이나 탭이 있으면 `invalid_step`입니다.
+- macOS에서는 보안 입력이 켜져 있어도 합성 입력을 보냅니다. 이때는 사용자의 Esc 두 번을 볼 수 없으므로 `warnings`에 그 사실을 적습니다.
+- Linux의 `background` `key`와 `type`은 비밀번호 필드를 다루지 못하므로 `takeover`를 씁니다.
+- 비밀번호 관리자와 시스템 보안 창은 이 설정과 관계없이 거절합니다.
 
 **스크린샷 좌표(`at`)**
 
@@ -369,19 +530,39 @@ macOS의 비공개 프레임워크(SkyLight)로 대상 앱의 창에 이벤트�
 
 **background 입력(Linux)**
 
-X11과 Wayland에서 입력을 같은 뜻의 접근성(AT-SPI) 동작으로 바꿔 보냅니다. 앞에 있는 창, 키보드 포커스, 포인터, 클립보드를 바꾸지 않습니다. 다음 입력을 처리합니다.
+X11과 Wayland에서 입력을 같은 뜻의 접근성(AT-SPI) 동작으로 바꿔 보냅니다. 앞에 있는 창, 키보드 포커스, 포인터를 바꾸지 않습니다. 다음 입력을 처리합니다.
 
 - 단추, 체크박스, 라디오 단추, 토글, 링크를 왼쪽 단추로 한 번 누르는 `click`
 - 편집 필드에 넣는 `type`(줄바꿈과 탭 같은 제어 문자 제외)과 편집 키 `backspace`, `forwarddelete`. 한 줄 필드에서는 `home`, `end`, `ctrl+a`도 됩니다.
 - 메뉴 항목에 연결된 단축키(GTK 3 앱 제외)
 - GTK 스크롤 영역에서 가로와 세로 중 한 방향으로만 하는 `scroll`
 
-그 밖의 입력은 안전하게 전달할 방법이 없으므로 아무것도 보내지 않고 `background_unavailable`로 거절합니다. `move`와 `drag`, 오른쪽 클릭, 수정 키·`holdMs`·여러 번 클릭, 메뉴를 여는 컨트롤, 접근성 요소가 없는 창, 최소화한 창이 여기에 해당합니다. 오류는 `takeover: true`를 쓰거나 `desktop_open`의 `private: true`로 앱을 열라고 안내합니다. KWin과 Umbriel이 아닌 Wayland 컴포지터에서는 창의 위치를 알 수 없으므로 `click`과 `scroll`도 거절합니다.
+Wayland에서는 그 밖의 입력을 안전하게 전달할 방법이 없으므로 아무것도 보내지 않고 `background_unavailable`로 거절합니다. `move`와 `drag`, 오른쪽 클릭, 수정 키·`holdMs`·`keys`·여러 번 클릭, 접근성 요소가 없는 창이 여기에 해당합니다. GNOME처럼 창의 위치를 알 수 없는 컴포지터에서는 `click`과 `scroll`도 거절합니다.
+
+X11에서는 접근성 동작으로 바꿀 수 없는 입력을 별도의 가상 포인터와 키보드(XInput2 마스터 장치)로 대상 창에 보냅니다. 사용자의 포인터와 키보드 포커스는 그대로이며, 직접 그린 화면도 누를 수 있습니다. 보낼 수 있는 입력은 앱의 툴킷에 따라 다릅니다.
+
+| 툴킷 | 접근성 동작 외에 보내는 입력 |
+| --- | --- |
+| GTK 3, GTK 4 | 클릭(1~3번, 모든 단추, 수정 키, `holdMs`), `move`, `drag`, `scroll`, `key`(`holdMs`와 `keys` 포함), 한글을 포함한 `type` |
+| Electron | 수정 키 없는 왼쪽 클릭 한 번, 왼쪽 단추 `drag`, 세로 `scroll`, 수정 키 없이 입력하는 ASCII 글자와 키 |
+| Chromium | 수정 키 없이 입력하는 ASCII 글자와 키 |
+| Qt, Tk, xterm, 툴킷을 확인하지 못한 앱 | 없음 |
+
+- 창 관리자는 Openbox에서 확인했습니다. KWin의 X11 세션과 확인하지 않은 창 관리자에서는 접근성 동작만 됩니다.
+- 다른 앱이 앞에 있을 때만 보냅니다. 입력할 자리를 다른 창이 덮고 있거나 입력을 받을 창을 확인할 수 없어도 거절합니다.
+- 별도 장치로 보내는 키와 글자는 대상 창에서 지금 포커스가 있는 곳으로 갑니다. `target`으로 요소를 지정한 `key`와 `type`은 접근성 동작으로만 처리하므로, 직접 그린 화면에는 먼저 `click`으로 포커스를 준 뒤 `target` 없이 보냅니다.
+- 창에 비밀번호 필드가 있는데 포커스가 일반 요소에 있는지 확인할 수 없거나, 창의 접근성 정보를 읽을 수 없으면 키와 글자를 보내지 않습니다.
+- 입력을 보낸 뒤 앞에 있는 창이나 포커스가 바뀌면 멈추고 원래대로 되돌린 뒤 `input_failed`로 실패합니다. 일부가 전달되었을 수 있으므로 같은 입력을 다시 보내기 전에 결과를 확인합니다.
+- 성공은 입력을 보냈다는 뜻입니다. 다른 프로그램이 X 서버의 입력을 가로채고 있으면 앱이 받지 못했을 수 있으므로 `expect`나 스크린샷으로 확인합니다.
+- 가상 장치는 처음 쓸 때 만들고, X 서버가 끝날 때까지 남겨 두고 다시 씁니다.
+
+`menu`를 지정한 클릭, 메뉴나 팝업을 여는 것으로 확인된 컨트롤, 비밀번호 필드, Esc, F10, `meta` 조합, `alt+tab`과 `alt`+기능 키, 최소화한 창은 X11과 Wayland 모두에서 거절합니다. `background_unavailable` 오류는 `takeover: true`를 쓰거나 `desktop_open`의 `private: true`로 앱을 열라고 안내합니다.
 
 **점유의 시작과 종료**
 
-- 점유는 run에서 점유가 필요한 첫 단계에서 시작하고, run 하나에 한 번만 시작합니다. 시작할 때 모든 화면 위쪽에 배너를 띄우고, 앞에 있던 앱과 포인터 위치를 기록하고, 대상 앱을 앞으로 가져옵니다. 대상 창은 키를 받고 첫 클릭에 반응하는 창(키 창)이 되어야 합니다. 사용자의 입력이 멈추기를 기다리지 않고 바로 시작합니다.
-- run이 끝나거나 실패하거나 중단되면 배너를 닫고, 앞에 있던 앱과 포인터 위치를 되돌립니다. 입력 잠금은 이 복원이 끝난 뒤에 풉니다. 사용자가 그 사이에 스스로 앱을 바꾸었거나 포인터를 움직였으면 그것은 되돌리지 않습니다. `activate` 단계를 실행한 run은 대상 창을 앞에 둡니다. Umbriel에서는 커서 캡처 프로토콜로 포인터의 위치를 읽어 되돌리며, 위치를 읽지 못하면 되돌리지 않습니다. 되돌리지 못한 것은 결과의 `warnings`에 적습니다.
+- 점유는 run에서 점유가 필요한 첫 단계에서 시작하고, run 하나에 한 번만 시작합니다. 시작할 때 모든 화면 위쪽에 배너를 띄우고, 앞에 있던 앱과 포인터 위치를 기록하고, 대상 앱을 앞으로 가져옵니다. 대상 창은 키를 받고 첫 클릭에 반응하는 창(키 창)이 되어야 합니다. 기본으로는 사용자의 입력이 멈추기를 기다리지 않고 바로 시작합니다.
+- `waitForIdleMs`를 주면 사용자의 입력이 그 시간 동안 없었는지 확인한 뒤 시작합니다. 기다리는 동안에는 입력 잠금을 놓아 다른 서버가 쓸 수 있게 하고, 끝나면 잠금을 다시 얻고 대상 창을 다시 확인합니다. `idleTimeoutMs` 안에 조건이 맞지 않으면 `user_active`로 실패합니다. macOS와 X11은 눌린 키와 단추가 없는지도 확인합니다. Wayland는 컴포지터의 `ext_idle_notifier_v1`로 확인하며, 눌린 키와 단추는 확인하지 못했다고 `warnings`에 적습니다. 점유하지 않는 단계는 기다리지 않습니다.
+- run이 끝나거나 실패하거나 중단되면 배너를 닫고, 앞에 있던 앱과 포인터 위치를 되돌립니다. 입력 잠금은 이 복원이 끝난 뒤에 풉니다. 사용자가 그 사이에 스스로 앱을 바꾸었거나 포인터를 움직였으면 그것은 되돌리지 않습니다. `activate` 단계를 실행한 run은 대상 창을 앞에 둡니다. Umbriel과 sway에서는 커서 캡처 프로토콜로 포인터의 위치를 읽어 되돌리며, 위치를 읽지 못하면 되돌리지 않습니다. 되돌리지 못한 것은 결과의 `warnings`에 적습니다. GNOME에서는 포인터와 앞에 있던 창을 되돌리지 못합니다.
 - 점유를 시작하지 못하면(배너를 띄울 수 없음, 앱을 앞으로 가져올 수 없음, 대상 창이 키 창이 되지 않음, 보안 입력이 켜져 있음) 입력을 보내지 않고 그 단계가 실패합니다. 같은 run의 뒤쪽 점유 단계는 다시 시도하지 않고 같은 사유로 바로 실패합니다.
 
 **배너**
@@ -390,12 +571,13 @@ X11과 Wayland에서 입력을 같은 뜻의 접근성(AT-SPI) 동작으로 바�
 
 - macOS: 활성화되지 않는 accessory 앱의 NSPanel입니다. 모든 Space와 전체 화면 위에 있고, 메뉴 막대와 노치 아래에 놓입니다.
 - Linux X11과 Wayland: X11은 화면(RandR 모니터)마다 override-redirect 창을, Wayland는 화면마다 layer-shell overlay를 띄우고 입력 영역을 비워 클릭이 통과하게 합니다. 글자는 시스템 글꼴에서 한글이 있는 것을 찾아(fontconfig, 없으면 글꼴 디렉터리) 직접 그립니다. 그런 글꼴이 없으면 영문 문구를, 글꼴이 하나도 없으면 글자 없이 띠만 보입니다. X11 창 이름은 `a11y-autopilot takeover banner`입니다.
+- GNOME: layer-shell이 없어 배너를 띄우지 못합니다. GNOME 포털의 화면 공유 표시가 켜져 있는 것을 확인했을 때만 그 표시를 배너 대신 쓰고, `warnings`에 적습니다.
 
 **중단**
 
-점유 중에도 다른 단계와 같은 수단으로 멈춥니다. 클라이언트의 취소는 모든 환경에서 쓸 수 있고, Esc 두 번(`user_abort`)은 macOS와 Linux X11에서 쓸 수 있습니다. 사용자의 키 입력·클릭(`user_intervened`)은 macOS와 X11에서, 그리고 아래 조건이 맞는 KWin과 Umbriel에서 감지합니다. 서버가 보내는 합성 이벤트는 이 감지에 걸리지 않습니다. macOS는 보내는 모든 이벤트의 소스 사용자 데이터에 표식을 넣고, 입력 감시 탭이 표식이 있는 이벤트(그리고 이 프로세스가 보낸 이벤트)를 세지 않습니다. 합성 `key escape`를 두 번 보내도 run이 멈추지 않는 것을 실제 검증으로 확인했습니다. X11은 XInput2로 입력을 감시하고 서버가 직접 보낸 이벤트를 골라 뺍니다. `type`은 16글자마다 중단 여부를 확인하므로 긴 글자도 중간에 멈춥니다.
+점유 중에도 다른 단계와 같은 수단으로 멈춥니다. 클라이언트의 취소는 모든 환경에서 쓸 수 있고, Esc 두 번(`user_abort`)은 macOS와 Linux X11에서 쓸 수 있습니다. 사용자의 키 입력·클릭(`user_intervened`)은 macOS와 X11에서, 그리고 아래 조건이 맞는 Wayland에서 감지합니다. 서버가 보내는 합성 이벤트는 이 감지에 걸리지 않습니다. macOS는 보내는 모든 이벤트의 소스 사용자 데이터에 표식을 넣고, 입력 감시 탭이 표식이 있는 이벤트(그리고 이 프로세스가 보낸 이벤트)를 세지 않습니다. 합성 `key escape`를 두 번 보내도 run이 멈추지 않는 것을 실제 검증으로 확인했습니다. X11은 XInput2로 입력을 감시하고 서버가 직접 보낸 이벤트를 골라 뺍니다. `type`은 16글자마다 중단 여부를 확인하므로 긴 글자도 중간에 멈춥니다.
 
-KWin과 Umbriel에서는 점유 중에, 서버가 입력을 보내지 않는 사이에 들어온 사용자의 입력만 감지합니다. 포인터를 움직인 것은 위치로 알아내고, 키 입력과 제자리 클릭은 컴포지터의 `ext_idle_notifier_v1` 프로토콜로 알아냅니다. KWin에서는 libei 1.6과 RemoteDesktop 포털 버전 2 이상도 있어야 합니다. 감지하면 `user_intervened`로 멈추고, 입력을 보내기 직전의 검사에서 발견하면 `focus_lost`로 실패합니다. fcitx5 같은 입력기는 받은 키를 늦게 다시 보내므로, 입력기가 켜져 있으면 키를 보낸 뒤 최대 150 ms 동안은 키 입력과 제자리 클릭을 감지하지 않습니다. 긴 `type`에서는 이 구간이 대부분을 차지합니다. fcitx5를 켠 Umbriel에서 1,000자를 입력하는 도중 임의의 순간에 키나 제자리 클릭을 한 번 넣은 시험 12회에서는 한 번도 감지하지 못했습니다. 입력기가 없는 Umbriel과 KWin에서는 24회 모두 감지했습니다. 입력기를 켠 채로 `type`을 멈추려면 포인터를 움직이세요. 이 동안에도 포인터의 움직임은 감지합니다. 다시 보낸 키가 원래 창으로 가지 않도록, 점유를 끝내거나 다른 창으로 바꾸기 전에도 이 시간이 지나기를 기다립니다. 다른 창이 앞으로 나온 경우에도 `focus_lost`입니다. 감지를 쓸 수 있는지는 `desktop_info`의 `capabilities.userInputWatch`에 나옵니다.
+Wayland에서는 점유 중에, 서버가 입력을 보내지 않는 사이에 들어온 사용자의 입력만 감지합니다. 포인터를 움직인 것은 위치로 알아내고, 키 입력과 제자리 클릭은 컴포지터의 `ext_idle_notifier_v1` 프로토콜로 알아냅니다. RemoteDesktop 포털로 입력하는 KWin과 GNOME에서는 libei 1.6과 포털 버전 2 이상도 있어야 합니다. GNOME에서는 포인터의 위치를 읽을 수 없습니다. 감지하면 `user_intervened`로 멈추고, 입력을 보내기 직전의 검사에서 발견하면 `focus_lost`로 실패합니다. fcitx5 같은 입력기는 받은 키를 늦게 다시 보내므로, 입력기가 켜져 있으면 키를 보낸 뒤 최대 150 ms 동안은 키 입력과 제자리 클릭을 감지하지 않습니다. 긴 `type`에서는 이 구간이 대부분을 차지합니다. fcitx5를 켠 Umbriel에서 1,000자를 입력하는 도중 임의의 순간에 키나 제자리 클릭을 한 번 넣은 시험 12회에서는 한 번도 감지하지 못했습니다. 입력기가 없는 Umbriel과 KWin에서는 24회 모두 감지했습니다. 입력기를 켠 채로 `type`을 멈추려면 포인터를 움직이세요. 이 동안에도 포인터의 움직임은 감지합니다. 다시 보낸 키가 원래 창으로 가지 않도록, 점유를 끝내거나 다른 창으로 바꾸기 전에도 이 시간이 지나기를 기다립니다. 다른 창이 앞으로 나온 경우에도 `focus_lost`입니다. 감지를 쓸 수 있는지는 `desktop_info`의 `capabilities.userInputWatch`에 나옵니다.
 
 **입력을 보내기 전에 하는 검사**
 
@@ -406,14 +588,16 @@ KWin과 Umbriel에서는 점유 중에, 서버가 입력을 보내지 않는 사
 | `banner_failed` | 배너를 띄우지 못했거나 점유 도중 배너가 사라졌습니다. |
 | `activation_failed` | 대상 앱(창)을 앞으로 가져오지 못했거나 대상 창이 키 창이 되지 않았습니다. 키 창이 아니면 첫 클릭은 창을 활성화하는 데만 쓰이고 키는 다른 창으로 가므로 아무것도 보내지 않습니다. |
 | `secure_input` | macOS 보안 입력(Secure Event Input)이 켜져 있습니다. 누군가 비밀번호를 입력 중이거나 앱의 Secure Keyboard Entry가 켜진 상태입니다. 이 동안에는 사용자의 Esc 두 번을 볼 수 없으므로 클릭도 보내지 않습니다. Wayland에서는 창의 요소가 너무 많아 비밀번호 필드에 포커스가 있는지 확인하지 못한 경우이며, 키보드 입력만 거절합니다. |
-| `focus_lost` | 대상 앱 말고 다른 앱(창)이 맨 앞이거나, KWin과 Umbriel에서 포인터가 서버가 옮긴 자리를 벗어났습니다. 키와 클릭이 엉뚱한 곳으로 가지 않게 합니다. |
+| `focus_lost` | 대상 앱 말고 다른 앱(창)이 맨 앞이거나, KWin, Umbriel, sway에서 포인터가 서버가 옮긴 자리를 벗어났습니다. sway에서 패널 같은 레이어 표면이 키보드 포커스를 가진 경우와, `waitForIdleMs`를 기다리는 동안 포커스가 바뀐 경우도 해당합니다. 키와 클릭이 엉뚱한 곳으로 가지 않게 합니다. |
 | `secure_field` | 키보드 포커스가 비밀번호 필드에 있습니다(`key`, `type`). 비밀번호 필드를 클릭하는 것은 막지 않지만, 그 뒤의 `key`·`type`은 이 사유로 거절합니다(macOS는 포커스가 가는 순간 보안 입력이 켜지므로 `secure_input`일 수 있습니다). 앞 단계가 포커스를 옮겼을 수 있는데 지금 포커스가 일반 요소인지 확인하지 못한 경우에도 이 사유로 거절합니다. |
 | `obstructed` | 입력할 자리에 비밀번호 관리자나 시스템 보안 창이 있습니다. |
-| `occluded` | 클릭, 이동, 스크롤, 드래그를 시작할 자리를 다른 창이 덮고 있거나, 대상 창이 그 자리에 없습니다. 투명하거나 클릭을 통과시키는 창은 덮은 것으로 보지 않습니다. Umbriel은 창이 겹친 순서를 알려 주지 않으므로 대상 창이 위에 있는지 확인할 수 없는 경우도 해당합니다. |
+| `occluded` | 클릭, 이동, 스크롤, 드래그를 시작할 자리를 다른 창이 덮고 있거나, 대상 창이 그 자리에 없습니다. 투명하거나 클릭을 통과시키는 창은 덮은 것으로 보지 않습니다. Umbriel과 sway는 창이 겹친 순서를 알려 주지 않으므로 대상 창이 위에 있는지 확인할 수 없는 경우도 해당합니다. |
 | `offscreen` | 대상 요소에 화면 위의 영역이 없거나(숨김, 크기 0), 입력할 지점이 어느 화면에도 없습니다. Linux의 점유 `click`에서는 화면에 보이는 요소 안에서 누를 수 있는 지점을 찾지 못한 경우도 해당합니다. |
 | `input_failed` | 플랫폼 호출이 실패했거나 그 환경에서 입력할 수 없는 글자입니다. 입력이 일부 전달된 뒤 끊긴 경우도 이 사유이므로, 다시 실행하기 전에 창의 상태를 확인합니다. |
 
 대상 앱이 금지 앱이면 점유 단계가 있는 계획도 `forbidden_app`으로 거절합니다.
+
+컴포지터가 알려 주지 않는 것은 확인할 수 없습니다. sway에서 레이어 표면이 포인터 자리를 덮고 있는지, GNOME에서 포인터 아래에 어떤 창과 필드가 있는지는 확인하지 못하며 `warnings`에 적습니다. GNOME에서는 AT-SPI로 활성 창을 찾아 금지 앱이면 포인터 입력도 거절합니다. 활성 창을 하나로 찾지 못하면 포인터는 보내고 경고를 적지만, 키와 글자는 보내지 않습니다.
 
 **클릭 위치**
 
@@ -432,9 +616,48 @@ KWin과 Umbriel에서는 점유 중에, 서버가 입력을 보내지 않는 사
 
 macOS는 글자마다 유니코드 문자열을 실은 키 이벤트를 보내므로(`CGEventKeyboardSetUnicodeString`) 배열과 상관없이 한글도 들어갑니다. 입력 소스가 한글 같은 IME이면 IME가 끼어들 수 있으므로, 점유 전에 영문 입력 소스로 둡니다. Linux X11은 배열에 있는 글자는 그 키로, 없는 글자는 쓰지 않는 키 코드를 잠깐 빌려(키보드 매핑을 바꿨다가 되돌림, xdotool과 같은 방식) 입력합니다. Umbriel에서도 한글과 이모지를 입력할 수 있습니다. `\n`은 Return 키, `\t`는 Tab 키로 보냅니다.
 
+sway에서도 가상 키보드로 한글을 입력할 수 있습니다. GNOME은 글자 장치를 제공하지 않으므로, 현재 키보드 배열로 모두 입력할 수 있는 글자만 받습니다. 한글처럼 입력할 수 없는 글자가 하나라도 있으면 아무것도 입력하지 않고 `input_failed`로 거절합니다.
+
 KDE Wayland에서는 KWin의 입력 인터페이스(EIS)가 제공하는 글자 장치로 한글과 이모지까지 보냅니다. libei 1.6이 필요합니다. KWin이나 libei가 글자 장치를 제공하지 않으면 ASCII 글자도 보내지 않고 `input_failed`로 거절합니다. XWayland 창에는 KWin이 직접 띄운 rootless XWayland임을 확인했을 때만 XTEST로 입력하고, 확인하지 못했거나 XWayland가 XTEST를 포털로 넘기도록 실행되었으면 `input_failed`로 거절합니다. 거절되면 `insertText`나 `setValue`를 쓰고, 접근성 요소가 없는 앱이면 `desktop_clipboard`로 글자를 쓴 뒤 `ctrl+v`(터미널은 `ctrl+shift+v`)로 붙여 넣습니다.
 
-### `desktop_screenshot {window | app | display, region?, maxWidth?, maxHeight?}`
+### `desktop_gesture {action, window | app, gesture?, steps?, screenshot?, idleMs?, showCursor?}`
+
+키와 단추를 누른 상태를 여러 호출에 걸쳐 유지합니다. 끄는 도중의 화면을 보고 다음에 어디로 옮길지 정할 때 씁니다. 동작을 미리 정할 수 있으면 `desktop_run`의 `gesture` 단계로 한 번에 실행합니다.
+
+1. `start`로 시작합니다. `window`나 `app`으로 창을 정하고, `steps`와 `screenshot: true` 중 하나 이상을 줍니다. 결과의 `gesture`가 이후 호출에 쓸 id입니다.
+2. `advance`에 그 id와 `steps`나 `screenshot: true`를 주어 이어 갑니다. 필요한 만큼 되풀이합니다.
+3. `finish`로 끝냅니다. 누르고 있던 키와 단추를 떼고, 앞에 있던 앱과 포인터를 되돌립니다.
+
+```json
+{"action": "start", "window": "w1", "steps": [{"op": "down", "at": {"x": 200, "y": 180, "frame": "f3"}}, {"op": "move", "dx": 60, "dy": 0, "durationMs": 200}], "screenshot": true}
+```
+
+```json
+{"action": "advance", "gesture": "g1", "steps": [{"op": "move", "at": {"x": 420, "y": 260}, "durationMs": 200}, {"op": "up"}]}
+```
+
+```json
+{"action": "finish", "gesture": "g1"}
+```
+
+결과는 `{"gesture": "g1", "active": true}`이고, 찍은 이미지가 있으면 `screenshots`와 이미지가 함께 나옵니다. `steps`의 형식과 쓸 수 있는 환경은 `desktop_run`의 `gesture` 단계와 같습니다. 배너를 띄우고 실제 입력을 보내는 점유이므로 위 「합성 입력」의 검사도 똑같이 적용됩니다. `takeover`는 생략해도 되며 `false`는 받지 않습니다.
+
+- 마지막 호출이 끝난 뒤 `idleMs`(기본값 10000, 60000까지)가 지나거나, 시작한 뒤 120초가 지나면 스스로 끝납니다. 사용자의 입력, 창의 이동·크기 변경·닫힘, 포커스 이동으로도 끝납니다.
+- 끝난 id를 쓰면 `gesture_ended`이며 `reason`(`idle_timeout`, `duration_elapsed`, `user_intervened`, `focus_lost` 등)에 이유가 있습니다. 모르는 id는 `unknown_gesture`입니다. 키나 단추를 떼거나 되돌리는 데 문제가 있었으면 `warnings`에 적습니다.
+- 유지하는 동안 입력을 보내는 다른 호출은 `gesture_active`로 거절합니다. 접근성 조회와 스크린샷은 계속 쓸 수 있습니다.
+- 유지하는 동안 입력 잠금을 쥐고 있으므로 다른 서버의 입력은 `input_busy`가 됩니다. 작업이 끝나면 바로 `finish`를 부릅니다.
+
+### `desktop_control {action, reason?, durationMs?}`
+
+입력 잠금과 배너를 여러 호출에 걸쳐 유지합니다. 점유하는 `desktop_run`을 이어서 여러 번 부를 때, 그 사이에 다른 서버가 끼어들거나 배너가 깜박이지 않게 합니다. 한 번의 호출로 끝나는 작업에는 필요하지 않습니다.
+
+- `{"action": "acquire", "reason": "양식 입력", "durationMs": 120000}`으로 시작합니다. `durationMs`의 기본값은 60000이고 600000까지 쓸 수 있습니다. 결과는 `{"active": true, "reason", "remainingMs"}`입니다.
+- 같은 연결에서 부르는 `desktop_run`과 `desktop_gesture`가 이 잠금과 배너를 그대로 씁니다. 배너만 유지할 뿐 입력을 대신 허용하지는 않으므로 단계마다 `takeover: true`는 그대로 필요합니다.
+- `{"action": "state"}`는 남은 시간과 이유를, 제어 중이 아니면 `{"active": false}`를 돌려줍니다. `{"action": "release"}`로 끝냅니다. 시간이 다 되거나 연결이 끝나도 풀립니다.
+- macOS와 X11에서는 사용자가 Esc를 두 번 누르면 끝납니다. Wayland에서는 사용자의 입력을 감지할 수 있을 때만 시작할 수 있고, 사용자가 키보드나 포인터를 쓰면 바로 끝납니다. 배너를 띄울 수 없는 GNOME에서는 쓸 수 없습니다.
+- 이미 제어 중이면 `control_active`, 제스처를 유지하는 중이면 `gesture_active`, 다른 서버가 잠금을 쥐고 있으면 `input_busy`입니다.
+
+### `desktop_screenshot {window | app | display, region?, maxWidth?, maxHeight?, saveTo?, image?}`
 
 창이나 화면의 PNG 이미지를 돌려줍니다. 이미지와 함께 `at` 좌표에 쓸 frame 줄이 나옵니다.
 
@@ -444,15 +667,20 @@ frame f3 · 1280x800 px · window w1 "제목"
 
 | 인자 | 설명 |
 | --- | --- |
-| `display` | 화면 전체를 찍습니다. `desktop_info`가 돌려준 화면 id 또는 `active`입니다. |
-| `region` | `{"x", "y", "width", "height", "frame"?}`입니다. 앞서 받은 이미지의 픽셀 좌표로 영역을 정하면 그 부분만 새로 찍습니다. 작은 글자를 크게 볼 때 씁니다. 이 이미지에도 frame id가 있지만 `frame`을 생략했을 때 쓰는 기본 frame은 바뀌지 않습니다. |
+| `display` | 화면 전체를 찍습니다. `desktop_info`가 돌려준 화면 id, `active`, `all` 중 하나입니다. `all`은 화면마다 찍어 실제 배치대로 한 장에 합치며, 화면이 없는 빈 곳은 투명합니다. 화면마다 배율이 달라도 이 이미지의 좌표를 `desktop_run {"display": "all"}`의 `at`에 그대로 쓸 수 있습니다. |
+| `region` | `{"x", "y", "width", "height", "frame"?}`입니다. 앞서 받은 이미지의 픽셀 좌표로 영역을 정하면 그 부분만 새로 찍습니다. 작은 글자를 크게 볼 때 씁니다. 이 이미지에도 frame id가 있지만 `frame`을 생략했을 때 쓰는 기본 frame은 바뀌지 않습니다. 다른 화면을 찍은 frame을 쓰면 `wrong_display`입니다. |
 | `maxWidth`, `maxHeight` | 이미지의 최대 크기입니다. 더 크면 비율을 유지하며 줄입니다. 기본값은 1280과 896이고, 3840과 2400까지 쓸 수 있습니다. |
+| `saveTo` | 이미지를 저장할 새 `.png` 파일의 절대 경로입니다. 이미 있는 파일이나 심볼릭 링크이면 `file_exists`, 쓰지 못하면 `output_error`입니다. |
+| `image` | `false`이면 이미지를 돌려주지 않습니다. 파일로만 저장하거나, 좌표의 기준이 될 frame만 새로 만들 때 씁니다. 기본값은 `true`입니다. |
+
+`saveTo`나 `image: false`를 주면 결과에 `{"frame", "width", "height", "target", "note", "path"}` 객체가 함께 나옵니다. `path`는 저장한 파일의 경로이고 저장하지 않았으면 `null`입니다. `note`는 안내문이며 없으면 `null`입니다.
 
 - macOS는 창이 뒤에 있어도 그 창만(붙은 시트 포함) 찍습니다. `region`을 주었거나 창이 최대 크기보다 작으면 화면의 실제 해상도로, 그 밖에는 1배율(포인트당 픽셀 1개)로 찍습니다. 최소화한 창은 찍지 못합니다. 숨겼거나 다른 Space에 있는 창은 마지막으로 보인 모습을 돌려주고 안내문을 붙입니다.
 - Linux X11은 포털을 거치지 않고 X 서버에서 직접 읽습니다. 다른 창에 가려진 창도 찍습니다. Composite 확장을 쓸 수 없으면 화면에서 잘라 내며, 이때 다른 창이 그 자리를 덮고 있으면 이미지 대신 오류를 돌려줍니다. 화면에 보이지 않는 창은 찍지 못합니다.
 - KDE Wayland는 KWin의 화면 캡처 기능으로 그 창만 찍습니다. `a11y-autopilot install`이 만드는 데스크톱 항목이 필요합니다. 실패하면 스크린샷 포털로 데스크톱 전체를 찍어 대상 자리를 잘라 내며, 이때는 위에 겹친 창도 보입니다. 화면마다 배율이 다르면 이 이미지는 `at`에 쓸 수 없습니다.
 - Umbriel은 컴포지터의 캡처 프로토콜로 그 창만 찍습니다. `install`은 필요하지 않습니다. 창의 그림자 때문에 이미지 크기가 창과 맞지 않으면 그 이미지는 `at`에 쓸 수 없습니다.
-- 그 밖의 Wayland 컴포지터에서는 포털로 전체 화면을 찍어 돌려주며, 그 이미지는 `at`과 `region`에 쓸 수 없습니다.
+- 그 밖의 Wayland 컴포지터에서 화면(`display`)은 `ext-image-copy-capture`, `wlr-screencopy`, ScreenCast 포털 순서로 쓸 수 있는 것으로 찍으며, 이미지를 좌표로 쓸 수 있습니다. 포털로 찍으려면 `gst-launch-1.0`과 GStreamer의 PipeWire·PNG 플러그인이 필요합니다. GNOME이 이 경우입니다.
+- sway의 창 이미지는 화면 이미지에서 창 자리를 잘라 낸 것이므로 위에 겹친 창도 보입니다. 창이 화면 하나 안에 완전히 들어 있지 않으면 오류를 돌려줍니다. GNOME에서 창을 찍으면 스크린샷 포털의 전체 화면 이미지를 돌려주며, 이 이미지는 `at`과 `region`에 쓸 수 없습니다.
 - 스크린샷 포털이 거절하면 이유를 담은 오류를 돌려주고, 15초 안에 응답하지 않으면 요청을 취소하고 오류를 돌려줍니다. 응답하지 않는 포털에서는 요청 취소를 기다리는 시간까지 합쳐 약 17초가 걸립니다. 확인 창이 원인일 수 있는 상태(앱 ID가 등록되지 않았거나 저장된 권한이 없는 상태)이면 그 오류에 `install`을 안내하는 문장이 붙습니다.
 
 ### `desktop_record {kind, window | app | display, count?, fps?, durationMs?, maxWidth?, maxHeight?, saveTo?}`
@@ -472,19 +700,62 @@ frame f3 · 1280x800 px · window w1 "제목"
 - `audio`는 시스템 재생음만 48 kHz 스테레오 16비트로 저장하고 마이크는 열지 않습니다. 결과는 `path`, `durationMs`, `bytes`, `peak`, `sampleRate`, `channels`입니다. 서버를 띄우는 환경에 `A11Y_AUTOPILOT_ALLOW_AUDIO=1`이 있어야 합니다(아래 「필요한 권한」). 취소하면 파일을 남기지 않습니다.
 - 이미 있는 파일은 덮어쓰지 않고 `file_exists`로, 파일을 쓰지 못하면 `output_error`로 실패합니다.
 
-### `desktop_annotate {window | app, marks?, frame?, durationMs?, render?, clear?}`
+### `desktop_annotate {window | app | display, op?, marks?, ids?, at?, dx?, dy?, frame?, durationMs?, animate?, render?, clear?}`
 
-창 위에 상자, 화살표, 글자 같은 표시를 겹쳐 보여 줍니다. 클릭은 표시를 통과하고, 표시는 포커스를 가져가지 않으며 서버가 찍는 이미지에도 나오지 않습니다.
+창이나 화면 위에 상자, 화살표, 글자 같은 표시를 겹쳐 보여 줍니다. 클릭은 표시를 통과하고, 표시는 포커스를 가져가지 않으며 서버가 찍는 이미지에도 나오지 않습니다. 다른 캡처 프로그램에는 보일 수 있습니다.
 
-| 인자 | 설명 |
+`op` 없이 `marks`를 주면 그 대상의 표시를 모두 새 표시로 바꿉니다. 표시마다 id가 붙으므로 일부만 고칠 수도 있습니다.
+
+```json
+{"window": "w1", "marks": [
+  {"kind": "rect", "target": "e18", "label": "여기를 누르세요"},
+  {"kind": "arrow", "points": [[120, 300], [260, 220]], "color": [255, 80, 0, 255]}
+], "frame": "f3", "animate": true}
+```
+
+```json
+{"window": "w1", "op": "move", "ids": [2], "dx": 40, "dy": 0}
+```
+
+| 호출 | 필드 | 동작 |
+| --- | --- | --- |
+| `op` 없음 | `marks`, `frame?`, `durationMs?`, `animate?` | 표시를 새로 그립니다. |
+| `"op": "add"` | 위와 같음 | 기존 표시 위에 더 그립니다. |
+| `"op": "remove"` | `ids`, `animate?` | 표시를 지웁니다. |
+| `"op": "move"`, `"op": "duplicate"` | `ids`, `dx`, `dy`, `frame?`, `animate?` | 표시를 옮기거나, 옮긴 자리에 복사본을 만듭니다. 복사본에는 새 id가 붙습니다. |
+| `"op": "pick"`, `"op": "erase"` | `at`, `frame?` (`erase`는 `animate?`도) | 그 점에 그려진 가장 위쪽 표시의 id를 돌려주거나, 그 표시를 지웁니다. |
+| `"op": "list"` | 없음 | 아래에서 위 순서로 표시의 id와 종류를 돌려줍니다. |
+| `"clear": true` | `animate?` | 그 대상의 표시를 모두 지웁니다. |
+| `"render": true` | `marks`, `frame?` | 화면에 표시하지 않고 표시만 그린 투명 PNG를 돌려줍니다. |
+
+- 창을 대상으로 하면 `marks`의 좌표는 `frame`의 픽셀입니다. `frame`을 생략하면 그 창의 마지막 전체 스크린샷을 씁니다. 위치 대신 `target`에 요소의 ref를 줄 수도 있습니다.
+- `display`에는 `desktop_info`의 화면 id만 쓸 수 있습니다. 좌표는 그 화면의 왼쪽 위에서 잰 논리 좌표이며, `frame`과 `target`은 쓸 수 없습니다.
+- `at`(`[x, y]`)과 `dx`, `dy`는 `frame`을 주면 그 스크린샷의 픽셀, 생략하면 대상의 왼쪽 위에서 잰 논리 좌표입니다.
+- `durationMs`는 표시를 보여 줄 시간입니다. 새로 그릴 때의 기본값은 60000이고 600000까지 쓸 수 있습니다.
+- `animate: true`이면 획이 그려지고 글자가 나타나고 표시가 옮겨지는 과정이 보입니다. 시스템의 동작 줄이기가 켜져 있으면 바로 적용합니다.
+
+표시의 종류(`kind`)와 위치는 다음과 같습니다.
+
+| `kind` | 위치 |
 | --- | --- |
-| `marks` | 표시 1~128개의 배열이며 `clear`가 없으면 반드시 지정합니다. `kind`에 따라 위치를 정합니다. `box`와 `fill`은 `x`, `y`, `width`, `height`, `line`·`polyline`·`freehand`·`arrow`는 `points`(`[x, y]` 2~2048개), `circle`은 `center`와 `radius`, `text`와 `label`은 `at`과 `text`입니다. 위치 대신 `target`에 요소의 ref를 줄 수 있습니다. `label`, `color`(`[R, G, B, A]`, 0~255), `strokeWidth`, `size`는 생략할 수 있습니다. |
-| `frame` | 좌표의 기준이 되는 스크린샷의 id입니다. 생략하면 그 창의 마지막 전체 스크린샷을 씁니다. |
-| `durationMs` | 표시를 보여 줄 시간입니다. 기본값은 60000이고 600000까지 쓸 수 있습니다. |
-| `render` | `true`이면 화면에 표시하지 않고 표시만 그린 투명 PNG를 돌려줍니다. |
-| `clear` | `true`이면 그 창의 표시를 지웁니다. `marks`, `frame`, `durationMs`, `render`와 함께 쓸 수 없습니다. |
+| `box`(외곽선), `fill`(채움), `rect`(옅은 채움과 외곽선) | `x`, `y`, `width`, `height` |
+| `line`, `polyline`, `freehand`, `arrow`, `marker`(반투명한 굵은 선) | `points`(`[x, y]` 2~2048개) |
+| `angle`(각도와 도수) | `points` 3개. 꼭짓점이 두 번째입니다. |
+| `circle` | `center`, `radius` |
+| `arc` | `center`, `radius`, `start`, `sweep`. 오른쪽에서 시계 방향으로 잰 각도이며, `sweep`은 0이 아닌 -360~360입니다. |
+| `text`, `label`, `platter`(글자 뒤에 판을 그림) | `at`, `text` |
 
-같은 창에 다시 부르면 이전 표시를 바꿉니다. 창이 움직이거나, 크기가 바뀌거나, 닫히거나, 최소화되면 표시도 사라집니다. 다른 창이 대상 창을 덮어도 표시는 그 위에 보입니다. 비밀번호 필드는 `secure_field`로 거절하고, 창의 위치를 알 수 없는 환경(KWin과 Umbriel이 아닌 Wayland 컴포지터)에서는 `overlay_unavailable`로 실패합니다.
+`label`, `color`(`[R, G, B, A]`, 0~255), `strokeWidth`(0~128), `size`(글자 크기, 4~256)는 생략할 수 있습니다. `angle`과 `arc`에는 `target`을 쓸 수 없습니다.
+
+결과는 대상(`window` 또는 `display`)과 `ids`를 담으며, `list`는 `marks`, `pick`은 `id`(없으면 `null`)를 돌려줍니다. 모르는 id가 하나라도 있으면 `unknown_mark`이고 아무것도 바꾸지 않습니다.
+
+대상 하나에 표시 16,384개, 점 262,144개까지 그릴 수 있고 요청 하나는 8 MiB까지입니다. 표시가 차지하는 면적을 겹친 것까지 모두 더해 33,554,432픽셀을 넘거나, 그리는 데 2초가 넘게 걸리면 적용하지 않습니다.
+
+창이 움직이거나, 크기가 바뀌거나, 닫히거나, 최소화되면 표시도 사라집니다. 다른 창이 대상 창을 덮어도 표시는 그 위에 보입니다. 비밀번호 필드는 `secure_field`로 거절합니다. 창의 위치를 알 수 없거나 layer-shell이 없는 Wayland 컴포지터(GNOME 등)에서는 `overlay_unavailable`로 실패합니다. sway에서는 주석을 확인하지 않았습니다. 합성기가 없는 X11에서는 반투명한 색이 불투명하게 보일 수 있습니다.
+
+**커서 표시**
+
+`desktop_run`과 `desktop_gesture`의 `showCursor`는 서버가 조작하는 위치를 별도의 커서로 보여 줍니다. 클릭할 때마다 물결이 퍼지고, 끌 때는 꼬리가 따라가며, 단추를 누르고 있는 동안 눌린 상태로 보입니다. 마지막 입력에서 약 1.5초가 지나면 사라집니다. 환경 변수 `A11Y_AUTOPILOT_CURSOR_STYLE=umbra`(또는 `dark`)로 어두운 모양을 고릅니다.
 
 ### 비공개 데스크톱(Linux)
 
@@ -492,6 +763,7 @@ frame f3 · 1280x800 px · window w1 "제목"
 
 - 서버마다 하나이며, 이후의 `private: true` 호출은 같은 데스크톱에 앱을 엽니다. 이 데스크톱의 창, 요소, frame의 id에는 `p1w2`, `p1e3`, `p1f4`처럼 앞에 번호가 붙고, `desktop_windows`의 행에는 `private: true`가 붙습니다. 창을 `app` 이름으로 고르면 사용자의 창이 우선이므로 창 id를 씁니다.
 - 창을 다루는 다른 도구에도 이 id를 그대로 씁니다. 한 호출에 두 데스크톱의 id를 섞으면 `invalid_arguments`입니다. `desktop_run`의 `background`와 `takeover`는 모두 가상 데스크톱 안의 실제 입력으로 보내므로 사용자의 포인터, 키보드, 클립보드를 건드리지 않습니다. `display`는 사용자의 화면만 가리키며, 오디오는 녹음할 수 없습니다.
+- `desktop_gesture`와 `desktop_control`은 사용자의 데스크톱에서만 됩니다. 비공개 데스크톱에서 누른 채 동작하려면 `desktop_run`의 `gesture` 단계를 씁니다.
 - KWin, Umbriel, Xvfb 순서로 쓸 수 있는 것을 찾아 띄웁니다. 공통으로 `dbus-daemon`이 필요하고, KWin에는 `pipewire`가, Xvfb에는 `openbox`와 `xauth`가 더 필요합니다. 어느 것도 띄우지 못하면 `private_session_unavailable`이며 메시지에 이유를 적습니다.
 - 앱은 사용자의 홈 폴더와 설정을 그대로 씁니다. 화면과 입력만 분리하므로 앱이 저장하거나 지우는 파일은 사용자의 파일입니다.
 - 창이 60초 동안 하나도 없거나 서버가 끝나면 데스크톱과 그 안의 앱을 종료합니다. 그 뒤에 이전 id를 쓰면 `private_session_gone`입니다.
@@ -499,7 +771,7 @@ frame f3 · 1280x800 px · window w1 "제목"
 
 ### 접근성이 없는 앱
 
-Alacritty, Blender, mpv처럼 화면을 직접 그리는 앱과 접근성 연결이 없는 Java Swing 앱은 접근성 요소를 내놓지 않습니다. 이런 앱은 스크린샷과 좌표로 조작합니다.
+Alacritty, Blender, mpv처럼 화면을 직접 그리는 앱과 접근성 연결이 없는 Java Swing 앱은 접근성 요소를 내놓지 않습니다. 이런 앱은 스크린샷과 좌표로 조작합니다. GNOME에서는 창 대신 `display`를 대상으로 같은 순서를 따릅니다.
 
 1. `desktop_windows`로 창 id를 얻습니다. Linux에서도 이런 앱의 창이 목록에 나옵니다.
 2. `desktop_screenshot`으로 창 이미지를 받습니다. 작은 부분은 `region`으로 다시 찍습니다.
@@ -518,7 +790,9 @@ Alacritty, Blender, mpv처럼 화면을 직접 그리는 앱과 접근성 연결
 }
 ```
 
-이런 앱에서는 비밀번호 필드를 구별할 수 없으므로 비밀번호를 입력하는 화면에 글자를 보내지 않도록 주의합니다. Java Swing 앱은 Linux에서 `a11y-autopilot install --java`를 실행하면 접근성 트리를 내놓습니다(아래 「필요한 권한」).
+GTK 앱에서 창의 접근성 트리는 읽히는데 일부 화면만 직접 그려져 있으면, X11에서는 `background: true`로도 그 화면을 좌표로 누를 수 있습니다(위 「background 입력(Linux)」). 창 전체에 접근성 정보가 없는 앱은 툴킷을 확인할 수 없으므로 점유하거나 비공개 데스크톱에서 엽니다.
+
+접근성이 없는 앱에서는 비밀번호 필드를 구별할 수 없으므로 비밀번호를 입력하는 화면에 글자를 보내지 않도록 주의합니다. Java Swing 앱은 Linux에서 `a11y-autopilot install --java`를 실행하면 접근성 트리를 내놓습니다(아래 「필요한 권한」).
 
 ### Chromium·Electron 앱의 접근성
 
@@ -534,11 +808,11 @@ Chromium과 Electron 앱은 보조 기술이 요청하기 전까지 웹 내용�
 - **ref 신원 확인**: 동작 직전에 요소의 역할과 이름을 다시 읽어서 ref를 읽었을 때와 비교합니다. 다르면 그 항목을 `stale_ref`로 실패 처리하고 동작을 보내지 않습니다. 비활성 요소는 누르지 않습니다. `{role, name}` 대상은 이름으로 찾는 것이므로, 이름이 바뀌었을 때 창을 다시 훑어서 새 이름의 요소를 찾습니다.
 - **금지 앱**: 비밀번호 관리자와 시스템 보안 프로세스(Passwords, 1Password, Bitwarden, KeePassXC, Keychain Access, SecurityAgent, polkit·kwallet·pinentry 대화창 등)는 관찰과 조작을 모두 거절합니다. 창 목록에서 빼고, 이름으로 직접 지정하면 `forbidden_app` 오류를 돌려줍니다. 앱은 번들 ID, 프로세스 이름, 표시 이름으로 판정합니다.
 - **다른 앱의 요소가 섞인 창(macOS)**: 메뉴 막대 창(`MenuBarAgent`)에는 실행 중인 모든 앱의 메뉴와 상태 항목이 들어 있습니다. 이런 창에서도 금지 앱의 요소는 트리와 검색 결과에서 빼고, 그 위치나 포커스로 찾으면 거절합니다.
-- **비밀번호 필드**: 필드의 역할이 `securetextfield`이면 값을 읽지 않습니다. macOS는 subrole을 확인하고, Linux는 AT-SPI 비밀번호 역할을 확인합니다. 백엔드가 값을 돌려주더라도 엔진이 버립니다. 이런 필드에는 `setValue`와 `insertText`도 보내지 않고, `read`로도 읽지 않습니다. GTK4 앱이 `Gtk.Entry`의 글자만 가리고 입력 목적을 비밀번호나 PIN으로 지정하지 않으면, AT-SPI에 일반 필드와 구분할 정보가 없어 보호할 수 없습니다.
-- **사용자 개입 감지**: macOS와 Linux X11에서는 `desktop_run`이 도는 동안에만 키 입력과 클릭을 셉니다. macOS는 listen-only CGEventTap을, X11은 XInput2를 씁니다. 이벤트를 막거나 바꾸지 않습니다. 대상 앱이 맨 앞에 있는 상태에서 입력이 들어오면 남은 단계를 멈추고 `user_intervened`를 돌려줍니다. Esc를 1초 안에 두 번 누르면 어느 앱에서든 `user_abort`로 멈춥니다. 감시는 실행이 시작될 때 만들고 끝날 때 없앱니다. 서버가 보낸 입력은 가려내어 세지 않습니다. Wayland는 전역 키 감시를 허용하지 않으므로 KWin과 Umbriel에서 점유 중에만 감지하고(위 「중단」), 그 밖의 실행은 MCP 취소로 멈춥니다.
-- **합성 입력 안전 장치**: 합성 입력은 `background: true`나 `takeover: true`가 있는 단계에서만 보냅니다. 점유는 화면 위쪽 배너가 떠 있는 동안에만 보내고, 입력마다 배너, 보안 입력(macOS), 맨 앞 앱, 비밀번호 필드를 확인합니다(위 「합성 입력」). 비밀번호 관리자와 시스템 보안 창은 합성 입력에서도 거절합니다. 비밀번호 필드에는 글자를 입력하지 않습니다. 접근성 요소가 없는 앱에서는 비밀번호 필드를 찾을 수 없으므로 이 확인을 하지 못합니다.
-- **입력이 눌린 채 남지 않게 하기(macOS)**: 서버가 강제로 종료되어도 도우미 프로세스가 서버가 누르고 있던 키와 단추를 뗍니다.
-- **프로세스 간 입력 잠금**: `desktop_run`과 `desktop_open`, `desktop_clipboard`의 쓰기, macOS의 `desktop_menu`는 `~/.cache/a11y-autopilot/input.lock`에 `flock`을 걸고 실행합니다. 최대 5초 기다려도 잠그지 못하면 `input_busy`로 끝납니다. omp와 pi가 각자 띄운 서버가 같은 화면에서 동시에 조작하지 못하게 하는 장치입니다. `A11Y_AUTOPILOT_LOCK_FILE`로 경로를 바꿀 수 있습니다.
+- **비밀번호 필드**: 필드의 역할이 `securetextfield`이면 값을 읽지 않습니다. macOS는 subrole을 확인하고, Linux는 AT-SPI 비밀번호 역할을 확인합니다. 백엔드가 값을 돌려주더라도 엔진이 버립니다. 이런 필드에는 `setValue`와 `insertText`도 보내지 않고, `read`로도 읽지 않습니다. 서버를 띄우는 사람이 `A11Y_AUTOPILOT_ALLOW_SECURE_INPUT=1`을 주면 쓰기만 허용됩니다(위 「서버의 입력 정책」). GTK4 앱이 `Gtk.Entry`의 글자만 가리고 입력 목적을 비밀번호나 PIN으로 지정하지 않으면, AT-SPI에 일반 필드와 구분할 정보가 없어 보호할 수 없습니다.
+- **사용자 개입 감지**: macOS와 Linux X11에서는 `desktop_run`이 도는 동안에만 키 입력과 클릭을 셉니다. macOS는 listen-only CGEventTap을, X11은 XInput2를 씁니다. 이벤트를 막거나 바꾸지 않습니다. 대상 앱이 맨 앞에 있는 상태에서 입력이 들어오면 남은 단계를 멈추고 `user_intervened`를 돌려줍니다. Esc를 1초 안에 두 번 누르면 어느 앱에서든 `user_abort`로 멈춥니다. 감시는 실행이 시작될 때 만들고 끝날 때 없앱니다. 서버가 보낸 입력은 가려내어 세지 않습니다. Wayland는 전역 키 감시를 허용하지 않으므로 점유 중이거나 `desktop_gesture`, `desktop_control`로 입력을 쥐고 있을 때만 감지하고(위 「중단」), 그 밖의 실행은 MCP 취소로 멈춥니다.
+- **합성 입력 안전 장치**: 합성 입력은 `background: true`나 `takeover: true`가 있는 단계, 또는 서버의 입력 정책이 방식을 정한 단계에서만 보냅니다. `A11Y_AUTOPILOT_TAKEOVER=refuse`로 점유를 모두 막을 수 있습니다. 점유는 화면 위쪽 배너가 떠 있는 동안에만 보내고, 입력마다 배너, 보안 입력(macOS), 맨 앞 앱, 비밀번호 필드를 확인합니다(위 「합성 입력」). 비밀번호 관리자와 시스템 보안 창은 합성 입력에서도 거절합니다. 비밀번호 필드에는 위 설정으로 허용하지 않는 한 글자를 입력하지 않습니다. 접근성 요소가 없는 앱에서는 비밀번호 필드를 찾을 수 없으므로 이 확인을 하지 못합니다.
+- **입력이 눌린 채 남지 않게 하기**: 서버가 강제로 종료되어도 도우미 프로세스가 서버가 누르고 있던 키와 단추를 뗍니다. macOS의 합성 입력, X11의 점유와 `background` 입력, KWin과 Umbriel의 제스처에 적용됩니다. 뗄 때까지 입력 잠금을 쥐고 있으므로 다른 서버가 그 사이에 입력을 시작하지 못합니다.
+- **프로세스 간 입력 잠금**: `desktop_run`과 `desktop_gesture`, `desktop_control`, `desktop_open`, `desktop_clipboard`의 쓰기, macOS의 `desktop_menu`는 `~/.cache/a11y-autopilot/input.lock`에 `flock`을 걸고 실행합니다. 최대 5초 기다려도 잠그지 못하면 `input_busy`로 끝납니다. 읽고 기다리기만 하는 계획은 잠그지 않습니다. omp와 pi가 각자 띄운 서버가 같은 화면에서 동시에 조작하지 못하게 하는 장치입니다. `A11Y_AUTOPILOT_LOCK_FILE`로 경로를 바꿀 수 있습니다.
 
 ## MCP 클라이언트에 등록하기
 
@@ -562,6 +836,28 @@ pi는 MCP 클라이언트를 내장하지 않으므로 MCP 어댑터 확장이 �
 
 KDE Wayland에서 `desktop_screenshot`을 쓰려면 등록한 바이너리로 `a11y-autopilot install`을 한 번 실행합니다. 점유를 처음 쓸 때 데스크톱이 묻는 창까지 없애려면 `--allow-input`을 붙입니다(아래 「필요한 권한」).
 
+서버의 동작을 바꾸는 환경 변수는 이 설정에서 줍니다. 예를 들어 점유를 금지하려면 다음과 같이 적습니다.
+
+```json
+{
+  "mcpServers": {
+    "a11y-autopilot": {
+      "type": "stdio",
+      "command": "/절대/경로/a11y-autopilot",
+      "args": [],
+      "env": {"A11Y_AUTOPILOT_TAKEOVER": "refuse"}
+    }
+  }
+}
+```
+
+| 환경 변수 | 용도 |
+| --- | --- |
+| `A11Y_AUTOPILOT_TAKEOVER`, `A11Y_AUTOPILOT_ALLOW_SECURE_INPUT` | 입력 정책과 비밀번호 필드 입력(위 「서버의 입력 정책」) |
+| `A11Y_AUTOPILOT_CURSOR`, `A11Y_AUTOPILOT_CURSOR_STYLE` | 커서 표시와 그 모양(위 `desktop_annotate`) |
+| `A11Y_AUTOPILOT_ALLOW_AUDIO` | 시스템 오디오 녹음 허용(아래 「필요한 권한」) |
+| `A11Y_AUTOPILOT_LOCK_FILE` | 입력 잠금 파일의 경로(위 「안전 장치」) |
+
 ## 필요한 권한
 
 권한은 서버를 띄운 앱(터미널이나 omp를 실행한 앱)에 부여합니다.
@@ -574,8 +870,9 @@ KDE Wayland에서 `desktop_screenshot`을 쓰려면 등록한 바이너리로 `a
 | Linux | 세션 D-Bus와 AT-SPI 버스 접근 | 데스크톱 세션 안에서 실행해야 합니다. `DBUS_SESSION_BUS_ADDRESS`와 `XDG_RUNTIME_DIR`가 필요합니다. |
 | KDE Wayland | 스크린샷 허용 | `desktop_screenshot`에 필요합니다. `a11y-autopilot install`로 한 번 등록합니다(아래). |
 | KDE Wayland | 원격 제어(키보드·포인터) 허용 | 점유에 필요합니다. 처음 쓸 때 데스크톱이 묻는 창에서 허용하거나, `a11y-autopilot install --allow-input`으로 미리 허용합니다. |
+| GNOME(Wayland) | 키보드·포인터 제어와 화면 공유 허용 | 점유와 화면(`display`) 캡처에 필요합니다. 처음 쓸 때 데스크톱이 묻는 창에서 키보드, 포인터, 조작할 모니터를 허용합니다. 화면 캡처에는 `gst-launch-1.0`, GStreamer의 PipeWire·PNG 플러그인, PipeWire 세션 관리자도 필요합니다. |
 
-Linux X11은 X 서버를 직접 쓰고 Umbriel은 컴포지터의 프로토콜을 직접 쓰므로, 스크린샷과 점유에 포털도 `install`도 필요하지 않습니다. Chrome 확장이나 Java 접근성을 쓸 때만 `install`을 실행합니다.
+Linux X11은 X 서버를 직접 쓰고 Umbriel과 sway는 컴포지터의 프로토콜을 직접 쓰므로, 스크린샷과 점유에 포털도 `install`도 필요하지 않습니다. Chrome 확장이나 Java 접근성을 쓸 때만 `install`을 실행합니다.
 
 ### 시스템 오디오 녹음을 허용합니다
 
@@ -613,6 +910,8 @@ a11y-autopilot install --java   # Java Swing·AWT 앱의 접근성만 설치합�
 점유는 xdg-desktop-portal의 RemoteDesktop 인터페이스로 입력을 보냅니다. 기본 `install`은 이 권한을 주지 않으므로, 처음 점유할 때 데스크톱이 허용할지 묻는 창을 띄웁니다. 서버는 최대 30초를 기다립니다. 허용하면 포털이 준 토큰을 `${XDG_STATE_HOME:-~/.local/state}/a11y-autopilot/remote-desktop-token`(권한 0600)에 저장해 다음 점유 때 다시 씁니다.
 
 `a11y-autopilot install --allow-input`은 권한 저장소의 `kde-authorized` 표 안 `remote-desktop` 항목에 이 앱 ID의 값 `yes`를 기록해서 창 없이 점유하게 합니다. 이 서버를 실행하는 MCP 클라이언트가 묻지 않고 키보드와 포인터를 쓸 수 있게 되므로, 그래도 되는 장비에서만 실행합니다. `status`의 `input` 줄이 허용 여부를 보여 주며, 이 값은 종료 코드에 반영하지 않습니다. `uninstall`은 이 권한과 저장한 토큰도 지웁니다. `--allow-input`은 Linux에서만 받습니다.
+
+GNOME도 같은 포털을 쓰므로 허용한 뒤의 토큰을 같은 파일에 저장해 다시 씁니다. `--allow-input`이 기록하는 권한은 KDE 전용이라 GNOME의 확인 창에는 효과가 없습니다.
 
 ### Linux: `install --java`로 Java 앱의 접근성을 켭니다
 
@@ -811,7 +1110,7 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 - `background` 입력과 `bringHere`는 비공개 프레임워크(SkyLight)에 의존하므로 macOS 버전에 따라 쓸 수 없을 수 있습니다. `background`가 거절하는 입력은 위 「합성 입력」에 있습니다. 화면 공유와 iPhone 미러링의 `background` 입력은 실제 원격 화면에서 확인하지 않았습니다.
 - Chromium·Electron 앱과 웹 영역의 글자 값은 `setValue`로 바꾸지 못하므로 `key`와 `type`을 씁니다. Chrome의 `<select>`가 메뉴 항목을 내놓지 않으면 점유로 클릭한 뒤 방향키와 Return으로 고릅니다.
 - `press`는 시트나 다른 요소가 덮은 컨트롤을 누르지 않습니다. `menu` 없이 눌렀는데 메뉴가 열리면 메뉴를 닫고 선택지를 `detail`에 적습니다.
-- 키 입력은 Secure Event Input이 켜져 있는 동안(비밀번호 필드에 포커스가 있거나 터미널의 보안 키보드 입력을 쓸 때) 이벤트 탭에 전달되지 않습니다. 이 구간의 키 입력은 감지하지 못합니다. 그래서 점유는 이 동안 시작하지도, 이어서 보내지도 않습니다(`secure_input`). 터미널의 Secure Keyboard Entry를 켜 둔 채로는 점유 단계를 쓸 수 없습니다.
+- 키 입력은 Secure Event Input이 켜져 있는 동안(비밀번호 필드에 포커스가 있거나 터미널의 보안 키보드 입력을 쓸 때) 이벤트 탭에 전달되지 않습니다. 이 구간의 키 입력은 감지하지 못합니다. 그래서 점유는 이 동안 시작하지도, 이어서 보내지도 않습니다(`secure_input`). 터미널의 Secure Keyboard Entry를 켜 둔 채로는 점유 단계를 쓸 수 없습니다. `A11Y_AUTOPILOT_ALLOW_SECURE_INPUT=1`이면 이 거절은 하지 않지만, 사용자의 키 입력은 여전히 감지하지 못합니다.
 - 점유는 대상 앱을 앞으로 가져올 때 앱 자신의 접근성 요청(`AXFrontmost`)을 먼저 쓰고, 안 되면 LaunchServices(`open`)를 씁니다. 앞으로 가져온 뒤에는 앱의 `AXFocusedWindow`가 대상 창이 될 때까지 최대 1초 기다리며, 그동안 창을 다시 올립니다. 대상 창이 키 창이 되지 않으면 점유를 시작하지 않고 `activation_failed`로 실패합니다. 창 자신의 `AXFocused`는 AppKit이 키 창에도 false로 돌려주므로 쓰지 않습니다. 앱이 `AXFocusedWindow`를 알려 주지 않으면 대상 창이 그 앱의 맨 앞 창일 때만 `warnings`에 적고 이어서 보내며, 아니면 `activation_failed`로 실패합니다.
 - 앞에 있던 앱을 되돌리는 방법도 같습니다. 번들이 없는 앱은 `AXFrontmost`만 시도합니다.
 - `AXPress`는 앱 안에서 처리되는 시간만큼 걸립니다. AppKit 체크박스는 한 번에 약 100 ms가 듭니다.
@@ -820,16 +1119,19 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 ### Linux
 
 - 세션의 종류는 환경 변수로 정합니다. `WAYLAND_DISPLAY`가 있으면 `DISPLAY`(XWayland)가 있어도 Wayland로 봅니다. 둘 다 없으면 접근성 도구만 쓸 수 있습니다.
-- `background` 입력은 접근성 동작으로 바꿀 수 있는 것만 됩니다(위 「합성 입력」).
+- `background` 입력은 Wayland에서는 접근성 동작으로 바꿀 수 있는 것만 되고, X11에서는 Openbox와 일부 툴킷에서만 그 밖의 입력도 됩니다(위 「background 입력(Linux)」). Qt에 별도 장치로 입력을 보내면 사용자의 포커스가 바뀌고 X 서버가 비정상 종료한 시험 결과가 있어서, Qt 창에는 보내지 않습니다.
 - Wayland에서는 전역 입력 감시가 불가능해서 점유가 아닌 실행 중에는 사용자의 입력을 감지하지 못하고, Esc 두 번으로도 멈출 수 없습니다. X11의 감지에는 XInput2가 필요합니다.
 - 콤보 상자를 `press`로 열면 사용자의 키보드를 가로챌 수 있으므로 거절합니다(Chromium 제외). `setValue`에 옵션 이름을 주거나 `press`에 `menu: ["옵션"]`을 붙이면 열지 않고 고릅니다. GTK 4와 Qt의 닫힌 콤보 상자는 이 방법으로도 고를 수 없어 거절합니다.
 - 클릭, 드래그, `press`, Tab, Return, 단축키처럼 포커스를 옮길 수 있는 단계 뒤에는 포커스가 확정된 것을 확인하고 `key`와 `type`을 보냅니다. 일반 입력란 하나를 클릭했거나 창에 비밀번호 필드가 없으면 바로 보냅니다. 그 밖에는 같은 요소에 포커스가 250 ms 동안 머무는지 확인하므로 그만큼 늦어집니다. 앱이 그보다 늦게 포커스를 비밀번호 필드로 옮기는 경우는 막지 못합니다.
 - 키보드 입력(`key`, `type`)을 보내기 전에 창의 접근성 트리에서 비밀번호 필드를 찾아 포커스가 있는지 확인합니다. 트리가 3000개 노드를 넘거나 읽는 데 1.5초가 넘게 걸려 전체를 확인하지 못하면 비밀번호 필드가 아니라고 말할 수 없으므로, 키보드 입력을 보내지 않고 실패합니다(X11은 `input_failed`, Wayland는 `secure_input`). 큰 웹 페이지가 그렇습니다. 키를 누르지 않는 `click`은 이 검사를 하지 않습니다.
 - X11의 점유는 XTEST 확장이 필요합니다. 창은 `_NET_ACTIVE_WINDOW`로 활성화하고(창 관리자가 없으면 올리고 입력 포커스를 직접 줍니다), 요소를 클릭하는 좌표는 AT-SPI Component의 화면 좌표(extents)를 씁니다. 접근성 창에 맞는 X 창은 `_NET_WM_PID`와 창 제목, 위치로 고릅니다.
-- X11과 XWayland에서 `_NET_WM_PING`을 지원하지 않는 창은 임시 키 코드가 부족하면 아무 글자도 보내지 않으며, 마지막 키를 보낸 뒤 매핑을 10초간 유지하므로 앱이 그보다 오래 멈춰 있으면 문자가 달라질 수 있습니다.
-- KDE Wayland의 점유는 KWin 스크립트로 창의 위치를 읽고 창을 활성화하며, 입력은 RemoteDesktop 포털로 보냅니다. `type`은 KWin과 libei의 글자 장치가 있어야 합니다(위 「글자 입력」).
+- X11과 XWayland에서 `_NET_WM_PING`을 지원하지 않는 창은 임시 키 코드가 부족하면 아무 글자도 보내지 않으며, 마지막 키를 보낸 뒤 매핑을 10초간 유지하므로 앱이 그보다 오래 멈춰 있으면 문자가 달라질 수 있습니다. 그 밖의 `key`와 `type`은 보내지만, 창이 입력을 처리한 것을 확인하지 못했다고 `warnings`에 적습니다.
+- KDE Wayland의 점유는 KWin 스크립트로 창의 위치를 읽고 창을 활성화하며, 입력은 RemoteDesktop 포털로 보냅니다. `type`은 KWin과 libei의 글자 장치가 있어야 합니다(위 「글자 입력」). 점유가 끝난 뒤 포털 세션을 최대 3초 동안 열어 두고 이어지는 점유에 다시 쓰므로, 화면 공유 표시도 그만큼 늦게 꺼질 수 있습니다. 눌린 키와 단추는 점유가 끝날 때 바로 뗍니다.
 - Umbriel의 점유는 컴포지터의 IPC 소켓으로 창을 다루고 가상 키보드·포인터 프로토콜로 입력합니다. 새로 앞으로 나온 창의 클릭 지점이 다른 창과 겹치면, 창을 여는 애니메이션이 끝나 대상 창이 실제로 그 자리에 그려졌는지 화면 캡처로 확인한 뒤 누릅니다. 이 확인은 처음 한 번만 하며 0.2초 안팎이 더 걸립니다. 확인하지 못하면 `occluded`로 거절합니다.
-- KWin과 Umbriel이 아닌 Wayland 컴포지터에서는 창의 위치를 확인할 수 없어 점유, 프레임 녹화, 주석을 지원하지 않습니다.
+- sway의 점유는 sway IPC(`SWAYSOCK`)로 창의 위치를 읽고 창을 활성화하며, 가상 키보드·포인터 프로토콜로 입력합니다. IPC 소켓이 지금 쓰는 컴포지터의 것이 아니면 창을 대상으로 점유하지 않습니다.
+- GNOME과, 창의 위치를 알려 주지 않는 그 밖의 Wayland 컴포지터에서는 `display`를 대상으로만 점유합니다. 창의 위치를 모르므로 요소의 화면 좌표, 창 스크린샷의 좌표, 창 활성화를 쓸 수 없습니다. 접근성으로 하는 단계는 그대로 됩니다.
+- 입력은 `LIBEI_SOCKET`이 가리키는 EIS, RemoteDesktop 포털, 가상 키보드·포인터 프로토콜 순서로 쓸 수 있는 것을 고릅니다(KWin과 Umbriel 제외). `LIBEI_SOCKET`으로 하는 입력은 실제로 확인하지 않았습니다.
+- 프레임 녹화와 제스처는 Wayland에서 KWin과 Umbriel만 지원합니다.
 - Java Swing 앱의 탭, 표, 트리 항목은 `perform`의 `select` 동작으로 고릅니다. `java.library.path`를 직접 제한하는 앱에서는 `install --java`가 동작하지 않을 수 있습니다. APT 계열에서의 설치는 확인하지 않았습니다.
 - 서버가 접근성 버스에 연결하면 세션의 접근성(`org.a11y.Status`의 `IsEnabled`)을 켜고, 끝날 때 되돌리지 않습니다. 이미 실행 중인 앱이 트리를 내놓지 않으면 다음과 같이 다시 실행합니다.
   - Qt 앱: 환경 변수 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`을 주고 실행합니다.
@@ -840,49 +1142,65 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 - GTK 3 앱에서는 `desktop_run`이 `{role, name}` 대상을 찾을 때 쓰는 요소 목록을 호출 사이에 유지합니다. 앱이 보내는 변경 이벤트를 반영하고, 이벤트 없이 추가되는 요소가 있어서 실행마다 한 번 자식 수를 실제 창과 비교합니다. 이 목록은 후보를 찾는 데만 씁니다. 동작 직전의 역할·이름 확인과 `expect`는 항상 실제 창을 읽고, 찾지 못하거나 여럿이 맞으면 창을 새로 읽은 뒤 판정합니다. `desktop_observe`는 `diff`를 포함해 항상 실제 창을 읽습니다.
 - 위 방식의 한계로, 버튼 안쪽의 라벨 위젯만 바뀌어 버튼 이름이 달라지면 GTK 3가 이벤트를 보내지 않습니다. 이 때문에 이름이 같아진 버튼이 새로 생겨도 `ambiguous`가 되지 않고, 원래 그 이름이던 버튼에 동작을 보낼 수 있습니다. `desktop_observe`를 호출하면 목록이 새로 만들어집니다.
 - `insertText`는 툴킷마다 캐럿 위치가 달라서(GTK는 값을 설정한 뒤에도 0을 보고합니다) 기본으로 끝에 덧붙입니다. macOS도 같은 규칙을 씁니다. 캐럿이나 선택한 자리에 넣으려면 `at: "selection"`을 줍니다.
-- 스크린샷 포털을 쓰는 경우는 KWin의 창 캡처가 실패했을 때와, KWin과 Umbriel이 아닌 Wayland 컴포지터일 때입니다. KDE 포털 백엔드는 스크린샷 파일을 `~/Pictures`에 저장하며, 시험에서는 그 폴더가 없을 때 요청이 실패했습니다. 포털이 멈췄다면 `systemctl --user restart xdg-desktop-portal`로 복구할 수 있습니다.
+- 스크린샷 포털을 쓰는 경우는 KWin의 창 캡처가 실패했을 때와, GNOME처럼 창의 위치를 알 수 없는 Wayland 컴포지터에서 창을 찍을 때입니다. 화면(`display`)을 찍을 때는 쓰지 않습니다. KDE 포털 백엔드는 스크린샷 파일을 `~/Pictures`에 저장하며, 시험에서는 그 폴더가 없을 때 요청이 실패했습니다. 포털이 멈췄다면 `systemctl --user restart xdg-desktop-portal`로 복구할 수 있습니다.
 
 ## 측정 결과
 
 ### omp `computer`와 비교
 
-같은 시험 앱에서 같은 작업을 omp 19.8의 `computer`와 이 서버로 번갈아 5회씩 실행했습니다(`scripts/compare_computer.py`). `computer`는 모델 없이 JS Eval 안에서 바로 실행했고, 이 서버는 MCP 왕복 시간을 쟀습니다. macOS는 Mac Studio의 실제 데스크톱, X11과 KWin은 격리 세션입니다. 값은 성공한 실행의 중앙값(ms, `computer` → 이 서버)이고, 일부만 성공했으면 성공한 횟수를 괄호에 적었습니다.
+같은 시험 앱에서 같은 작업을 omp 19.8.14의 `computer`와 이 서버로 번갈아 실행했습니다(`scripts/compare_computer.py`). `computer`는 모델 없이 JS Eval 안에서 바로 실행했고, 이 서버는 MCP 왕복 시간을 쟀습니다. macOS는 Mac Studio의 실제 데스크톱, X11(Openbox)과 KWin은 격리 세션입니다. 항목마다 7회(macOS에서 점유하는 항목과 시험 창을 앞에 두는 항목은 5회)씩 실행했습니다. 값은 성공한 실행의 중앙값(ms, `computer` → 이 서버)이고, 일부만 성공했으면 성공한 횟수를 괄호에 적었습니다.
 
 | 작업 | macOS | 배율 | X11 | 배율 | KWin | 배율 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 창 찾기 | 32.3 → 33.4 | 1.0배 | 8.6 → 2.6 | 3.3배 | 11.3 → 6.7 | 1.7배 |
-| 작은 창의 트리 읽기 | 60.8 → 7.9 | 7.7배 | 43.9 → 9.1 | 4.8배 | 52.6 → 10.9 | 4.8배 |
-| 큰 창(목록 600행)의 트리 읽기 | 127 → 68.1 | 1.9배 | 265 → 14.3 | 18배 | 272 → 17.0 | 16배 |
-| 이름으로 요소 찾기 | 66.4 → 5.6 | 12배 | 37.0 → 6.4 | 5.8배 | 37.3 → 8.0 | 4.6배 |
-| 체크박스 10개 누르기 | 7,438 → 1,357 | 5.5배 | 94.2 → 6.1 | 15배 | 98.5 → 4.2 | 23배 |
-| 계산기 버튼으로 곱셈 10개 | 45,235 → 8,312 | 5.4배 | 141 → 18.0 | 7.8배 | 136 → 14.7 | 9.2배 |
-| 글자 값 넣기 | 679 → 21.2 | 32배 | 107 → 3.4 | 32배 | 103 → 3.6 | 28배 |
-| 한글 `type`(점유) | 680 (3/5) → 170 | 4.0배 | 427 → 13.9 | 31배 | 실패 → 70.4 | — |
-| 팝업·콤보에서 고르기 | 781 → 93.0 | 8.4배 | 110 → 4.4 | 25배 | 98.7 → 3.6 | 27배 |
-| 슬라이더 값 바꾸기 | 669 → 23.6 | 28배 | 109 → 2.8 | 38배 | 92.4 → 2.3 | 40배 |
-| 메뉴 명령 실행 | 593 → 20.0 | 30배 | 29.3 → 5.8 | 5.1배 | 25.3 → 4.9 | 5.1배 |
-| 좌표 클릭 | 709 (3/5) → 217 | 3.3배 | 3,156 → 13.0 | 243배 | 실패 → 71.9 | — |
-| 좌표 두 번 클릭 | 803 (3/5) → 318 | 2.5배 | 5,301 → 48.5 | 109배 | 실패 → 134 | — |
-| 오른쪽 클릭 메뉴에서 고르기 | 1,070 (3/5) → 249 | 4.3배 | 실패 → 23.6 | — | 실패 → 83.6 | — |
-| 드래그 | 916 (3/5) → 489 | 1.9배 | 5,013 → 266 | 19배 | 실패 → 410 | — |
-| 스크롤 | 771 → 353 | 2.2배 | 4,978 → 11.8 | 423배 | 실패 → 59.4 | — |
-| 단축키 | 825 (1/5) → 194 | 4.3배 | 5,111 → 22.7 | 225배 | 실패 → 67.7 | — |
-| 키 누르고 있기(200 ms) | 실패 → 368 | — | 5,122 → 213 | 24배 | 실패 → 275 | — |
-| 창 스크린샷 | 153 → 16.3 | 9.4배 | 11.1 → 5.7 | 1.9배 | 실패 → 12.2 | — |
-| 영역 확대 스크린샷 | 269 → 31.8 | 8.4배 | 16.4 → 6.7 | 2.4배 | 실패 → 19.3 | — |
-| 클립보드 읽기·쓰기 | 36.8 → 0.2 | 203배 | 실패 → 1.3 | — | 실패 → 1.5 | — |
-| 앱 열기 | 722 → 382 | 1.9배 | 실패 → 218 | — | 실패 → 230 | — |
-| 파일 열기 | 1,455 → 393 | 3.7배 | 실패 → 215 | — | 실패 → 230 | — |
-| 값이 바뀔 때까지 기다리기 | 376 → 376 | 1.0배 | 340 → 346 | 1.0배 | 364 → 350 | 1.0배 |
-| `background` 클릭(직접 그린 화면) | 1,060 (3/5) → 202 | 5.2배 | 실패 → 실패 | — | 실패 → 실패 | — |
-| `background` 클릭(접근성 요소) | 1,098 (3/5) → 200 | 5.5배 | 실패 → 11.8 | — | 실패 → 16.4 | — |
-| 직접 그린 화면 클릭(점유) | 771 (2/5) → 133 | 5.8배 | 405 → 10.7 | 38배 | 실패 → 71.2 | — |
+| 창 찾기 | 27.5 → 26.2 | 1.0배 | 17.9 → 3.4 | 5.3배 | 18.8 → 7.0 | 2.7배 |
+| 작은 창의 트리 읽기 | 42.1 → 6.8 | 6.2배 | 50.8 → 8.9 | 5.7배 | 56.4 → 9.0 | 6.3배 |
+| 큰 창(목록 600행)의 트리 읽기 | 124 → 63.6 | 2.0배 | 256 → 14.2 | 18배 | 267 → 14.3 | 19배 |
+| 이름으로 요소 찾기 | 44.0 → 4.6 | 9.6배 | 34.5 → 6.3 | 5.5배 | 33.4 → 6.3 | 5.3배 |
+| 포커스가 있는 요소 읽기 | 25.7 → 8.0 | 3.2배 | 20.5 → 7.8 | 2.6배 | 19.1 → 11.2 | 1.7배 |
+| 좌표에 있는 요소 읽기 | 28.9 → 3.9 | 7.4배 | 실패 → 3.2 | — | 실패 → 8.8 | — |
+| 체크박스 10개 누르기 | 7,305 → 1,202 | 6.1배 | 105 → 6.6 | 16배 | 104 → 5.9 | 17배 |
+| 계산기 버튼으로 곱셈 10개 | 45,415 → 7,581 | 6.0배 | 144 → 19.1 | 7.5배 | 141 → 18.8 | 7.5배 |
+| 여러 종류의 단계를 섞은 계획 | 8,716 → 1,361 | 6.4배 | 423 → 11.8 | 36배 | 361 → 12.7 | 28배 |
+| 조건과 반복이 있는 계획 | 6,834 → 1,118 | 6.1배 | 415 → 95.1 | 4.4배 | 409 → 101 | 4.1배 |
+| 글자 값 넣기 | 623 → 14.1 | 44배 | 112 → 3.3 | 34배 | 114 → 4.1 | 28배 |
+| 한글 `type`(점유) | 653 → 182 | 3.6배 | 409 → 15.0 | 27배 | 실패 → 57.8 | — |
+| 서식 있는 붙여넣기 | 실패 → 346 | — | 실패 → 34.0 | — | 실패 → 213 | — |
+| 팝업·콤보에서 고르기 | 703 → 111 | 6.3배 | 111 → 4.8 | 23배 | 98.9 → 5.1 | 20배 |
+| 슬라이더 값 바꾸기 | 633 → 18.5 | 34배 | 115 → 3.5 | 33배 | 97.0 → 3.2 | 30배 |
+| 메뉴 명령 실행 | 582 → 29.4 | 20배 | 33.0 → 5.6 | 5.9배 | 29.5 → 4.7 | 6.3배 |
+| 좌표 클릭 | 562 → 172 | 3.3배 | 2,022 → 15.3 | 132배 | 실패 → 122 | — |
+| 좌표 두 번 클릭 | 740 → 264 | 2.8배 | 5,308 → 17.0 | 313배 | 실패 → 128 | — |
+| 오른쪽 클릭 메뉴에서 고르기 | 977 → 262 | 3.7배 | 실패 → 25.1 | — | 실패 → 138 | — |
+| 드래그 | 766 → 798 | 0.96배 | 4,872 → 172 | 28배 | 실패 → 442 | — |
+| 스크롤 | 758 → 199 | 3.8배 | 5,079 → 15.2 | 334배 | 실패 → 92.0 | — |
+| 단축키 | 844 (1/5) → 159 | 5.3배 | 5,114 → 13.2 | 387배 | 실패 → 57.9 | — |
+| 키 누르고 있기(200 ms) | 실패 → 375 | — | 4,889 → 213 | 23배 | 실패 → 257 | — |
+| 두 키를 겹쳐 누르기(100 ms) | 886 (1/5) → 283 | 3.1배 | 3,581 → 114 | 31배 | 실패 → 139 | — |
+| 제스처(호출 한 번) | 실패 → 805 | — | 실패 → 341 | — | 실패 → 508 | — |
+| 제스처(호출을 나눠서) | 실패 → 1,773 | — | 실패 → 327 | — | 실패 → 530 | — |
+| 창 스크린샷 | 99.6 → 16.7 | 6.0배 | 16.4 → 5.0 | 3.3배 | 실패 → 9.8 | — |
+| 영역 확대 스크린샷 | 183 → 32.5 | 5.6배 | 20.8 → 7.0 | 3.0배 | 실패 → 18.9 | — |
+| 모든 화면 스크린샷 | 148 → 80.4 | 1.8배 | 실패 → 11.7 | — | 실패 → 30.0 | — |
+| 화면 좌표 클릭 | 1,163 → 622 | 1.9배 | 실패 → 43.6 | — | 실패 → 114 | — |
+| 화면에서 `type` | 439 → 213 | 2.1배 | 실패 → 13.0 | — | 실패 → 36.3 | — |
+| 화면 좌표 드래그 | 측정 안 함 | — | 실패 → 193 | — | 실패 → 447 | — |
+| 화면에 표시 그리기 | 실패 → 102 | — | 실패 → 23.5 | — | 실패 → 34.4 | — |
+| 클립보드 읽기·쓰기 | 29.2 → 0.25 | 117배 | 실패 → 3.7 | — | 실패 → 3.4 | — |
+| 앱 열기 | 637 → 403 | 1.6배 | 실패 → 184 | — | 실패 → 150 | — |
+| 파일 열기 | 1,455 → 412 | 3.5배 | 실패 → 186 | — | 실패 → 147 | — |
+| 값이 바뀔 때까지 기다리기 | 354 → 368 | 0.96배 | 343 → 342 | 1.0배 | 336 → 348 | 0.97배 |
+| `background` 클릭(직접 그린 화면) | 957 (4/7) → 188 | 5.1배 | 실패 → 43.5 | — | 실패 → 실패 | — |
+| `background` 클릭(접근성 요소) | 935 (3/7) → 205 | 4.6배 | 실패 → 14.1 | — | 실패 → 48.5 | — |
+| 직접 그린 화면 클릭(점유) | 541 (4/5) → 196 | 2.8배 | 384 → 11.1 | 35배 | 실패 → 90.9 | — |
+| `background` 드래그(직접 그린 화면) | 실패 → 실패 | — | 실패 → 실패 | — | 실패 → 실패 | — |
 
-- 100배가 넘는 항목은 X11의 클릭, 두 번 클릭, 스크롤, 단축키와 macOS의 클립보드 읽기입니다. 이 가운데 X11의 네 항목은 `computer`가 점유를 시작하기 전에 사용자의 입력이 5초 동안 없었는지 확인하는 시간이 대부분입니다. 이 서버는 기다리지 않고 시작하며 사용자가 입력하면 멈춥니다. 나머지 항목은 앱과 툴킷이 쓰는 시간이 대부분이라 서버를 더 줄여도 100배가 되지 않습니다.
-- 이 표는 위의 27개 작업과 세 환경만 비교한 결과이며, `computer`의 모든 기능을 다루지 않습니다.
-- 이 서버의 Linux `background`는 접근성 동작으로 바꿀 수 있는 입력만 처리하므로, 직접 그린 화면은 점유하거나 비공개 데스크톱에서 열어야 누를 수 있습니다. `computer`는 `/dev/uinput`에 쓸 수 있고 KDE가 아닌 X11 데스크톱에서는 별도의 가상 포인터로 배경 입력을 보냅니다. 비교에 쓴 격리 세션(Xvfb)에서는 이 방법을 쓸 수 없어 실패로 기록됐습니다.
-- macOS에서 `computer`가 실패한 실행은 대부분 직전에 보낸 합성 입력을 사용자의 입력으로 보고 멈춘 것이며, 따로 실행하면 성공할 수 있습니다. KWin의 `computer`는 화면 공유 포털의 허용 창에 답할 사람이 없는 격리 세션이라 캡처와 좌표 입력이 실패했습니다.
-- 계산기와 체크박스는 버튼을 하나씩 순서대로 누릅니다. AppKit 버튼은 한 번 누를 때 앱 안에서 약 108 ms를 씁니다. 서로 독립인 체크박스 10개를 `unordered: true`로 실행하면 1,119 ms가 115 ms로 줄어듭니다. macOS의 실제 계산기 앱에서는 곱셈 10개가 0.5~0.9초입니다(`computer`는 41.7초).
+- 100배가 넘는 항목은 X11의 좌표 클릭, 두 번 클릭, 스크롤, 단축키와 macOS의 클립보드입니다. X11의 네 항목은 `computer`가 점유를 시작하기 전에 사용자의 입력이 5초 동안 없었는지 확인하는 시간이 대부분입니다. 이 서버는 기다리지 않고 시작하며 사용자가 입력하면 멈춥니다.
+- 나머지 항목은 앱과 툴킷, 디스플레이 서버가 쓰는 시간이 대부분이라 서버를 더 줄여도 100배가 되지 않습니다. AppKit 버튼은 한 번 누를 때 앱 안에서 약 108 ms를 쓰므로 체크박스 10개에는 1초가, 계산기 버튼 80번에는 7초가 넘게 걸립니다. 다음 버튼을 미리 누르면 앱이 처리하는 순서가 바뀔 수 있어서 앞의 버튼이 끝난 뒤에 누릅니다. 서로 독립인 체크박스 10개는 `unordered: true`로 약 0.1초에 누를 수 있습니다.
+- 드래그는 앱이 끌어다 놓기를 확실히 받도록 이동 시간을 둡니다. macOS에서는 이 시간 때문에 `computer`보다 빠르지 않습니다. 제스처, 키 누르고 있기, 값 기다리기는 시험이 정한 시간이 대부분입니다.
+- KWin의 `computer`는 화면 공유 포털의 허용 창에 답할 사람이 없는 격리 세션이라 캡처와 좌표 입력이 실패했습니다. 제스처와 서식 있는 붙여넣기는 omp가 승인을 받을 화면이 없는 실행이라 거절됐습니다. X11의 화면 단위 항목은 출력이 하나인 Xvfb에서 `computer`가 화면을 읽지 못해 실패했으며, 출력을 둘로 나누면 7회 모두 성공했습니다(모든 화면 스크린샷 24.9 → 10.6, 화면 좌표 클릭 332 → 51.6, 화면에서 `type` 80.2 → 11.8, 화면 좌표 드래그 359 → 195).
+- macOS에서 `computer`가 실패한 단축키, 키 누르기, `background` 클릭은 직전의 합성 입력을 사용자의 입력으로 보고 멈춘 것이며, 따로 실행하면 성공할 수 있습니다.
+- `background` 드래그의 시험 창은 X11에서는 접근성 정보가 없는 GTK 창이고 macOS에서는 끌기 시작점이 창 바탕이라, 두 도구 모두 아무것도 보내지 않고 거절했습니다. KWin의 직접 그린 화면은 점유하거나 비공개 데스크톱에서 열어야 합니다. `computer`는 `/dev/uinput`에 쓸 수 있고 KDE가 아닌 X11 데스크톱에서는 별도의 가상 포인터로 배경 입력을 보내지만, 격리 세션(Xvfb)에서는 이 방법을 쓸 수 없어 실패로 기록됐습니다.
+- 화면(`display`)을 대상으로 하는 항목은 격리한 GNOME과 sway에서도 5회씩 실행해 모두 성공했습니다. GNOME은 스크린샷 104, 클릭 156, `type` 242, 드래그 467이고, sway는 각각 21.6, 127, 43.0, 437입니다. 두 환경의 `computer`는 포털 허용 창에 답할 사람이 없어 실패했습니다.
 
 ### `eab548e`와 비교
 
@@ -938,15 +1256,23 @@ scripts/verify_live.py --scenario takeover-guard  # macOS: 점유 중 사용자�
 scripts/verify_live.py --scenario mac-parity      # macOS: 값 쓰기, 팝업, 가려진 컨트롤, 붙은 시트, 최소화한 창
 scripts/verify_live.py --scenario mac-release     # macOS: 서버를 강제로 종료한 뒤 누르고 있던 키와 단추를 떼는지 확인
 scripts/verify_live.py --scenario mac-occlusion   # macOS: 다른 창이 덮은 자리의 점유 입력을 occluded로 거절
+scripts/verify_live.py --scenario calculator-background  # macOS: 앞에 있는 앱이 멈춘 상태에서 계산기에 background 입력
+scripts/verify_live.py --scenario gesture         # 누른 채 캡처하고 방향을 바꾸는 제스처(Linux는 격리 세션에서 실행)
+scripts/verify_input_policy.py --bin <바이너리>   # 비밀번호 필드 입력의 기본 거절과 허용(Linux는 isolated_x11.sh 안에서 실행)
 scripts/benchmark_mac.py --baseline <이전 바이너리> --candidate <새 바이너리> --json <결과.json>  # macOS: 속도 비교
 
 # Linux: 사용자의 화면에 창을 띄우지 않는 격리 세션에서 실행
 /usr/bin/python3 scripts/verify_wayland_input.py --bin target/debug/a11y-autopilot                              # KDE Wayland 점유
 /usr/bin/python3 scripts/verify_wayland_input.py --bin target/debug/a11y-autopilot --umbriel /절대/경로/umbriel  # Umbriel 점유
+A11Y_WAYLAND_ROOT=<Arch 루트> /usr/bin/python3 scripts/verify_wayland_input.py --bin target/debug/a11y-autopilot --display-compositor gnome  # GNOME 화면 점유(sway도 가능)
 scripts/isolated_x11.sh /usr/bin/python3 scripts/verify_live.py --scenario takeover                            # X11 점유
+scripts/isolated_x11.sh /usr/bin/python3 scripts/verify_live.py --scenario gesture                             # 제스처(isolated_session.sh도 가능)
+scripts/isolated_x11.sh /usr/bin/python3 scripts/verify_live.py --scenario virtual-tools                       # 모든 화면의 스크린샷 좌표, 붙여넣기와 클립보드 복원
+scripts/isolated_x11.sh /usr/bin/python3 scripts/verify_x11_pointer.py target/debug/a11y-autopilot             # X11 창의 입력 영역에 따른 클릭
 scripts/isolated_session.sh /usr/bin/python3 scripts/verify_tracking.py --binary target/release/a11y-autopilot
 scripts/isolated_session.sh /usr/bin/python3 scripts/benchmark_linux.py --baseline <이전 바이너리> --candidate target/release/a11y-autopilot
 /usr/bin/python3 scripts/verify_background_linux.py --session x11                                              # Linux background(wayland, xwayland도 가능)
+/usr/bin/python3 scripts/verify_background_linux.py --session x11 --native                                     # X11의 별도 포인터와 키보드로 보내는 background
 /usr/bin/python3 scripts/verify_private_session.py --bin target/release/a11y-autopilot                         # 비공개 데스크톱
 scripts/isolated_session.sh /usr/bin/python3 scripts/verify_record.py                                          # 프레임 녹화와 오디오 녹음
 /usr/bin/python3 scripts/verify_overlay.py --bin target/debug/a11y-autopilot                                   # 주석과 커서 표시
@@ -956,13 +1282,15 @@ A11Y_ISOLATED_PORTALS=1 scripts/isolated_session.sh python3 scripts/verify_java.
 - 실제 검증은 모두 서버를 stdio로 실행하는 MCP 클라이언트(`scripts/mcp_client.py`)를 통해 진행합니다. 시험 앱은 검증이 끝나면 종료합니다.
 - `verify_tracking.py`는 GTK 3 시험 앱을 무작위로 바꾸면서(추가, 삭제, 이동, 이름 변경 등) `diff`가 실제 창과 같은지, 이름으로 찾은 결과(`not_found`, `ambiguous` 포함)가 맞는지 확인합니다. `--seed`로 재현하고, `--no-listbox`로 캐시를 한 번에 읽는 경로를 시험합니다.
 - `verify_wayland_input.py`는 격리 세션을 스스로 만들어 GTK 3 시험 앱을 점유로 조작합니다. 요소와 스크린샷 좌표 클릭, 단추 종류, 드래그, 스크롤, 단축키와 누르고 있기, 유니코드 입력, 비밀번호 필드 거절, 다른 창이 앞으로 왔을 때의 중단, 앞에 있던 창의 복원을 확인합니다. Alacritty가 설치되어 있으면 접근성 요소가 없는 창을 스크린샷 좌표로 클릭하고 글자를 입력하는 것도 확인합니다. 사용자의 데스크톱, 클립보드, 포털 권한은 건드리지 않습니다.
+- `verify_wayland_input.py --display-compositor gnome|sway`는 격리한 GNOME이나 sway에서 화면 캡처와 좌표 입력, 포털 승인, 배너와 금지 앱 검사를 확인합니다.
+- `isolated_gnome.sh`와 `isolated_wlroots.sh`는 화면 없는 GNOME과 sway를 `bwrap` 안에서 실행하고 그 안에서 명령을 돌립니다. 컴포지터와 라이브러리는 `A11Y_WAYLAND_ROOT`가 가리키는, 패키지를 풀어 둔 Arch Linux 루트에서 읽습니다. `A11Y_ISOLATED_OUTPUTS`(1 또는 2)로 화면 개수를, `A11Y_ISOLATED_MONITOR`로 GNOME 화면의 크기를, `A11Y_ISOLATED_SCALE`(1 또는 2)로 sway 화면의 배율을 정합니다. 홈 폴더와 데스크톱 소켓은 이어받지 않습니다.
 - `isolated_x11.sh`는 Xvfb(1280×800)와 Openbox, 별도 버스로 X11 세션을 만듭니다. `Xvfb`, `openbox`, `xauth`, `xprop`, `dbus-run-session`, `setsid`, `timeout`, `pidwait`가 필요하며, 설치하지 않고 풀어 둔 패키지 폴더를 쓰려면 `A11Y_X11_ROOT`로 지정합니다.
 - `isolated_session.sh`는 가상 KWin 세션을 만듭니다. `A11Y_ISOLATED_PORTALS=1`이면 PipeWire와 KDE 포털도 그 안에서 실행하고, 이때 `A11Y_ISOLATED_SCALE`과 `A11Y_ISOLATED_OUTPUTS`로 화면 배율과 개수를 정합니다.
 - `verify_record.py`는 X11에서는 `isolated_x11.sh` 안에서, Umbriel에서는 `dbus-run-session` 안에서 `--umbriel <경로> --work-dir <절대 경로>`로, macOS에서는 `--work-dir <절대 경로>`로 실행합니다. `verify_overlay.py`는 격리 세션을 스스로 만들며, `--x11`이나 `--umbriel <경로>`로 환경을 고릅니다. macOS에서는 사용자의 데스크톱에서 직접 실행합니다. `verify_private_session.py`는 `--compositor`로 `kwin`, `umbriel`, `Xvfb`를 고르고, `--idle`로 60초 뒤의 종료까지 확인합니다.
 - `compare_computer.py --platform mac|x11|kwin`은 같은 작업을 omp의 `computer`와 이 서버로 실행해 시간을 비교합니다. `bun`과 omp SDK가 필요하며, 준비 방법은 파일 머리의 설명에 있습니다.
 - `survey_apps.py --out <경로>`는 설치된 앱이 접근성 요소를 얼마나 내놓는지와 캡처가 되는지를 조사합니다. 컨트롤은 조작하지 않습니다. `--running-only`는 실행 중인 앱만, `--launch`는 앱을 하나씩 열어 조사합니다. Linux에서는 `isolated_session.sh` 안에서 임시 `HOME`과 XDG 폴더로 실행합니다.
 - `guard` 시나리오는 계산기와 시험 앱을 잠깐 맨 앞으로 가져온 뒤 원래 앱을 복원하므로 기본 실행에 포함하지 않습니다.
-- `mac-parity`, `mac-release`, `mac-occlusion` 시나리오는 `--scenario`로 지정할 때만 실행합니다.
+- `calculator-background`, `mac-parity`, `mac-release`, `mac-occlusion`, `gesture`, `virtual-tools` 시나리오는 `--scenario`로 지정할 때만 실행합니다.
 - `takeover`와 `takeover-guard` 시나리오는 시험 앱을 맨 앞으로 가져오고 포인터를 움직이며 키를 보내므로 기본 실행에 포함하지 않습니다. 실행하는 동안에는 마우스와 키보드를 만지지 않습니다. 사용자의 입력은 점유를 멈추게 하므로(`user_intervened`) 시나리오가 실패합니다. Linux의 `takeover`는 X11 세션에서 시험 앱(GTK3)을 띄워 실행하며, 배너와 포인터 확인에는 `xdotool`이 필요합니다. 없으면 그 확인만 건너뜁니다.
 - Linux에서는 시스템 python3(`/usr/bin/python3`, python-gobject와 GTK 3 필요)로 시험 앱을 띄우고 세션 환경 변수를 넘겨야 합니다. 스크린샷 확인을 빼려면 `--no-screenshot`을 씁니다. KDE Wayland에서 스크린샷 확인까지 통과하려면 시험에 쓰는 바이너리로 먼저 `install`을 실행합니다. 하지 않으면 확인 창 때문에 포털 오류가 나며, 스크립트는 이를 문서화된 동작으로 처리합니다.
 - 임시 서버 하나로 호출해 보려면 `scripts/mcp_client.py windows '{"app":"Calculator"}'`처럼 실행합니다.
@@ -991,6 +1319,7 @@ src/
     schema.rs             tools/list에 싣는 설명과 JSON Schema
     args.rs               인자 검사
     desktop.rs            desktop_* 도구 실행과 결과 형식
+    gesture.rs            desktop_run, desktop_gesture, desktop_control
     apps.rs               desktop_apps, desktop_open
     record.rs             desktop_record
     annotate.rs           desktop_annotate
@@ -1001,11 +1330,17 @@ src/
   banner.rs               점유 배너 자식 프로세스(시작, ready 대기, 종료)
   roles.rs                역할 어휘 통일
   safety.rs               금지 앱 정책
+  policy.rs               환경 변수로 정하는 입력 정책
+  release_guard.rs, release_guard/  서버가 죽었을 때 누르고 있던 키와 단추를 떼는 도우미
   engine/                 플랫폼과 무관한 엔진
     mod.rs                창 등록, 관찰, diff
     plan.rs               계획 모델과 파서(오류에 경로를 적음)
+    plan/                 분기·반복·변수(flow.rs)와 제스처(gesture.rs)의 파서
     run.rs                계획 실행, 대상 해석, 신원 확인, 조건 대기
-    run/unordered.rs      독립인 항목의 동시 실행
+    run/                  분기·반복·변수(flow.rs), 포커스 추적(focus.rs), 제스처(gesture.rs), 붙여넣기(paste.rs), 독립인 항목의 동시 실행(unordered.rs)
+    held.rs               여러 호출에 걸친 제스처와 제어 유지
+    settle.rs             입력 뒤 첫 읽기 전에 앱의 반영을 기다리기
+    handles.rs            창·요소·스크린샷 id의 형식
     record.rs             프레임 녹화와 시스템 오디오 저장
     find.rs               요소 찾기와 창 조건
     menu.rs               메뉴 막대 나열과 메뉴 항목 고르기
@@ -1015,19 +1350,20 @@ src/
     tracked.rs            호출 사이에 유지하는 요소 목록(대상 후보 찾기)
     tree.rs               트리 수집과 텍스트 출력
     tests.rs              가짜 백엔드로 하는 엔진 테스트
-  overlay/                주석과 커서 표시: 그리기(raster.rs), 표시용 자식 프로세스(child.rs)
+  overlay/                주석과 커서 표시: 표시 목록과 편집(scene.rs), 그리기(raster.rs), 표시용 자식 프로세스(child.rs, lifecycle.rs)
   private/                비공개 데스크톱(Linux): 컴포지터 실행과 종료(process.rs), 안쪽 서버와의 통신(rpc.rs)
   backend/
     mod.rs                Backend trait과 공통 타입
     takeover.rs           합성 입력 세션(점유, background) trait과 오류
     x11_logic.rs          X 서버 없이 시험하는 X11 논리(세션 종류, 키심, 키 매핑, 창 고르기)
+    clipboard_process.rs  클립보드를 맡는 별도 프로세스와의 통신과 정리
     fake.rs               테스트용 메모리 백엔드
     macos/
       ax.rs, ax/events.rs, apps.rs  AX FFI, 변경 알림, 앱 탐색
       value.rs, action_safety.rs    값 쓰기와 확인, 누르기 전 검사
       wake.rs             Chromium·Electron 등의 접근성 켜기
       input.rs            입력 감시(이벤트 탭)
-      synth.rs, release_guard.rs    합성 이벤트 만들기, 서버가 죽었을 때 키와 단추 떼기
+      synth.rs, release_guard.rs    합성 이벤트 만들기, 뗄 키와 단추 기록
       takeover.rs, background.rs  점유, 창에만 보내는 입력
       remote_screen.rs, spaces.rs   화면 공유와 iPhone 미러링, Space 이동
       capture.rs, clipboard.rs, launch.rs  캡처, 클립보드, 앱 목록과 실행
@@ -1042,9 +1378,10 @@ src/
       native.rs           접근성에 없는 창을 찾아 접근성 창과 맞추기
       password.rs         비밀번호 필드 찾기
       portal.rs, permission_store.rs  스크린샷 포털과 앱 ID 등록, 포털 권한 저장소
-      desktop_apps.rs, clipboard.rs   앱 목록과 실행, 클립보드
-      x11.rs, x11/        X11 창 목록, 점유, 입력 감시, 캡처
-      wayland.rs, wayland/  KWin과 Umbriel의 창 목록, 점유, 캡처, RemoteDesktop 포털, 글자 입력(ei.rs), 사용자 입력 감지(activity.rs, idle.rs), 배너
+      desktop_apps.rs     앱 목록과 실행
+      clipboard.rs, clipboard/  클립보드(X11, Wayland)
+      x11.rs, x11/        X11 창 목록, 점유, 입력 감시, 캡처, 별도 포인터와 키보드로 하는 background 입력(background.rs, background/)
+      wayland.rs, wayland/  Wayland 창 목록과 점유(kwin.rs, umbriel.rs, sway.rs), 화면 정보와 캡처(outputs.rs, capture.rs, pipewire.rs), RemoteDesktop 포털(remote.rs), 글자 입력(ei.rs), 누르고 있는 입력(held_input.rs), 사용자 입력 감지(activity.rs, idle.rs), 배너
       banner.rs           X11 배너 창과 배너 글자 그리기
   browser/                브라우저 릴레이
     mod.rs                구조 설명, 소켓 경로
@@ -1070,7 +1407,9 @@ scripts/
   mcp_client.py           최소 MCP 클라이언트
   verify_live.py          실제 데스크톱 검증
   verify_tracking.py      무작위 변경과 실제 창 대조(Linux)
-  verify_wayland_input.py 격리한 KWin·Umbriel 세션에서 점유 검증(Linux)
+  verify_wayland_input.py 격리한 KWin·Umbriel·GNOME·sway 세션에서 점유 검증(Linux)
+  verify_x11_pointer.py   X11 창의 입력 영역과 가림 검증(Linux)
+  verify_input_policy.py  비밀번호 필드 입력 정책 검증
   verify_background_linux.py  background 입력 검증(Linux)
   verify_private_session.py   비공개 데스크톱 검증(Linux)
   verify_java.py          Java 접근성 검증(Linux)
@@ -1082,6 +1421,8 @@ scripts/
   compare_computer.py, compare_computer.js  omp computer와 속도 비교
   isolated_session.sh     가상 KWin과 별도 버스로 명령 실행(Linux)
   isolated_x11.sh         Xvfb·Openbox와 별도 버스로 명령 실행(Linux)
+  isolated_gnome.sh       화면 없는 GNOME에서 명령 실행(Linux)
+  isolated_wlroots.sh     화면 없는 sway에서 명령 실행(Linux)
   verify_browser.py       Chrome for Testing과 확장으로 하는 브라우저 릴레이 검증
 ```
 

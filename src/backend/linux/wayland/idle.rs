@@ -20,6 +20,7 @@ struct State {
     manager: Option<notifier::ExtIdleNotifierV1>,
     seat: Option<wl_seat::WlSeat>,
     resumed: bool,
+    idled: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -59,7 +60,14 @@ impl Dispatch<notification::ExtIdleNotificationV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.resumed |= matches!(event, notification::Event::Resumed);
+        match event {
+            notification::Event::Idled => state.idled = true,
+            notification::Event::Resumed => {
+                state.resumed = true;
+                state.idled = false;
+            }
+            _ => (),
+        }
     }
 }
 
@@ -118,6 +126,10 @@ impl Idle {
     }
 
     pub fn resume(&mut self) -> Result<(), String> {
+        self.subscribe(0)
+    }
+
+    pub(super) fn subscribe(&mut self, quiet_ms: u32) -> Result<(), String> {
         if self.active() {
             return Ok(());
         }
@@ -133,12 +145,20 @@ impl Idle {
             .expect("a Wayland seat was discovered");
         let qh = self.queue.handle();
         self.state.resumed = false;
+        self.state.idled = false;
         self.notification = Some(if manager.version() >= 2 {
-            manager.get_input_idle_notification(0, seat, &qh, ())
+            manager.get_input_idle_notification(quiet_ms, seat, &qh, ())
         } else {
-            manager.get_idle_notification(0, seat, &qh, ())
+            manager.get_idle_notification(quiet_ms, seat, &qh, ())
         });
         self.queue.flush().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn is_idle(&mut self) -> Result<bool, String> {
+        // Read through a fresh compositor barrier, especially after acquiring
+        // the input lock, so a queued Resumed event invalidates older evidence.
+        self.sync(BUDGET)?;
+        Ok(self.state.idled)
     }
 
     pub fn suspend(&mut self) -> Result<bool, String> {

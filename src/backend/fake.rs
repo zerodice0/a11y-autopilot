@@ -10,8 +10,8 @@ use std::time::Duration;
 use super::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, CaptureTarget, Change, Check, Children, ClickOpts, DisplayInfo, DragOpts,
-    InputGuard, InputSession, InsertAt, Interruption, NodeInfo, PasteClipboard, PasteStatus, Position,
-    ReadOpts, Rect, Reports, ScreenHit, SessionTarget, States, StopCheck, TakeoverError,
+    IdleCheck, InputGuard, InputSession, InsertAt, Interruption, NodeInfo, PasteClipboard, PasteStatus, Position,
+    ReadOpts, Rect, Reports, ScreenHit, SecureWrite, SessionTarget, States, StopCheck, TakeoverError,
     TakeoverErrorKind, TextUnit, Tree, TreeNode, ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::image::Pixels;
@@ -64,6 +64,8 @@ pub struct FakeTakeover {
     pub untypable: Option<char>,
     /// The focused element is a password field.
     pub focused_secure: bool,
+    /// A script of idle samples; hold the last sample after the others run out.
+    pub idle: VecDeque<bool>,
     /// Another app is in front of the target app.
     pub frontmost_other: bool,
     /// The screens, in screen points.
@@ -94,6 +96,7 @@ impl Default for FakeTakeover {
             secure_input_after: None,
             untypable: None,
             focused_secure: false,
+            idle: VecDeque::new(),
             frontmost_other: false,
             screens: vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
             lock_probe: None,
@@ -460,7 +463,11 @@ impl FakeSession {
                 "another app is in front",
             ));
         }
-        if keyboard && t.focused_secure {
+        let explicit = crate::policy::has_secure_recipient::<FakeEl>();
+        let authorized = explicit && s.nodes.iter().enumerate().any(|(index, node)| {
+            node.focused && node.secure && crate::policy::secure_recipient(&FakeEl(index)) == Some(true)
+        });
+        if keyboard && (t.focused_secure || explicit) && !authorized {
             return Err(TakeoverError::new(
                 TakeoverErrorKind::SecureField,
                 "the focused element is a password field",
@@ -670,6 +677,13 @@ impl InputSession for FakeSession {
                     for (index, node) in state.nodes.iter_mut().enumerate() {
                         node.focused = index == target;
                     }
+                }
+            }
+            if crate::policy::has_secure_recipient::<FakeEl>() {
+                if let Some((_, node)) = state.nodes.iter_mut().enumerate().find(|(index, node)| {
+                    node.focused && node.secure && crate::policy::secure_recipient(&FakeEl(*index)) == Some(true)
+                }) {
+                    node.value.get_or_insert_with(String::new).push_str(text);
                 }
             }
             if let Some(editor) = state
@@ -975,6 +989,21 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    fn write_secure(&self, el: &FakeEl, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+        match write {
+            SecureWrite::Replace(text) => self.set_value(el, &ValueArg::Text(text.into()))?,
+            SecureWrite::Insert(text, at) => self.insert_text(el, text, at)?,
+        }
+        Ok(self.secure_length(el))
+    }
+
+    fn secure_length(&self, el: &FakeEl) -> Option<usize> {
+        self.with(|state| {
+            let node = state.nodes.get(el.0)?;
+            (node.secure && !node.dead).then(|| node.value.as_deref().map_or(0, |text| text.chars().count()))
+        })
+    }
+
     fn focus(&self, el: &FakeEl) -> BackendResult<()> {
         self.act(el, format!("focus:{}", el.0), "focus")?;
         self.with(|s| {
@@ -1199,6 +1228,22 @@ impl Backend for FakeBackend {
             polls: AtomicUsize::new(0),
             script: self.guard.clone(),
         })
+    }
+
+    fn idle_check(&self, _quiet: Duration) -> Result<IdleCheck, String> {
+        if self.with(|state| state.takeover.idle.is_empty()) {
+            return Err("fake input observation unavailable".into());
+        }
+        let state = Arc::clone(&self.state);
+        Ok(IdleCheck::new(move || {
+            let mut state = state.lock().unwrap();
+            let samples = &mut state.takeover.idle;
+            Ok(if samples.len() == 1 {
+                samples[0]
+            } else {
+                samples.pop_front().unwrap()
+            })
+        }))
     }
 
     fn takeover_support(&self) -> Result<(), TakeoverError> {

@@ -346,13 +346,14 @@ fn with_template<T>(
 
 pub(super) struct Parser {
     display: bool,
+    automatic_delivery: bool,
     maybe_window: bool,
     names: HashSet<String>,
 }
 
 impl Parser {
-    pub(super) fn new(display: bool) -> Self {
-        Self { display, maybe_window: !display, names: HashSet::new() }
+    pub(super) fn new(display: bool, automatic_delivery: bool) -> Self {
+        Self { display, automatic_delivery, maybe_window: !display, names: HashSet::new() }
     }
 
     pub(super) fn predicate(&self, v: &Value, p: &str) -> Result<Predicate, String> {
@@ -381,7 +382,8 @@ impl Parser {
                 delivery: Delivery::default(), optional: bool_field(o, "optional", p)?, template: None,
             });
         }
-        let (mut step, template) = with_template(v, p, &self.names, |s| s.step(v, &op), parse_step)?;
+        let (mut step, template) = with_template(v, p, &self.names, |s| s.step(v, &op),
+            |v, p| parse_step(v, p, self.automatic_delivery))?;
         step.template = template;
         if self.display && step.delivery.background {
             return Err(format!("{p}.background: not allowed in a display plan"));

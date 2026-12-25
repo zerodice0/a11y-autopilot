@@ -34,6 +34,10 @@ def activate(app):
     entry = Gtk.Entry()
     entry.update_property([Gtk.AccessibleProperty.LABEL], ["Parity Entry"])
     box.append(entry)
+    password = Gtk.PasswordEntry()
+    password.set_text("hunter2")
+    password.update_property([Gtk.AccessibleProperty.LABEL], ["Password"])
+    box.append(password)
     action = Gio.SimpleAction.new("count", None)
     action.connect("activate", lambda *_: state.update(menu=state["menu"] + 1))
     app.add_action(action)
@@ -45,7 +49,8 @@ def activate(app):
 
     def record():
         state.update(dropdown=dropdown.get_selected(), combo=combo.get_active(),
-                     spin=spin.get_value(), entry=entry.get_text())
+                     spin=spin.get_value(), entry=entry.get_text(),
+                     passwordLength=len(password.get_text()))
         stage = state_path.with_suffix(".next")
         stage.write_text(json.dumps(state))
         stage.replace(state_path)
@@ -53,6 +58,8 @@ def activate(app):
 
     GLib.timeout_add(40, record)
     window.present()
+    if "--password-focus" in sys.argv:
+        password.grab_focus()
 
 
 app.connect("activate", activate)

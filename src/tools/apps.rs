@@ -50,8 +50,15 @@ pub(crate) fn validate_private_open(value: &Value) -> Result<(), ToolError> {
         let home = std::env::var("HOME").ok();
         open_item(item, home.as_deref())?;
     }
-    args.boolean("activate")?;
+    refuse_activation(crate::policy::Policy::server().takeover, args.boolean("activate")?.unwrap_or(false))?;
     args.uint("waitMs", 0, 10_000)?;
+    Ok(())
+}
+
+fn refuse_activation(takeover: crate::policy::Takeover, activates: bool) -> Result<(), ToolError> {
+    if activates && takeover == crate::policy::Takeover::Refuse {
+        return Err(ToolError::new("takeover_refused", crate::policy::TAKEOVER_REFUSAL));
+    }
     Ok(())
 }
 
@@ -71,6 +78,7 @@ pub(super) fn open<B: Backend>(
     let raw_item = args.nonempty("item")?;
     let activate = args.boolean("activate")?.unwrap_or(false);
     let reveal = args.boolean("reveal")?.unwrap_or(false);
+    refuse_activation(engine.takeover_policy(), activate || reveal)?;
     let wait = args.uint("waitMs", 0, 10_000)?.unwrap_or(3_000);
     if app.is_none() && raw_item.is_none() {
         return Err(invalid("give app, item, or both"));

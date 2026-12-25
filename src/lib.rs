@@ -23,6 +23,7 @@ pub mod overlay;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod private;
+mod policy;
 pub mod roles;
 pub mod safety;
 pub mod setup;

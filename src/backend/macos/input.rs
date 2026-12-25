@@ -128,6 +128,7 @@ struct Shared {
     last_reenable: AtomicU64,
     /// Asks the tap thread to shut down.
     stop: AtomicBool,
+    last_key_or_click: AtomicU64,
 }
 
 impl Shared {
@@ -142,6 +143,7 @@ impl Shared {
             tap: AtomicPtr::new(std::ptr::null_mut()),
             last_reenable: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            last_key_or_click: AtomicU64::new(0),
         }
     }
 
@@ -164,6 +166,10 @@ impl Shared {
     fn native_front(&self) -> Option<u32> {
         self.target_pid
             .and_then(|_| super::background::native_front_pid())
+    }
+
+    fn mark_activity(&self) {
+        self.last_key_or_click.store(self.started.elapsed().as_nanos() as u64, Ordering::Release);
     }
 
     fn human_event(&self, front: Option<u32>) {
@@ -226,6 +232,7 @@ extern "C" fn tap_callback(
                 )
             };
             if !ours {
+                shared.mark_activity();
                 if flags & CONTROL_OR_COMMAND != 0 {
                     USER_CHOICES.fetch_add(1, Ordering::Release);
                 }
@@ -240,6 +247,7 @@ extern "C" fn tap_callback(
         LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => {
             // SAFETY: `event` is valid for the duration of the callback.
             if !unsafe { posted_by_this_server(event) } {
+                shared.mark_activity();
                 USER_CHOICES.fetch_add(1, Ordering::Release);
                 shared.human_event(shared.native_front());
             }
@@ -261,6 +269,7 @@ extern "C" fn tap_callback(
         FLAGS_CHANGED => {
             // SAFETY: `event` is valid for the duration of the callback.
             if !unsafe { posted_by_this_server(event) } {
+                shared.mark_activity();
                 USER_CHOICES.fetch_add(1, Ordering::Release);
             }
         }
@@ -529,6 +538,25 @@ pub fn guard_for(target_pid: Option<u32>) -> Box<dyn InputGuard> {
         Ok(session) => Box::new(EventTapGuard::new(session, frontmost_pid)),
         Err(reason) => Box::new(UnavailableGuard { reason }),
     }
+}
+
+pub(super) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
+    let unavailable = "macOS Secure Event Input prevents observing the user's keyboard activity";
+    if synth::secure_input_enabled() {
+        return Err(unavailable.into());
+    }
+    let tap = TapSession::start(None)?;
+    Ok(crate::backend::IdleCheck::new(move || {
+        if synth::secure_input_enabled() {
+            return Err(unavailable.into());
+        }
+        if tap.shared.tap.load(Ordering::Acquire).is_null() {
+            return Err("the macOS activity monitor stopped".into());
+        }
+        let elapsed = tap.shared.started.elapsed();
+        let activity = Duration::from_nanos(tap.shared.last_key_or_click.load(Ordering::Acquire));
+        Ok(elapsed.saturating_sub(activity) >= quiet && !synth::input_held())
+    }))
 }
 
 #[cfg(test)]

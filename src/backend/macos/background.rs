@@ -860,6 +860,18 @@ impl MacBackground {
         })
     }
 
+    fn secure_key_receiver(&self, route: WindowRoute) -> Result<(), TakeoverError> {
+        if route.pid == self.pid as i32 {
+            return takeover::check_secure_recipient(&self.app);
+        }
+        if crate::policy::has_secure_recipient::<AxElement>() {
+            let service = AxElement::application(route.pid as u32);
+            service.set_timeout(0.15);
+            takeover::check_secure_recipient(&service)?;
+        }
+        Ok(())
+    }
+
     fn key_receiver(&self, normal: WindowRoute) -> Result<WindowRoute, TakeoverError> {
         let Some(pid) = keyboard_pid().filter(|&pid| pid != self.pid) else {
             return Ok(normal);
@@ -904,7 +916,7 @@ impl MacBackground {
     }
 
     fn route(&self) -> Result<(WindowRoute, Rect, Vec<OnscreenWindow>), TakeoverError> {
-        if synth::secure_input_enabled() {
+        if synth::secure_input_blocked() {
             return Err(takeover::secure_input_error());
         }
         if ax_bool(&self.window.element, "AXMinimized") == Some(true) {
@@ -1096,7 +1108,7 @@ impl Delivery<'_> {
     }
 
     fn recheck(&self, keyboard: bool) -> Result<(), TakeoverError> {
-        if synth::secure_input_enabled() {
+        if synth::secure_input_blocked() {
             return Err(takeover::secure_input_error());
         }
         if native_front_pid() != self.handback.as_ref().map(|h| h.front) {
@@ -1337,7 +1349,7 @@ impl Handback {
                 {
                     return Err(fail_restore());
                 }
-                if synth::secure_input_enabled() {
+                if synth::secure_input_blocked() {
                     return Err(takeover::secure_input_error());
                 }
                 session.synth.remote.check(previous)
@@ -1573,7 +1585,7 @@ impl InputSession for MacBackground {
             && self.pending.borrow().is_some()
             && keyboard_pid() == Some(self.pid)
         {
-            if synth::secure_input_enabled() {
+            if synth::secure_input_blocked() {
                 return Err(takeover::secure_input_error());
             }
             check_focused_element(&self.app)?;
@@ -1581,6 +1593,7 @@ impl InputSession for MacBackground {
             return run(&mut |stop| {
                 self.synth
                     .press(Route::Window(route), combo, hold, stop, &mut |_| {
+                        self.secure_key_receiver(route)?;
                         if keyboard_pid() != Some(self.pid) {
                             return Err(unavailable("the menu no longer has the keyboard"));
                         }
@@ -1621,6 +1634,7 @@ impl InputSession for MacBackground {
                         .press(Route::Window(route), combo, hold, stop, &mut |at| {
                             delivery.before(at)?;
                             let receiver = self.key_receiver(delivery.route)?;
+                            self.secure_key_receiver(receiver)?;
                             if receiver.pid != route.pid || receiver.number != route.number {
                                 return Err(unavailable(
                                     "the key receiver changed while sending input",
@@ -1656,6 +1670,7 @@ impl InputSession for MacBackground {
                 self.synth.type_text(Route::Window(route), text, &mut |at| {
                     delivery.before(at)?;
                     let receiver = self.key_receiver(delivery.route)?;
+                    self.secure_key_receiver(receiver)?;
                     if receiver.pid != route.pid || receiver.number != route.number {
                         return Err(unavailable("the key receiver changed while sending text"));
                     }

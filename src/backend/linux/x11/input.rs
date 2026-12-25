@@ -251,7 +251,11 @@ impl X11Takeover {
             }
         }
         let (scan, result) = self.password_root(window, pid)?.map_or_else(
-            || (PasswordScan::default(), Ok(())),
+            || {
+                let scan = PasswordScan::default();
+                let result = scan.check_focus(&self.bus);
+                (scan, result)
+            },
             |root| scan_password_fields(&self.bus, &root),
         );
         self.password_scan = Some(FocusScan {
@@ -754,7 +758,9 @@ impl InputSession for X11Takeover {
     fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         self.text = None;
         if !text.is_empty() {
-            self.ready(true)?;
+            // An explicit secure recipient is focused after keymap preflight.
+            // Each actual stroke below still checks that exact recipient.
+            self.ready(!crate::policy::has_secure_recipient::<AtspiRef>())?;
             self.text = Some(keymap::Prepared::new(&self.server, text, true)?);
         }
         Ok(())

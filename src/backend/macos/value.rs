@@ -9,9 +9,61 @@ use core_foundation::string::CFString;
 use core_foundation_sys::number::CFNumberIsFloatType;
 
 use super::ax::{self, backend_error, scalar, text, AxElement, Scalar};
-use crate::backend::{BackendError, BackendResult, ErrorKind, ValueArg};
+use crate::backend::{BackendError, BackendResult, ErrorKind, InsertAt, SecureWrite, ValueArg};
 
 const READBACK: Duration = Duration::from_millis(500);
+
+pub(super) fn is_secure(el: &AxElement) -> BackendResult<bool> {
+    let attrs = el.attributes(&["AXRole", "AXSubrole"])
+        .map_err(|code| backend_error(code, "identifying the password field"))?;
+    Ok(text(&attrs[0]).as_deref() == Some("AXSecureTextField")
+        || text(&attrs[1]).as_deref() == Some("AXSecureTextField"))
+}
+
+pub(super) fn secure_length(el: &AxElement) -> Option<usize> {
+    if !is_secure(el).ok()? {
+        return None;
+    }
+    match scalar(el.attribute("AXNumberOfCharacters").ok().flatten().as_ref()?)? {
+        Scalar::Number(n) if n >= 0.0 && n.fract() == 0.0 => Some(n as usize),
+        _ => None,
+    }
+}
+
+pub(super) fn write_secure(el: &AxElement, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+    if !is_secure(el)? {
+        return Err(BackendError::new(ErrorKind::Stale, "the element is not a password field"));
+    }
+    let set = |attribute, value: &CFType| {
+        el.set_attribute(attribute, value)
+            .map_err(|code| backend_error(code, "editing a password field"))
+    };
+    match write {
+        SecureWrite::Replace(text) => {
+            set("AXValue", &CFString::new(text).as_CFType())?;
+            Ok(Some(text.encode_utf16().count()))
+        }
+        SecureWrite::Insert(text, at) => {
+            let length = secure_length(el);
+            let removed = match at {
+                InsertAt::End => {
+                    let range = length.and_then(|n| isize::try_from(n).ok()).and_then(|n| ax::range_value(n, 0))
+                        .ok_or_else(|| BackendError::unsupported("the password field does not expose its end position"))?;
+                    set("AXSelectedTextRange", &range)?;
+                    Some(0)
+                }
+                InsertAt::Selection => el
+                    .attribute("AXSelectedTextRange").ok().flatten()
+                    .and_then(|v| ax::value_range(&v))
+                    .and_then(|(_, count)| usize::try_from(count).ok()),
+            };
+            set("AXSelectedText", &CFString::new(text).as_CFType())?;
+            Ok(length.zip(removed).and_then(|(length, removed)| {
+                length.checked_sub(removed)?.checked_add(text.encode_utf16().count())
+            }))
+        }
+    }
+}
 
 pub(super) fn display(value: &CFType) -> Option<String> {
     if let Some(date) = value.downcast::<CFDate>() {

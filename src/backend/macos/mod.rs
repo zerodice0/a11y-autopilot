@@ -41,7 +41,7 @@ use ax::{backend_error, events, scalar, text, AxElement, Scalar};
 use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession, InsertAt,
-    InstalledApp, NodeInfo, OpenRequest, Opened, ReadOpts, Rect, ScreenHit, SessionTarget, States,
+    InstalledApp, NodeInfo, OpenRequest, Opened, ReadOpts, Rect, ScreenHit, SecureWrite, SessionTarget, States,
     TakeoverError, TextUnit, ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::roles::{normalize_ax_role, role_carries_value, role_is_checkable};
@@ -810,6 +810,14 @@ impl Backend for MacBackend {
         value::set(el, value)
     }
 
+    fn write_secure(&self, el: &AxElement, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+        value::write_secure(el, write)
+    }
+
+    fn secure_length(&self, el: &AxElement) -> Option<usize> {
+        value::secure_length(el)
+    }
+
     fn insert_text(&self, el: &AxElement, text_to_insert: &str, at: InsertAt) -> BackendResult<()> {
         require_nonsecure(el)?;
         let insert = CFString::new(text_to_insert).as_CFType();
@@ -1087,7 +1095,7 @@ impl Backend for MacBackend {
                 .as_ref()
                 .is_some_and(|key| same_window(key, &window.element))
             {
-                if synth::secure_input_enabled() {
+                if synth::secure_input_blocked() {
                     return Err(BackendError::failed(takeover::secure_input_error().message));
                 }
                 let focus = roots
@@ -1367,8 +1375,12 @@ impl Backend for MacBackend {
         if power::display_asleep() == Some(true) {
             notes.push("display asleep");
         }
+        let used_secure_input = synth::take_secure_input_notice();
         if synth::secure_input_enabled() {
             notes.push("secure input active");
+        }
+        if used_secure_input || (crate::policy::Policy::server().allow_secure_input && synth::secure_input_enabled()) {
+            notes.push("macOS Secure Event Input hides the user's Esc key; pressing Esc twice might not stop the run.");
         }
         notes
     }
@@ -1397,6 +1409,10 @@ impl Backend for MacBackend {
 
     fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
         input::guard_for(app.map(|a| a.pid))
+    }
+
+    fn idle_check(&self, quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
+        input::idle_check(quiet)
     }
 
     fn takeover_support(&self) -> Result<(), TakeoverError> {

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::backend::{
     BackendError, BackendResult, Check, ErrorKind, InsertAt, NodeInfo, ReadOpts, Rect,
-    TextUnit as Offsets, ValueArg,
+    SecureWrite, TextUnit as Offsets, ValueArg,
 };
 use crate::roles::normalize_atspi_role;
 
@@ -688,6 +688,70 @@ impl Bus {
                     BackendError::failed("the toolkit reported an invalid text length")
                 })
             })
+    }
+
+    fn secure_field_state(&self, el: &AtspiRef) -> BackendResult<Vec<u32>> {
+        let (role, words) = self.role_and_state(el)
+            .map_err(|e| backend_error(&e, "verifying the password field"))?;
+        if normalize_atspi_role(&role, false) != "securetextfield" {
+            return Err(BackendError::new(ErrorKind::Stale, "the element is not a password field"));
+        }
+        Ok(words)
+    }
+
+    pub(crate) fn secure_length(&self, el: &AtspiRef) -> Option<usize> {
+        self.secure_field_state(el).ok()?;
+        Some(self.text_count(el).ok()? as usize)
+    }
+
+    pub(crate) fn write_secure(&self, el: &AtspiRef, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+        let words = self.secure_field_state(el)?;
+        let qt = self.qt_text(el);
+        let offsets = if qt { Offsets::Utf16 } else { Offsets::Scalars };
+        let text = match write {
+            SecureWrite::Replace(text) | SecureWrite::Insert(text, _) => text,
+        };
+        if text.as_bytes().contains(&0) {
+            return Err(BackendError::failed("AT-SPI cannot write a NUL character"));
+        }
+        let err = |e| backend_error(&e, "editing the password field");
+        if matches!(write, SecureWrite::Replace(_)) {
+            if !self.set_text_contents(el, text).map_err(err)? {
+                return Err(BackendError::failed("the toolkit refused to replace the password field"));
+            }
+            return Ok(Some(offsets.of(text)));
+        }
+        let count = self.text_count(el)?;
+        let (start, end) = if matches!(write, SecureWrite::Insert(_, InsertAt::End)) {
+            (count, count)
+        } else {
+            match self.selection_count(el).map_err(err)? {
+                0 if state::has(&words, state::FOCUSED) || count == 0 => {
+                    let caret = self.caret(el)?;
+                    (caret, caret)
+                }
+                1 => self.selection(el, 0).map_err(err)?,
+                _ => return Err(BackendError::unsupported("the password field does not report a usable selection")),
+            }
+        };
+        if start < 0 || end < start || end > count {
+            return Err(BackendError::unsupported("the password field reported an invalid selection"));
+        }
+        let length = i32::try_from(if qt { offsets.of(text) } else { text.len() })
+            .map_err(|_| BackendError::failed("the text is too long for AT-SPI"))?;
+        let expected = (count - (end - start)) as usize + offsets.of(text);
+        if end > start {
+            let deleted = self.call(el, IFACE_EDITABLE_TEXT, "DeleteText", &(start, end))
+                .and_then(|reply| reply.body().deserialize::<bool>())
+                .map_err(err)?;
+            if !deleted || self.text_count(el)? != count - (end - start) {
+                return Err(BackendError::failed("the password selection was not removed; no new text was sent"));
+            }
+        }
+        if !text.is_empty() && !self.insert_text(el, start, text, length).map_err(err)? {
+            return Err(BackendError::failed("the password field refused the text insertion"));
+        }
+        Ok(Some(expected))
     }
 
     pub(crate) fn focused_text_length(&self, el: &AtspiRef) -> BackendResult<Option<usize>> {

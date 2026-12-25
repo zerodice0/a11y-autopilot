@@ -158,10 +158,16 @@ fn run_schema() -> Value {
     let point_or_target = json!({"oneOf":[{"required":["at"],"not":any_target}, {"allOf":[selector,{"not":key("at")}]}]});
     let optional_target = json!({"anyOf":[selector, {"not":any_target}]});
     let activate = json!({"required":["takeover"], "properties":{"takeover":{"const":true}}});
-    let pointer_or_keyboard = json!({"anyOf":[
-        {"required":["background"], "properties":{"background":{"const":true}}},
-        activate,
-    ]});
+    let automatic = crate::policy::Policy::server().takeover != crate::policy::Takeover::Explicit;
+    let pointer_or_keyboard = if automatic {
+        json!({})
+    } else {
+        json!({"anyOf":[
+            {"required":["background"], "properties":{"background":{"const":true}}},
+            activate,
+        ]})
+    };
+    let activation = if automatic { json!({}) } else { activate.clone() };
     let mut target = object(target_properties.clone());
     target["properties"]["var"] = property("string", "Element bound by forEach.");
     target["oneOf"] = json!([key("ref"), query, key("var")]);
@@ -280,7 +286,7 @@ fn run_schema() -> Value {
             step("key", "Press one chord or hold keys together and release them in reverse. A target is focused and verified before input.", &[], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
             step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
             step("paste", "Verify keyboard focus, send Paste and restore the previous clipboard if unchanged. Markdown is rendered as HTML.", &["content","format"], &[pointer_or_keyboard, optional_target]),
-            step("activate", "Bring the window to the front and leave it there; requires takeover.", &[], std::slice::from_ref(&activate)),
+            step("activate", "Bring the window to the front and leave it there if the server permits takeover.", &[], &[activation]),
             step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
             step("window", "Wait for one matching window. titlePattern is an unanchored regex, mutually exclusive with title.", &[], &[required_any(&["title","titlePattern","app"]), json!({"not":{"required":["title","titlePattern"]}})]),
@@ -317,6 +323,8 @@ fn run_schema() -> Value {
                 },
             }},
             "settleMs":range(0,MAX_WAIT_MS,1000),
+            "waitForIdleMs":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS,"default":0,"description":"Require this much user keyboard and click inactivity, with no held keys or buttons, before takeover."},
+            "idleTimeoutMs":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS,"default":30000,"description":"Maximum wait for idle input before refusing takeover."},
             "showCursor":{"type":"boolean","default":false,"description":"Show a separate click-through cursor for pointer steps and accessibility presses."},
             "observe":{"enum":[true,"diff"],"description":"Observe the final window after the plan, even when an item fails. Use true for a full tree or \"diff\" for changes since the previous observation."},
             "stopOnMismatch":{"type":"boolean","default":false,"description":"Stop starting items on failure. In unordered plans, items already in flight can finish."},
@@ -453,7 +461,7 @@ pub fn definitions() -> Value {
         tool("desktop_find", "Find elements", "Find controls within a window or app. Use focused: true without a window for system focus, or display with at for hit testing; both return the associated window and element.", find, true, false, true),
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
         tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
-        tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, or both. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
+        tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, both, or a server-owner delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
         tool("desktop_screenshot", "Capture a window or display", "Returns a PNG and a frame id for coordinate input. Use display: all for the virtual desktop. Region takes pixels of an earlier frame without replacing the default frame. saveTo writes a new PNG; image: false returns metadata only.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896),"saveTo":property("string","Absolute path to a new .png file."),"image":{"type":"boolean","default":true}}),true), false, false, false),
         tool("desktop_record", "Record frames or system audio", "Sample a window or display on an interval. Returns frame ids and either a contact sheet of changed frames or individual saved PNGs. Audio records system playback only to a new WAV and requires operator opt-in.", record, false, false, false),
         tool("desktop_annotate", "Annotate a window", "Show or replace click-through marks without taking focus. Use screenshot pixels or element refs. Render returns only transparent marks without presenting them; clear removes them.", select_window(super::annotate::schema(), false), false, false, false),

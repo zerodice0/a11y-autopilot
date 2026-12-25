@@ -63,6 +63,14 @@ pub(super) fn input_watch_support() -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
+    let mut idle = idle::Idle::open()?;
+    idle.subscribe(quiet.as_millis() as u32)?;
+    let mut probe = crate::backend::IdleCheck::new(move || idle.is_idle());
+    probe.warning = Some("The Wayland compositor reports inactivity, but held keys, modifiers and mouse buttons could not be checked.");
+    Ok(probe)
+}
+
 pub fn displays() -> BackendResult<Vec<DisplayInfo>> {
     if umbriel::session() {
         umbriel::displays()
@@ -655,6 +663,8 @@ impl Takeover {
     fn check_password(&self, active: &Window) -> Outcome {
         if let Some(root) = self.focused_root(active)? {
             scan_password_fields(&self.bus, &root).1?;
+        } else if crate::policy::has_secure_recipient::<AtspiRef>() {
+            return Err(password::PasswordCheck::WrongRecipient.into());
         }
         Ok(())
     }
@@ -1310,7 +1320,7 @@ impl InputSession for Takeover {
             let snapshot = kwin.snapshot().map_err(TakeoverError::failed)?;
             if let Some(window) = snapshot.active_window().filter(|window| window.xwayland) {
                 let compositor = kwin.pid().map_err(TakeoverError::failed)?;
-                self.ready(None, true)?;
+                self.ready(None, !crate::policy::has_secure_recipient::<AtspiRef>())?;
                 let app = u32::try_from(window.pid)
                     .ok()
                     .filter(|&pid| pid != 0)
@@ -1321,7 +1331,7 @@ impl InputSession for Takeover {
                     .map_err(|e| text_unavailable(&e))?;
                 self.xwayland_text = Some((window.id.clone(), route));
             } else if printable {
-                self.ready_for(None, true, true)?;
+                self.ready_for(None, !crate::policy::has_secure_recipient::<AtspiRef>(), true)?;
                 if let Input::Portal(portal) = &mut self.input {
                     if !portal.has_committed_text()? {
                         return Err(text_unavailable(

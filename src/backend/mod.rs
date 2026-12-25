@@ -9,6 +9,7 @@
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::image::Pixels;
 use std::io::Write;
@@ -447,6 +448,24 @@ pub trait InputGuard: Send {
     fn warnings(&self) -> Vec<String>;
 }
 
+/// A read-only seat probe; `warning` records when the platform can observe
+/// inactivity but cannot establish that every key and button is released.
+pub struct IdleCheck {
+    pub idle: Box<dyn FnMut() -> Result<bool, String>>,
+    pub warning: Option<&'static str>,
+}
+
+impl IdleCheck {
+    pub fn new(idle: impl FnMut() -> Result<bool, String> + 'static) -> Self {
+        Self { idle: Box::new(idle), warning: None }
+    }
+}
+
+pub enum SecureWrite<'a> {
+    Replace(&'a str),
+    Insert(&'a str, InsertAt),
+}
+
 /// Guard for platforms without a way to observe global input.
 pub struct NoGuard;
 
@@ -665,6 +684,15 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     fn set_value(&self, el: &Self::Element, value: &ValueArg) -> BackendResult<()>;
+
+    /// Secure writes never read the text. Return the expected length if known.
+    fn write_secure(&self, _el: &Self::Element, _write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+        Err(BackendError::unsupported("this backend cannot edit a password field without reading it"))
+    }
+
+    fn secure_length(&self, _el: &Self::Element) -> Option<usize> {
+        None
+    }
 
     fn set_value_verified(
         &self,
@@ -951,6 +979,10 @@ pub trait Backend: Send + Sync + 'static {
         Err(TakeoverError::unavailable(
             "this backend cannot send synthetic input",
         ))
+    }
+
+    fn idle_check(&self, _quiet: Duration) -> Result<IdleCheck, String> {
+        Err("this backend cannot observe both user activity and held input".into())
     }
 
     /// The element's frame on the screen, or `None` when it has none. `window` is

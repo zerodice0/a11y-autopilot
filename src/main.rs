@@ -41,6 +41,9 @@ Commands:
 
 Environment:
   A11Y_AUTOPILOT_ALLOW_AUDIO          set to 1 to enable system playback recording (default off)
+  A11Y_AUTOPILOT_ALLOW_SECURE_INPUT   set to 1 to allow writes to explicit password fields (never reads)
+                                      and input during macOS Secure Event Input (Esc is not observable)
+  A11Y_AUTOPILOT_TAKEOVER             refuse, fallback, foreground, or always (default: explicit per step)
   A11Y_AUTOPILOT_LOCK_FILE            input lock path (default ~/.cache/a11y-autopilot/input.lock)
   A11Y_AUTOPILOT_RELAY_SOCKET         browser relay socket (default ~/.cache/a11y-autopilot/relay.sock)
   A11Y_AUTOPILOT_NATIVE_HOSTS_DIR     where install writes the native messaging host manifest

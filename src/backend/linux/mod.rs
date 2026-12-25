@@ -38,7 +38,7 @@ use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, Change, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession,
     InsertAt, InstalledApp, NoGuard, NodeInfo, OpenRequest, Opened, Position, ReadOpts, Rect,
-    Reports, ScreenHit, SessionTarget, States, TakeoverError, TextUnit, Tree, ValueArg, ValueRead, WindowInfo,
+    Reports, ScreenHit, SecureWrite, SessionTarget, States, TakeoverError, TextUnit, Tree, ValueArg, ValueRead, WindowInfo,
     WindowState,
 };
 use crate::roles::role_carries_value;
@@ -716,6 +716,14 @@ impl Backend for LinuxBackend {
         self.bus()?.set_control_value(el, value)
     }
 
+    fn write_secure(&self, el: &AtspiRef, write: SecureWrite<'_>) -> BackendResult<Option<usize>> {
+        self.bus()?.write_secure(el, write)
+    }
+
+    fn secure_length(&self, el: &AtspiRef) -> Option<usize> {
+        self.bus().ok()?.secure_length(el)
+    }
+
     fn set_value_verified(
         &self,
         el: &AtspiRef,
@@ -1218,6 +1226,14 @@ impl Backend for LinuxBackend {
             SessionKind::Wayland => Box::new(self.wayland_activity.clone()),
             SessionKind::X11 => x11::input_guard(app),
             SessionKind::Headless => Box::new(NoGuard),
+        }
+    }
+
+    fn idle_check(&self, quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
+        match session_kind() {
+            SessionKind::X11 => x11::idle_check(quiet),
+            SessionKind::Wayland => wayland::idle_check(quiet),
+            _ => Err(NO_DISPLAY.into()),
         }
     }
 

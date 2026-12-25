@@ -244,6 +244,7 @@ pub struct Engine<B: Backend> {
     pub(crate) backend: Arc<B>,
     pub(crate) overlay: crate::overlay::Overlay<B>,
     pub(crate) cfg: EngineConfig,
+    pub(crate) policy: crate::policy::Policy,
     pub(crate) refs: Mutex<RefTable<B::Element>>,
     windows: Mutex<WindowRegistry<B::Element>>,
     observed: Mutex<HashMap<u32, Observed>>,
@@ -266,6 +267,7 @@ impl<B: Backend> Engine<B> {
             backend,
             overlay,
             cfg,
+            policy: crate::policy::Policy::server(),
             refs: Mutex::new(RefTable::new()),
             windows: Mutex::new(WindowRegistry::new()),
             observed: Mutex::new(HashMap::new()),
@@ -278,6 +280,10 @@ impl<B: Backend> Engine<B> {
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    pub(crate) fn takeover_policy(&self) -> crate::policy::Takeover {
+        self.policy.takeover
     }
 
     /// Reads an element and drops the value of secure fields even if a backend

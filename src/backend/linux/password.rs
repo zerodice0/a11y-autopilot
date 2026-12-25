@@ -14,6 +14,7 @@ const PASSWORD_SCAN_BUDGET: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PasswordCheck {
     Focused,
+    WrongRecipient,
     Disappeared,
     TimedOut,
     NodeLimit,
@@ -27,6 +28,12 @@ impl From<PasswordCheck> for TakeoverError {
                 return Self::new(
                     Kind::SecureField,
                     "the focused element is a password field; nothing was sent",
+                )
+            }
+            PasswordCheck::WrongRecipient => {
+                return Self::new(
+                    Kind::SecureField,
+                    "the explicitly targeted password field does not have keyboard focus; nothing was sent",
                 )
             }
             PasswordCheck::Disappeared => {
@@ -80,13 +87,22 @@ impl PasswordScan {
         if let Some(reason) = self.failure {
             return Err(reason);
         }
+        let mut explicit_focus = false;
         for field in &self.fields {
             let words = read(field).map_err(|err| classify(&err))?;
             if state::has(&words, state::FOCUSED) {
-                return Err(PasswordCheck::Focused);
+                if crate::policy::secure_recipient(field) == Some(true) {
+                    explicit_focus = true;
+                } else {
+                    return Err(PasswordCheck::Focused);
+                }
             }
         }
-        Ok(())
+        if crate::policy::has_secure_recipient::<AtspiRef>() && !explicit_focus {
+            Err(PasswordCheck::WrongRecipient)
+        } else {
+            Ok(())
+        }
     }
 }
 

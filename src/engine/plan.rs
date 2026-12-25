@@ -351,6 +351,7 @@ pub struct RunArgs {
     pub show_cursor: bool,
     pub observe: Option<RunObserve>,
     pub unordered: bool,
+    pub(crate) idle: crate::policy::IdleWait,
 }
 
 impl RunArgs {
@@ -816,7 +817,7 @@ fn text_match(o: &Obj, p: &str) -> Result<TextMatch, String> {
     Ok(TextMatch::All)
 }
 
-pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
+pub(super) fn parse_step(v: &Value, p: &str, automatic_delivery: bool) -> Result<Step, String> {
     let o = object(v, p)?;
     let name = o
         .get("op")
@@ -835,7 +836,7 @@ pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
         lower.as_str(),
         "click" | "move" | "drag" | "scroll" | "key" | "type" | "paste"
     );
-    if needs_delivery && delivery == Delivery::default() {
+    if needs_delivery && !automatic_delivery && delivery == Delivery::default() {
         return Err(format!(
             "{p}.takeover: {name} needs \"background\": true, \"takeover\": true, or both"
         ));
@@ -845,7 +846,7 @@ pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
             return Err(format!("{p}.background: not allowed on {name}"));
         }
         if matches!(lower.as_str(), "activate" | "bringhere") {
-            if !delivery.takeover {
+            if !(delivery.takeover || automatic_delivery && lower == "activate") {
                 return Err(format!("{p}.takeover: {name} needs \"takeover\": true"));
             }
         } else if delivery.takeover {
@@ -1053,7 +1054,12 @@ fn parse_item(v: &Value, index: usize, parser: &mut flow::Parser) -> Result<Item
 }
 
 pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
+    parse_run_args_for(v, crate::policy::Policy::server().takeover)
+}
+
+pub(crate) fn parse_run_args_for(v: &Value, takeover: crate::policy::Takeover) -> Result<RunArgs, String> {
     let o = object(v, "arguments")?;
+    let automatic_delivery = takeover != crate::policy::Takeover::Explicit;
     let get = |key| optional(o, key, |v| nonempty(v, key).map(str::to_owned));
     let window = match (get("window")?, get("app")?, get("display")?) {
         (Some(w), None, None) => WindowRef::Id(w),
@@ -1061,7 +1067,7 @@ pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
         (None, None, Some(d)) => WindowRef::Display(d),
         _ => return Err("window/app/display: give exactly one of window (e.g. w1), app, or display (a display id or active)".into()),
     };
-    let mut parser = flow::Parser::new(matches!(window, WindowRef::Display(_)));
+    let mut parser = flow::Parser::new(matches!(window, WindowRef::Display(_)), automatic_delivery);
     let items = o
         .get("items")
         .and_then(Value::as_array)
@@ -1091,6 +1097,13 @@ pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
             .ok_or_else(|| "unordered: expected a boolean".to_owned())
     })?
     .unwrap_or(false);
+    let idle = crate::policy::IdleWait {
+        quiet: duration(o, "waitForIdleMs", "arguments", MAX_WAIT_MS)?,
+        timeout: Duration::from_millis(
+            optional(o, "idleTimeoutMs", |v| ms(v, "idleTimeoutMs", MAX_WAIT_MS))?
+                .unwrap_or(30_000),
+        ),
+    };
     Ok(RunArgs {
         window,
         items,
@@ -1099,6 +1112,7 @@ pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
         show_cursor,
         observe,
         unordered,
+        idle,
     })
 }
 

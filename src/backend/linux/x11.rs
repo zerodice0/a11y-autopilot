@@ -28,6 +28,7 @@ use crate::backend::takeover::TakeoverError;
 pub use capture::capture;
 pub(super) use capture::stream;
 pub use guard::{input_guard, input_watch_support};
+pub(super) use guard::idle_check;
 pub use input::begin;
 pub(super) use transport::connect;
 pub(super) use wayland::XWaylandText;

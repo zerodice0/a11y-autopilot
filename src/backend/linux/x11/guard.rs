@@ -13,10 +13,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xinput::{ConnectionExt as _, Device, EventMask, KeyEventFlags, XIEventMask};
+use x11rb::protocol::xinput::{ConnectionExt as _, Device, DeviceType, EventMask, KeyEventFlags, XIEventMask};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -61,6 +61,7 @@ pub(super) struct Watch {
     last_escape: Option<u32>,
     interrupted: Option<Interruption>,
     warning: Option<String>,
+    last_keyboard_or_click: Option<Instant>,
 }
 
 impl Watch {
@@ -145,6 +146,7 @@ impl Watch {
             interrupted: None,
             warning,
             own_held_keys: HashSet::new(),
+            last_keyboard_or_click: None,
         })
     }
 
@@ -204,6 +206,9 @@ impl Watch {
             }
             if xtest && is_key && repeat && self.own_held_keys.contains(&detail) {
                 continue;
+            }
+            if let Some(last) = &mut self.last_keyboard_or_click {
+                *last = Instant::now();
             }
             if is_key && !repeat && Some(detail) == self.escape {
                 if self
@@ -416,6 +421,40 @@ impl InputGuard for Guard {
             )
             .collect()
     }
+}
+
+pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
+    let mut watch = Watch::start(None)?;
+    if require_xi2(&watch.server.conn)? == 0 {
+        return Err("XInput 2.0 cannot observe input during another client's device grab".into());
+    }
+    let devices = x(
+        x(watch.server.conn.xinput_xi_query_device(Device::ALL_MASTER), "listing X11 seats")?.reply(),
+        "listing X11 seats",
+    )?;
+    let mut pointers = devices.infos.iter().filter(|device| device.type_ == DeviceType::MASTER_POINTER);
+    let pointer = pointers.next().filter(|_| pointers.next().is_none())
+        .ok_or("cannot verify keyboard state on a display with more than one X11 seat")?
+        .deviceid;
+    watch.last_keyboard_or_click = Some(Instant::now());
+    Ok(crate::backend::IdleCheck::new(move || {
+        watch.drain(None)?;
+        if watch.last_keyboard_or_click.is_some_and(|last| last.elapsed() < quiet) {
+            return Ok(false);
+        }
+        let server = &watch.server;
+        let keys = x(x(server.conn.query_keymap(), "checking for held X11 keys")?.reply(), "checking for held X11 keys")?;
+        let state = x(
+            x(server.conn.xinput_xi_query_pointer(server.root, pointer), "checking for held X11 buttons")?.reply(),
+            "checking for held X11 buttons",
+        )?;
+        let held = keys.keys.iter().any(|&word| word != 0)
+            || state.buttons.iter().any(|&word| word != 0)
+            || state.mods.base != 0
+            || state.mods.latched != 0;
+        watch.drain(None)?;
+        Ok(!held && watch.last_keyboard_or_click.is_some_and(|last| last.elapsed() >= quiet))
+    }))
 }
 
 pub fn input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {

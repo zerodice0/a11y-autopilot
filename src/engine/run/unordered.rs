@@ -94,6 +94,8 @@ impl<B: Backend> Engine<B> {
             reads: BTreeMap::new(),
             flow: PlanFlow::default(),
             warnings: Vec::new(),
+            idle: IdleWait::default(),
+            lease: None,
         };
         let worker = || {
             let mut completed = Vec::new();
@@ -117,7 +119,7 @@ impl<B: Backend> Engine<B> {
                 {
                     *next.lock().unwrap() = total;
                 }
-                completed.push((i, ctx.step, result));
+                completed.push((i, ctx.step, result, ctx.warnings));
             }
             completed
         };
@@ -131,9 +133,14 @@ impl<B: Backend> Engine<B> {
             }
             outcomes
         });
-        outcomes.sort_unstable_by_key(|(i, _, _)| *i);
-        for (i, step, result) in outcomes {
+        outcomes.sort_unstable_by_key(|(i, _, _, _)| *i);
+        for (i, step, result, warnings) in outcomes {
             record_item(report, &args.items[i], step, result);
+            for warning in warnings {
+                if !parent.warnings.contains(&warning) {
+                    parent.warnings.push(warning);
+                }
+            }
         }
         report.warnings = parent.warnings;
     }

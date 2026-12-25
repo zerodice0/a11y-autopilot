@@ -211,6 +211,12 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
             "userInputWatch": capability(capabilities.user_input_watch),
         },
     });
+    if engine.takeover_policy() != crate::policy::Takeover::Explicit {
+        value["takeoverPolicy"] = json!(engine.takeover_policy().name());
+    }
+    if engine.policy.allow_secure_input {
+        value["capabilities"]["secureFieldInput"] = json!(true);
+    }
     match engine.find_windows(&WindowFilter::default()) {
         Ok(windows) => {
             let refs: Vec<_> = windows.iter().map(|(_, w)| w).collect();

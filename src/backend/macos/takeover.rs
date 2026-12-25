@@ -239,7 +239,7 @@ pub struct MacTakeover {
 /// Starts a banner-backed takeover of a window or the current screen.
 pub fn begin(target: SessionTarget<'_, AxElement>) -> Result<MacTakeover, TakeoverError> {
     support()?;
-    if synth::secure_input_enabled() {
+    if synth::secure_input_blocked() {
         return Err(secure_input_error());
     }
     let mut synth = Synth::new().map_err(TakeoverError::failed)?;
@@ -436,13 +436,32 @@ pub(super) fn check_focus(focused: &AxElement) -> Result<(), TakeoverError> {
             "cannot read the focused element (AXError {code}); nothing was sent"
         ))
     })?;
-    if text(&subrole).as_deref() == Some("AXSecureTextField") {
+    if text(&subrole).as_deref() == Some("AXSecureTextField")
+        && crate::policy::secure_recipient(focused) != Some(true)
+    {
         return Err(TakeoverError::new(
             Kind::SecureField,
             "the focused element is a password field; nothing was sent",
         ));
     }
     Ok(())
+}
+
+pub(super) fn check_secure_recipient(app: &AxElement) -> Result<(), TakeoverError> {
+    if !crate::policy::has_secure_recipient::<AxElement>() {
+        return Ok(());
+    }
+    let focused = app.element_attribute("AXFocusedUIElement").ok().flatten();
+    if focused.as_ref().is_some_and(|el| {
+        crate::policy::secure_recipient(el) == Some(true)
+            && super::value::is_secure(el).is_ok_and(|secure| secure)
+    }) {
+        return Ok(());
+    }
+    Err(TakeoverError::new(
+        Kind::SecureField,
+        "the explicit password field does not have keyboard focus; nothing was sent",
+    ))
 }
 
 pub(super) fn on_screen(displays: &[synth::CgRect], at: CgPoint) -> Result<(), TakeoverError> {
@@ -546,7 +565,7 @@ impl Guard {
         if !self.visible_banner() {
             return Err(hidden_banner());
         }
-        if synth::secure_input_enabled() {
+        if synth::secure_input_blocked() {
             return Err(secure_input_error());
         }
         let front = frontmost_pid().ok_or_else(|| {
@@ -577,6 +596,7 @@ impl Guard {
                     ));
                 }
                 check_focused_element(&target.app)?;
+                check_secure_recipient(&target.app)?;
             }
         } else {
             if expected_front.is_some_and(|pid| keyboard_app != pid) {

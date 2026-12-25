@@ -295,6 +295,111 @@ fn secure_field_values_never_leave_the_engine() {
 }
 
 #[test]
+fn operator_secure_policy_writes_only_an_explicit_password_target() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let field = fake.with(|s| {
+        let field = s.add_node(Some(c.window), "securetextfield", Some("Password"));
+        s.nodes[field].secure = true;
+        s.nodes[field].value = Some("old-password".into());
+        s.takeover.focused_secure = true;
+        s.leak_secure_values = true;
+        field
+    });
+    let mut e = engine(fake, "secure-opt-in");
+    e.policy.allow_secure_input = true;
+    let w = first_window(&e);
+    let selector = json!({"role": "securetextfield", "name": "Password"});
+    let result = run(&e, json!({"window":w,"observe":true,"items":[
+        {"steps":[{"op":"setValue","target":selector,"value":"new-password"}]},
+        {"steps":[{"op":"insertText","target":selector,"text":"-extension"}]},
+        {"steps":[{"op":"type","target":selector,"text":"-typed","takeover":true}]},
+        {"steps":[{"op":"key","target":selector,"key":"left","takeover":true}]},
+        {"steps":[{"op":"type","text":"never-delivered","takeover":true}]},
+        {"steps":[{"op":"read","target":selector}]},
+        {"expect":{"target":selector,"equals":"new-password-extension-typed"}}
+    ]}));
+    assert_eq!(result.done, 4, "{result:?}");
+    assert_eq!(result.failures.iter().map(|f| f.reason.as_str()).collect::<Vec<_>>(), ["secure_field"; 3]);
+    assert!(result.warnings.iter().any(|w| w.contains("length-only")));
+    let serialized = result.to_json().to_string();
+    for secret in ["old-password", "new-password", "-extension", "-typed", "never-delivered"] {
+        assert!(!serialized.contains(secret));
+    }
+    assert_eq!(e.backend.with(|s| s.nodes[field].value.as_ref().unwrap().len()), 28);
+    assert_eq!(e.backend.with(|s| s.takeover.inputs.len()), 2);
+}
+
+#[test]
+fn operator_takeover_policy_selects_only_authorized_delivery() {
+    use crate::policy::Takeover;
+    for (policy, focused, background_available, background, takeover, failure) in [
+        (Takeover::Refuse, false, false, true, false, Some("takeover_refused")),
+        (Takeover::Refuse, true, true, true, false, None),
+        (Takeover::Fallback, false, true, true, false, None),
+        (Takeover::Fallback, false, false, true, true, None),
+        (Takeover::Foreground, false, true, true, false, None),
+        (Takeover::Foreground, true, true, false, true, None),
+        (Takeover::Always, false, true, false, true, None),
+    ] {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        fake.with(|s| {
+            s.window_states.insert(c.window, WindowState { focused, ..WindowState::default() });
+            s.background.available = background_available;
+        });
+        let mut e = engine(fake, "takeover-policy");
+        e.policy.takeover = policy;
+        let plan = super::plan::parse_run_args_for(&json!({"window":first_window(&e),"items":[
+            {"steps":[{"op":"key","key":"x"}]}
+        ]}), policy).unwrap();
+        let result = e.run(&plan, &CancelToken::new()).unwrap();
+        assert_eq!(result.failures.first().map(|failure| failure.reason.as_str()), failure, "{result:?}");
+        e.backend.with(|s| {
+            assert_eq!(s.takeover.count("background:try:Calculator") == 1, background, "{policy:?}");
+            assert_eq!(s.takeover.count("banner:start") == 1, takeover, "{policy:?}");
+            assert_eq!(s.takeover.inputs.len(), usize::from(failure.is_none()));
+        });
+    }
+}
+
+#[test]
+fn operator_idle_wait_rechecks_and_never_starts_on_timeout_or_cancellation() {
+    for (samples, timeout, cancel, failure) in [
+        (vec![true, false, true], 200, false, None),
+        (vec![false], 20, false, Some("user_active")),
+        (vec![], 200, false, Some("user_activity_unavailable")),
+        (vec![false], 2000, true, None),
+    ] {
+        let fake = FakeBackend::new();
+        calc(&fake);
+        fake.with(|s| s.takeover.idle = samples.into());
+        let e = engine(fake, "takeover-idle");
+        let plan = parse_run_args(&json!({
+            "window": first_window(&e), "waitForIdleMs": 10, "idleTimeoutMs": timeout,
+            "items": [{"steps": [{"op":"key", "key":"x", "takeover":true}]}]
+        })).unwrap();
+        let token = CancelToken::new();
+        let report = thread::scope(|scope| {
+            if cancel {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(15));
+                    token.cancel();
+                });
+            }
+            e.run(&plan, &token).unwrap()
+        });
+        assert_eq!(report.failures.first().map(|f| f.reason.as_str()), failure, "{report:?}");
+        assert_eq!(report.stopped.is_some(), cancel);
+        e.backend.with(|s| {
+            let sent = !cancel && failure.is_none();
+            assert_eq!(s.takeover.count("banner:start"), usize::from(sent));
+            assert_eq!(s.takeover.inputs.len(), usize::from(sent));
+        });
+    }
+}
+
+#[test]
 fn run_presses_and_checks_expectations() {
     let fake = FakeBackend::new();
     let c = calc(&fake);

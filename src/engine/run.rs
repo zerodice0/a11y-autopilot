@@ -26,12 +26,13 @@ use super::{Engine, ObserveOptions, ToolError};
 use crate::backend::takeover::TextSender;
 use crate::backend::{
     ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, InputSession, Interruption,
-    NodeInfo, ReadOpts, Rect, SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind,
+    NodeInfo, ReadOpts, Rect, SecureWrite, SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind,
     Tree, ValueRead, WindowInfo,
 };
 use crate::cancel::CancelToken;
 use crate::keys::{Key, KeyCombo, Modifiers};
-use crate::lock::LockError;
+use crate::lock::{LockError, LockGuard};
+use crate::policy::{self, IdleWait, Takeover};
 use crate::roles::normalize_role;
 use crate::safety;
 
@@ -443,7 +444,7 @@ enum PreparedInput<'a, E> {
     None,
     Point(PreparedPoint<'a, E>),
     Path(Vec<PreparedPoint<'a, E>>),
-    Focus(Resolved<E>),
+    Focus(Resolved<E>, bool),
 }
 
 #[derive(Clone)]
@@ -471,6 +472,22 @@ impl<E> Current<E> {
     }
 }
 
+struct RunLease {
+    #[cfg(target_os = "macos")]
+    _releases: crate::backend::macos::release_guard::Guard,
+    _lock: LockGuard,
+}
+
+impl From<LockGuard> for RunLease {
+    fn from(lock: LockGuard) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            _releases: crate::backend::macos::release_guard::install(lock.raw_fd()),
+            _lock: lock,
+        }
+    }
+}
+
 struct RunCtx<'a, E> {
     current: Current<E>,
     tracked: Option<Tracked<E>>,
@@ -492,6 +509,8 @@ struct RunCtx<'a, E> {
     reads: BTreeMap<String, String>,
     flow: PlanFlow<E>,
     warnings: Vec<String>,
+    idle: IdleWait,
+    lease: Option<RunLease>,
 }
 
 impl<E> RunCtx<'_, E> {
@@ -514,6 +533,12 @@ impl<E> RunCtx<'_, E> {
         guarded(self.cancel, self.guard.as_mut(), |stop| {
             action(slot.active(), stop)
         })
+    }
+
+    fn warn(&mut self, warning: &str) {
+        if !self.warnings.iter().any(|existing| existing == warning) {
+            self.warnings.push(warning.into());
+        }
     }
 
     fn end_sessions(&mut self) {
@@ -589,7 +614,7 @@ impl<B: Backend> Engine<B> {
             return Ok(report);
         }
         // Refuse a plan that needs synthetic input before anything of it runs.
-        if args.uses_takeover() {
+        if self.takeover_policy() == Takeover::Explicit && args.uses_takeover() {
             self.backend
                 .takeover_support()
                 .map_err(|e| ToolError::new(e.kind.reason(), e.message))?;
@@ -626,8 +651,6 @@ impl<B: Backend> Engine<B> {
             }
         };
 
-        #[cfg(target_os = "macos")]
-        let releases = crate::backend::macos::release_guard::install(lock.raw_fd());
         let _power_hold = self.backend.operation_power_hold();
         let app = current.window().ok().map(|(_, window)| &window.app);
         if let Some(app) = app {
@@ -667,6 +690,8 @@ impl<B: Backend> Engine<B> {
             reads: BTreeMap::new(),
             flow: PlanFlow::default(),
             warnings,
+            idle: args.idle,
+            lease: Some(lock.into()),
         };
 
         if args.unordered && args.items.len() > 1 {
@@ -675,9 +700,6 @@ impl<B: Backend> Engine<B> {
             *self.pending_read.lock().unwrap() = Some(super::settle::Pending {
                 since: Instant::now(), window,
             });
-            #[cfg(target_os = "macos")]
-            drop(releases);
-            drop(lock);
             self.finish_run_report(&mut report, args.observe, started, cancel);
             return Ok(report);
         }
@@ -688,7 +710,7 @@ impl<B: Backend> Engine<B> {
             let limit = matches!(&result, Err(Flow::Fail(f)) if f.reason == "step_limit");
             if record_item(&mut report, item, ctx.step, result) {
                 ctx.flow.locate_failure(&mut report, ctx.step);
-                if limit || args.stop_on_mismatch || report.stopped.is_some() {
+                if limit || args.stop_on_mismatch || report.stopped.is_some() || ctx.lease.is_none() {
                     break;
                 }
             }
@@ -711,9 +733,6 @@ impl<B: Backend> Engine<B> {
         report.skipped = std::mem::take(&mut ctx.flow.skipped);
         report.warnings = std::mem::take(&mut ctx.warnings);
         drop(ctx);
-        #[cfg(target_os = "macos")]
-        drop(releases);
-        drop(lock);
         self.finish_run_report(&mut report, args.observe, started, cancel);
         Ok(report)
     }
@@ -758,12 +777,92 @@ impl<B: Backend> Engine<B> {
                 ctx.background.start(|| self.backend.begin_background(win))
             }
             Route::Takeover => {
+                self.check_takeover_allowed()?;
+                if matches!(ctx.takeover, SessionSlot::NotStarted) && !ctx.idle.quiet.is_zero() {
+                    self.wait_for_idle(ctx)?;
+                }
                 let target = match &ctx.current {
                     Current::Window(_, win) => SessionTarget::Window(win),
                     Current::Display(_) => SessionTarget::Screen,
                 };
                 ctx.takeover.start(|| self.backend.begin_takeover(target))
             }
+        }
+    }
+
+    fn check_takeover_allowed(&self) -> Result<(), Flow> {
+        if self.takeover_policy() == Takeover::Refuse {
+            return Err(fail("takeover_refused", policy::TAKEOVER_REFUSAL));
+        }
+        Ok(())
+    }
+
+    fn wait_for_idle(&self, ctx: &mut RunCtx<'_, B::Element>) -> Result<(), Flow> {
+        use crate::backend::NoGuard;
+        let unavailable = |detail| fail("user_activity_unavailable", detail);
+        let timeout = || fail("user_active", "the user did not release input and remain idle before the timeout; no takeover began");
+        let deadline = Instant::now() + ctx.idle.timeout;
+        ctx.end_sessions();
+        ctx.guard = Box::new(NoGuard);
+        drop(ctx.lease.take());
+        let mut probe = self.backend.idle_check(ctx.idle.quiet).map_err(unavailable)?;
+        if let Some(warning) = probe.warning {
+            ctx.warn(warning);
+        }
+        let idle = &mut probe.idle;
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Err(Flow::Stop(StopReason::Cancelled));
+            }
+            if idle().map_err(unavailable)? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let lock = match self.lock.acquire(remaining.min(self.cfg.lock_timeout), || ctx.cancel.is_cancelled()) {
+                    Ok(lock) => lock,
+                    Err(LockError::Busy) if Instant::now() >= deadline => break Err(timeout()),
+                    Err(LockError::Busy) => return Err(Flow::Stop(StopReason::InputBusy)),
+                    Err(LockError::Cancelled) => return Err(Flow::Stop(StopReason::Cancelled)),
+                    Err(LockError::Io(e)) => return Err(fail("lock_error", e.to_string())),
+                };
+                if idle().map_err(unavailable)? {
+                    let app = ctx.current.window().ok().map(|(_, w)| &w.app);
+                    let guard = self.backend.input_guard(app);
+                    if ctx.cancel.is_cancelled() {
+                        return Err(Flow::Stop(StopReason::Cancelled));
+                    }
+                    if idle().map_err(unavailable)? && Instant::now() <= deadline {
+                        ctx.lease = Some(lock.into());
+                        ctx.guard = guard;
+                        ctx.warnings.extend(ctx.guard.warnings());
+                        return self.check_stop(ctx);
+                    }
+                }
+                drop(lock);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timeout());
+            }
+            thread::sleep(left.min(self.cfg.poll_interval));
+        }
+    }
+
+    fn effective_delivery(&self, ctx: &RunCtx<'_, B::Element>, delivery: Delivery) -> Delivery {
+        let takeover = Delivery { background: false, takeover: true };
+        let fallback = Delivery { background: true, takeover: true };
+        match self.takeover_policy() {
+            Takeover::Explicit => delivery,
+            Takeover::Refuse if delivery == Delivery::default() => Delivery { background: true, takeover: false },
+            Takeover::Refuse => delivery,
+            _ if matches!(ctx.current, Current::Display(_)) => takeover,
+            Takeover::Always => takeover,
+            Takeover::Foreground => {
+                let is_focused = ctx.current.window().is_ok_and(|(_, window)| {
+                    self.backend.window_states(&[window]).first().is_some_and(|state| state.focused)
+                });
+                if is_focused { takeover } else { fallback }
+            }
+            Takeover::Fallback if delivery == Delivery::default() => fallback,
+            Takeover::Fallback => delivery,
         }
     }
 
@@ -825,6 +924,7 @@ impl<B: Backend> Engine<B> {
                 Ok(())
             }
             Op::BringHere => {
+                self.check_takeover_allowed()?;
                 self.check_stop(ctx)?;
                 ctx.end_sessions();
                 let (id, win) = ctx.current.window()?;
@@ -875,6 +975,11 @@ impl<B: Backend> Engine<B> {
             | Op::Key { .. }
             | Op::Type(_)
             | Op::Paste { .. } => {
+                if matches!(ctx.current, Current::Display(_))
+                    || (step.delivery.takeover && !step.delivery.background)
+                {
+                    self.check_takeover_allowed()?;
+                }
                 let input = self.prepare_input(ctx, step)?;
                 let before = step
                     .menu
@@ -882,9 +987,33 @@ impl<B: Backend> Engine<B> {
                     .map(|_| self.open_menus(ctx))
                     .transpose()?;
                 self.check_cancel(ctx)?;
-                let route = self.deliver(ctx, step.delivery, |ctx, route| {
-                    self.synthetic_step(ctx, step, &input, route)
-                })?;
+                let delivery = self.effective_delivery(ctx, step.delivery);
+                let secure = match &input {
+                    PreparedInput::Focus(resolved, true) => Some(&resolved.element),
+                    _ => None,
+                };
+                let route = if let Some(element) = secure {
+                    if matches!(&step.op, Op::Paste { .. }) {
+                        return Err(fail("secure_field", "paste cannot write to a password field; use type, setValue or insertText"));
+                    }
+                    if matches!(&step.op, Op::Type(text) if text.contains(['\r', '\n', '\t'])) {
+                        return Err(fail("invalid_step", "type cannot send focus-changing control characters to an explicit password field; use key for a separate action"));
+                    }
+                    let before = self.backend.secure_length(element);
+                    let result = policy::with_secure_recipient(element, || {
+                        self.deliver(ctx, delivery, |ctx, route| self.synthetic_step(ctx, step, &input, route))
+                    });
+                    self.focus_changed(ctx, Some(PendingFocus::secure(element.clone())));
+                    let route = result.map_err(protect_secure_error)?;
+                    let expected = match &step.op {
+                        Op::Type(text) => before.and_then(|n| n.checked_add(self.backend.text_unit(element).of(text))),
+                        _ => None,
+                    };
+                    self.confirm_secure_length(ctx, element, before, expected, matches!(step.op, Op::Key { .. }))?;
+                    route
+                } else {
+                    self.deliver(ctx, delivery, |ctx, route| self.synthetic_step(ctx, step, &input, route))?
+                };
                 if let Some((path, before)) = step.menu.as_ref().zip(before) {
                     self.finish_menu(ctx, path, &before, Some(route), Delivery::default())?;
                 }
@@ -911,6 +1040,11 @@ impl<B: Backend> Engine<B> {
                 }
                 match op {
                     Op::Press | Op::Perform(_) => {
+                        if matches!(op, Op::Perform(action)
+                            if action.eq_ignore_ascii_case("raise") || action.eq_ignore_ascii_case("axraise"))
+                        {
+                            self.check_takeover_allowed()?;
+                        }
                         check_not_secure(&resolved, &info)?;
                         let pending = self.before_focus_change(ctx, FocusRisk::Possible);
                         if let (Op::Press, Some(path)) = (op, step.menu.as_deref()) {
@@ -982,6 +1116,12 @@ impl<B: Backend> Engine<B> {
                         result.map_err(|e| backend_flow(e, &resolved.label))
                     }
                     Op::SetValue(value) => {
+                        if info.secure && self.policy.allow_secure_input {
+                            let crate::backend::ValueArg::Text(text) = value else {
+                                return Err(fail("invalid_step", "password fields require a string value"));
+                            };
+                            return self.secure_write(ctx, &resolved.element, SecureWrite::Replace(text));
+                        }
                         check_not_secure(&resolved, &info)?;
                         self.check_stop(ctx)?;
                         self.backend
@@ -989,6 +1129,9 @@ impl<B: Backend> Engine<B> {
                             .map_err(|e| backend_flow(e, &resolved.label))
                     }
                     Op::InsertText { text, at } => {
+                        if info.secure && self.policy.allow_secure_input {
+                            return self.secure_write(ctx, &resolved.element, SecureWrite::Insert(text, *at));
+                        }
                         check_not_secure(&resolved, &info)?;
                         self.backend
                             .insert_text(&resolved.element, text, *at)
@@ -1010,10 +1153,10 @@ impl<B: Backend> Engine<B> {
                             .map_err(|e| backend_flow(e, &resolved.label))
                     }
                     Op::Read(alias) => {
-                        check_not_secure(&resolved, &info)?;
+                        self.check_readable(&resolved, &info)?;
                         let info =
                             verify_read(&resolved, self.read_node(&resolved.element, VALUE_OPTS))?;
-                        check_not_secure(&resolved, &info)?;
+                        self.check_readable(&resolved, &info)?;
                         let key = match alias {
                             Some(key) => key.clone(),
                             None => read_key(
@@ -1032,6 +1175,54 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+    }
+
+    fn check_readable(&self, resolved: &Resolved<B::Element>, info: &NodeInfo) -> Result<(), Flow> {
+        if self.policy.allow_secure_input && info.secure {
+            return Err(fail("secure_field", "a password field's value is never read"));
+        }
+        check_not_secure(resolved, info)
+    }
+
+    fn secure_write(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        element: &B::Element,
+        write: SecureWrite<'_>,
+    ) -> Result<(), Flow> {
+        self.check_stop(ctx)?;
+        let expected = self.backend.write_secure(element, write).map_err(|error| {
+            protect_secure_error(backend_flow(error, "password field"))
+        })?;
+        self.confirm_secure_length(ctx, element, None, expected, false)
+    }
+
+    fn confirm_secure_length(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        element: &B::Element,
+        before: Option<usize>,
+        expected: Option<usize>,
+        changed: bool,
+    ) -> Result<(), Flow> {
+        if expected.is_some() || (changed && before.is_some()) {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            loop {
+                self.check_stop(ctx)?;
+                if self.backend.secure_length(element).is_some_and(|length| {
+                    expected == Some(length) || (changed && before != Some(length))
+                }) {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                self.sleep_checked(ctx, self.cfg.poll_interval.min(deadline - now))?;
+            }
+        }
+        ctx.warn(policy::SECURE_UNCONFIRMED);
+        Ok(())
     }
 
     fn switch_window(
@@ -1123,6 +1314,12 @@ impl<B: Backend> Engine<B> {
                     action(ctx, Route::Takeover)?;
                     return Ok(Route::Takeover);
                 }
+                Err(Flow::Fail(f))
+                    if self.takeover_policy() == Takeover::Refuse
+                        && f.reason == TakeoverErrorKind::BackgroundUnavailable.reason() =>
+                {
+                    return Err(fail("takeover_refused", policy::TAKEOVER_REFUSAL));
+                }
                 Err(other) => return Err(other),
             }
         }
@@ -1157,9 +1354,11 @@ impl<B: Backend> Engine<B> {
                 if let Some(target) = &step.target {
                     let (resolved, info) =
                         self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
-                    check_not_secure(&resolved, &info)?;
+                    if !self.policy.allow_secure_input {
+                        check_not_secure(&resolved, &info)?;
+                    }
                     check_enabled(&resolved, &info)?;
-                    Ok(PreparedInput::Focus(resolved))
+                    Ok(PreparedInput::Focus(resolved, info.secure))
                 } else {
                     Ok(PreparedInput::None)
                 }
@@ -1593,7 +1792,7 @@ impl<B: Backend> Engine<B> {
         input: &PreparedInput<'_, B::Element>,
         route: Route,
     ) -> Result<bool, Flow> {
-        let PreparedInput::Focus(resolved) = input else {
+        let PreparedInput::Focus(resolved, secure) = input else {
             if matches!(route, Route::Background) {
                 let (_, win) = ctx.current.window()?;
                 self.backend
@@ -1606,7 +1805,12 @@ impl<B: Backend> Engine<B> {
             resolved,
             self.read_node(&resolved.element, ReadOpts::IDENTITY),
         )?;
-        check_not_secure(resolved, &info)?;
+        if !*secure || !info.secure {
+            check_not_secure(resolved, &info)?;
+            if *secure {
+                return Err(fail("stale_ref", "the explicit password field is no longer secure; no key was sent"));
+            }
+        }
         check_enabled(resolved, &info)?;
         if matches!(route, Route::Background) {
             self.check_cancel(ctx)?;
@@ -1620,7 +1824,7 @@ impl<B: Backend> Engine<B> {
             }
         }
         if info.states.focused {
-            return Ok(false);
+            return Ok(*secure);
         }
         self.check_cancel(ctx)?;
         let focus_error = |e: BackendError| {
@@ -1656,10 +1860,14 @@ impl<B: Backend> Engine<B> {
                     ),
                 )
             })?;
-            check_not_secure(resolved, &info)?;
+            if !*secure {
+                check_not_secure(resolved, &info)?;
+            } else if !info.secure {
+                return Err(fail("stale_ref", "the explicit password field is no longer secure; no key was sent"));
+            }
             if info.states.focused {
                 check_enabled(resolved, &info)?;
-                return Ok(false);
+                return Ok(*secure);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1897,9 +2105,16 @@ impl<B: Backend> Engine<B> {
                 Condition::State(StateCheck::Checked | StateCheck::Unchecked)
             ),
         };
-        let (resolved, info) = self.resolve_target(ctx, target, opts, complete)?;
+        let (resolved, info) = if self.policy.allow_secure_input && wants_value {
+            let (resolved, info) = self.resolve_target(ctx, target, ReadOpts::IDENTITY, complete)?;
+            self.check_readable(&resolved, &info)?;
+            let info = verify_read(&resolved, self.read_node(&resolved.element, opts))?;
+            (resolved, info)
+        } else {
+            self.resolve_target(ctx, target, opts, complete)?
+        };
         if wants_value {
-            check_not_secure(&resolved, &info)?;
+            self.check_readable(&resolved, &info)?;
         }
         let value = info.value.as_deref().unwrap_or("");
         let matched = match condition {
@@ -2580,6 +2795,17 @@ fn check_enabled<E>(resolved: &Resolved<E>, info: &NodeInfo) -> Result<(), Flow>
         ));
     }
     Ok(())
+}
+
+fn protect_secure_error(mut flow: Flow) -> Flow {
+    if let Flow::Fail(failure) = &mut flow {
+        if !matches!(failure.reason, "takeover_refused" | "user_active" | "user_activity_unavailable" | "lock_error") {
+            failure.detail = Some("password-field input could not be completed; no field content was read".into());
+        }
+        failure.actual = None;
+        failure.expected = None;
+    }
+    flow
 }
 
 fn check_not_secure<E>(resolved: &Resolved<E>, info: &NodeInfo) -> Result<(), Flow> {

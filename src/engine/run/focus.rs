@@ -40,6 +40,16 @@ pub(super) struct PendingFocus<E> {
     chained: bool,
 }
 
+impl<E> PendingFocus<E> {
+    pub(super) fn secure(element: E) -> Self {
+        Self {
+            risk: FocusRisk::Secure(element),
+            before: None,
+            chained: false,
+        }
+    }
+}
+
 pub(super) struct TypedEditor<E> {
     element: E,
     expected: usize,

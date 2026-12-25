@@ -167,7 +167,7 @@ impl<B: Backend> Engine<B> {
             let effective;
             let step = if let Some(template) = &step.template {
                 let value = ctx.expand(template)?;
-                effective = parse_step(&value, "step").map_err(template_error)?;
+                effective = parse_step(&value, "step", true).map_err(template_error)?;
                 &effective
             } else {
                 step

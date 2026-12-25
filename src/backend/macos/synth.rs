@@ -184,6 +184,36 @@ pub fn post_access_granted() -> bool {
     unsafe { CGPreflightPostEventAccess() }
 }
 
+thread_local! {
+    static SECURE_INPUT_NOTICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn secure_input_blocked() -> bool {
+    if !secure_input_enabled() {
+        return false;
+    }
+    if crate::policy::Policy::server().allow_secure_input {
+        SECURE_INPUT_NOTICE.set(true);
+        false
+    } else {
+        true
+    }
+}
+
+pub(super) fn take_secure_input_notice() -> bool {
+    SECURE_INPUT_NOTICE.replace(false)
+}
+
+pub(super) fn input_held() -> bool {
+    const MODIFIERS: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23);
+    // SAFETY: the HID source is read-only and separate from our private events.
+    unsafe {
+        CGEventSourceFlagsState(1) & MODIFIERS != 0
+            || (0..128).any(|key| CGEventSourceKeyState(1, key))
+            || (0..32).any(|button| CGEventSourceButtonState(1, button))
+    }
+}
+
 /// Whether some app has switched on secure event input (a password is being
 /// typed, or an app's "Secure Keyboard Entry" is on). While it is on, keystrokes
 /// are withheld from event taps: the user's Esc Esc could not be seen.

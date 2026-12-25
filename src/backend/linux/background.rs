@@ -477,6 +477,10 @@ impl InputSession for Background {
 
     fn key(&mut self, combo: &KeyCombo, hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
         self.identity()?;
+        if crate::policy::has_secure_recipient::<AtspiRef>() {
+            self.take_target();
+            return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
+        }
         if stop() {
             return Err(TakeoverError::new(
                 Kind::Stopped,
@@ -536,6 +540,9 @@ impl InputSession for Background {
     fn check_text(&mut self, text: &str) -> Outcome {
         self.identity()?;
         self.text = None;
+        if crate::policy::has_secure_recipient::<AtspiRef>() {
+            return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
+        }
         let explicit = self.take_target();
         let bus = &self.bus;
         let el = match explicit {

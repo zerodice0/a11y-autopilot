@@ -43,6 +43,7 @@ class McpClient:
         )
         self._next_id = 0
         self._inbox = queue.Queue()
+        self._pending = {}
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -72,6 +73,8 @@ class McpClient:
         return self._next_id
 
     def wait_response(self, request_id, timeout=60):
+        if request_id in self._pending:
+            return self._pending.pop(request_id)
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -85,6 +88,8 @@ class McpClient:
                 raise McpError("server closed the output stream")
             if message.get("id") == request_id:
                 return message
+            if "id" in message:
+                self._pending[message["id"]] = message
 
     def request(self, method, params=None, timeout=60):
         response = self.wait_response(self.send_request(method, params), timeout)

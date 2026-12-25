@@ -29,11 +29,22 @@ private struct MenuPicker: View {
 final class EventView: NSView {
     var report: ((String) -> Void)?
     var release: ((String) -> Void)?
+    var input: ((String, NSEvent) -> Void)?
+    var displayMarker = false
+    private var markerHeld = false
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlAccentColor.withAlphaComponent(0.2).setFill()
+        if markerHeld {
+            NSColor(srgbRed: 22 / 255.0, green: 189 / 255.0, blue: 122 / 255.0, alpha: 1).setFill()
+        } else if displayMarker {
+            NSColor(srgbRed: 229 / 255.0, green: 27 / 255.0, blue: 173 / 255.0, alpha: 1).setFill()
+        } else {
+            NSColor.controlAccentColor.withAlphaComponent(0.2).setFill()
+        }
         bounds.fill()
-        ("Event Pad" as NSString).draw(at: NSPoint(x: 8, y: 8))
+        if !displayMarker {
+            ("Event Pad" as NSString).draw(at: NSPoint(x: 8, y: 8))
+        }
     }
 
     private func record(_ kind: String, _ event: NSEvent) {
@@ -48,9 +59,15 @@ final class EventView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func mouseDown(with event: NSEvent) {
         record("click", event)
+        input?("press", event)
+        if input != nil { markerHeld = true; needsDisplay = true }
         window?.makeFirstResponder(self)
     }
-    override func mouseUp(with event: NSEvent) { release?("mouse-up \(event.buttonNumber)") }
+    override func mouseUp(with event: NSEvent) {
+        input?("release", event)
+        if input != nil { markerHeld = false; needsDisplay = true }
+        release?("mouse-up \(event.buttonNumber)")
+    }
     override func keyDown(with event: NSEvent) { report?("key-down \(event.keyCode)") }
     override func keyUp(with event: NSEvent) { release?("key-up \(event.keyCode)") }
     override func rightMouseDown(with event: NSEvent) {
@@ -58,11 +75,23 @@ final class EventView: NSView {
         super.rightMouseDown(with: event)
     }
     override func otherMouseDown(with event: NSEvent) { record("click", event) }
-    override func mouseDragged(with event: NSEvent) { record("drag", event) }
+    override func mouseDragged(with event: NSEvent) {
+        input?("drag", event)
+        record("drag", event)
+    }
     override func rightMouseDragged(with event: NSEvent) { record("drag", event) }
     override func otherMouseDragged(with event: NSEvent) { record("drag", event) }
     override func scrollWheel(with event: NSEvent) {
         report?("scroll dx=\(event.scrollingDeltaX) dy=\(event.scrollingDeltaY)")
+    }
+}
+
+final class CompareRichEditor: NSTextView {
+    var pastes = 0
+
+    override func paste(_ sender: Any?) {
+        pastes += 1
+        super.paste(sender)
     }
 }
 
@@ -108,6 +137,17 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
     private var keyDown: [UInt16: TimeInterval] = [:]
     private var keyHeldMs = 0
     private var shortcutCount = 0
+    private var chordEvents: [[Any]] = []
+    private var inputEvents: [[String: Any]] = []
+    private var transitions: [[Any]] = []
+    private var activeChanges: [Bool] = []
+    private var loopCount = 0
+    private var branchState: NSTextField?
+    private let rich = CompareRichEditor()
+    private var clipboardCheck = ""
+    private var clipboardAfter: String?
+    private var clipboardSeed: String?
+    private var originalClipboard: [[(NSPasteboard.PasteboardType, Data)]]?
     private let statePath: String?
 
     init(statePath: String?) {
@@ -139,7 +179,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         reset.frame = NSRect(x: 20, y: 40, width: 100, height: 28)
         content.addSubview(reset)
         addParityControls(to: content)
-        if compareMode == "small" { addComparisonControls(to: content) }
+        if compareMode == "small" || compareMode == "workflow" { addComparisonControls(to: content) }
         installMenu()
 
         window = NSWindow(
@@ -151,7 +191,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         window.title = [
             "big": "AX Compare Big Fixture",
             "canvas": "AX Compare Canvas Fixture",
+            "display": "AX Compare Display Fixture",
             "opened": "AX Compare Launch Fixture",
+            "workflow": "AX Compare Workflow Fixture",
         ][compareMode ?? ""] ?? "AX Checkbox Fixture"
         if compareMode == "canvas" {
             pad.removeFromSuperview()
@@ -159,6 +201,13 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             pad.frame = NSRect(x: 100, y: 110, width: 500, height: 230)
             pad.setAccessibilityElement(false)
             content.addSubview(pad)
+        } else if compareMode == "display" {
+            for view in content.subviews where view !== pad && view !== notes {
+                view.removeFromSuperview()
+            }
+            pad.frame = NSRect(x: 130, y: 150, width: 320, height: 180)
+            pad.displayMarker = true
+            notes.frame = NSRect(x: 130, y: 370, width: 320, height: 24)
         }
         window.contentView = content
         let alternateDisplay = ProcessInfo.processInfo.environment["A11Y_FIXTURE_ALT_DISPLAY"] == "1"
@@ -171,6 +220,14 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             window.setFrameOrigin(NSPoint(x: 60, y: 60))
         }
         window.orderBack(nil)  // visible behind other apps, never key or activating
+        if compareMode != nil {
+            pad.input = { [weak self] kind, event in
+                guard let self else { return }
+                let point = self.pad.convert(event.locationInWindow, from: nil)
+                self.inputEvents.append(["kind": kind, "x": point.x, "y": self.pad.bounds.height - point.y,
+                                         "button": event.buttonNumber + 1, "count": event.clickCount])
+            }
+        }
 
         Timer.scheduledTimer(withTimeInterval: compareMode != nil ? 0.01 : 0.05, repeats: true) { [weak self] _ in
             self?.applyComparisonCommand()
@@ -327,7 +384,46 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         label.frame = NSRect(x: 140, y: 40, width: 240, height: 22)
         waitLabel = label
         content.addSubview(label)
+        guard compareMode == "workflow" else { return }
+        let advance = NSButton(title: "Advance Counter", target: self, action: #selector(advanceCounter))
+        advance.frame = NSRect(x: 160, y: 7, width: 124, height: 26)
+        content.addSubview(advance)
+        let branch = NSTextField(string: "")
+        branch.isEditable = false
+        branch.setAccessibilityLabel("Branch State")
+        branch.frame = NSRect(x: 8, y: 7, width: 144, height: 24)
+        content.addSubview(branch)
+        branchState = branch
+        let scroll = NSScrollView(frame: NSRect(x: 300, y: 7, width: 105, height: 40))
+        rich.frame.size = scroll.contentSize
+        rich.setAccessibilityLabel("Rich Notes")
+        scroll.documentView = rich
+        content.addSubview(scroll)
+        for box in boxes {
+            box.target = self
+            box.action = #selector(trackCheckbox)
+        }
     }
+
+    @objc private func advanceCounter() {
+        loopCount += 1
+        waitValue = String(loopCount)
+        waitLabel?.stringValue = waitValue
+    }
+
+    @objc private func trackCheckbox(_ box: NSButton) {
+        guard let index = boxes.firstIndex(of: box) else { return }
+        transitions.append([index + 1, box.state == .on])
+        updateBranchState()
+    }
+
+    private func updateBranchState() {
+        branchState?.stringValue = boxes.prefix(10).enumerated()
+            .filter { $0.element.state == .on }.map { String($0.offset + 1) }.joined(separator: ",")
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { activeChanges.append(true) }
+    func applicationDidResignActive(_ notification: Notification) { activeChanges.append(false) }
 
     @objc private func calculate(_ button: NSButton) {
         calcPresses += 1
@@ -341,6 +437,10 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func recordKey(_ event: NSEvent) {
+        if event.keyCode == 97 || event.keyCode == 98 {
+            chordEvents.append([event.type == .keyDown, event.keyCode == 97 ? "f6" : "f7",
+                                Int(event.timestamp * 1000)])
+        }
         if event.keyCode == 101 { // F9
             if event.type == .keyDown && !event.isARepeat { keyDown[event.keyCode] = event.timestamp }
             if event.type == .keyUp, let start = keyDown.removeValue(forKey: event.keyCode) {
@@ -358,11 +458,35 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
               let data = try? Data(contentsOf: URL(fileURLWithPath: URL(fileURLWithPath: path)
                   .deletingPathExtension().appendingPathExtension("command").path)),
               let command = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              let token = command["generation"], token != generation else { return }
+              let token = command["generation"] else { return }
+        if let check = command["inspectClipboard"], check != clipboardCheck {
+            clipboardCheck = check
+            clipboardAfter = NSPasteboard.general.string(forType: .string)
+            restoreClipboard()
+        }
+        guard token != generation else { return }
         generation = token
-        for box in boxes { box.state = .off }
+        for (i, box) in boxes.enumerated() {
+            box.state = command["case"] == "branch_loop" && i < 10 && i % 2 == 1 ? .on : .off
+        }
+        updateBranchState()
+        transitions.removeAll()
+        activeChanges.removeAll()
+        inputEvents.removeAll()
+        chordEvents.removeAll()
         notes.stringValue = ""
-        window.makeFirstResponder(notes)
+        rich.string = ""
+        rich.pastes = 0
+        window.makeFirstResponder(command["case"] == "paste_rich" ? rich : notes)
+        if let seed = command["clipboardSeed"] {
+            let board = NSPasteboard.general
+            originalClipboard = board.pasteboardItems?.map { item in
+                item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
+            } ?? []
+            clipboardSeed = seed
+            board.clearContents()
+            board.setString(seed, forType: .string)
+        }
         popup.selectItem(at: 0)
         slider.doubleValue = 4
         eventLog.stringValue = "No events"
@@ -373,7 +497,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         shortcutCount = 0
         keyDown.removeAll()
         keyHeldMs = 0
-        waitValue = "pending"
+        loopCount = Int(command["start"] ?? "0") ?? 0
+        waitValue = command["case"] == "branch_loop" ? String(loopCount) : "pending"
         waitLabel?.stringValue = waitValue
         if command["wait"] == "yes" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -384,12 +509,38 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func restoreClipboard() {
+        let board = NSPasteboard.general
+        defer {
+            originalClipboard = nil
+            clipboardSeed = nil
+        }
+        guard let originalClipboard, let clipboardSeed,
+              board.string(forType: .string) == clipboardSeed else { return }
+        board.clearContents()
+        board.writeObjects(originalClipboard.map { saved in
+            let item = NSPasteboardItem()
+            for (type, data) in saved { item.setData(data, forType: type) }
+            return item
+        })
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { restoreClipboard() }
+
     private func installMenu() {
         let bar = NSMenu()
         let application = NSMenuItem()
         application.submenu = NSMenu()
         application.submenu?.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         bar.addItem(application)
+
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "Edit")
+        // Command-V is a menu key equivalent, not a text view key binding.
+        // A nil target lets AppKit dispatch paste: to the first responder.
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editItem.submenu = edit
+        bar.addItem(editItem)
 
         let fixture = NSMenuItem(title: "Fixture", action: nil, keyEquivalent: "")
         let menu = NSMenu(title: "Fixture")
@@ -498,6 +649,35 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             state["front"] = NSWorkspace.shared.frontmostApplication?.processIdentifier
             state["pointer"] = [pointer.x, pointer.y]
             state["pad"] = [rect.minX, window.frame.height - rect.maxY, rect.width, rect.height]
+            let entry = notes.convert(notes.bounds, to: nil)
+            state["entry"] = [entry.minX, window.frame.height - entry.maxY, entry.width, entry.height]
+            state["notesFocused"] = notes.currentEditor() != nil
+            if compareMode == "display", let screen = window.screen {
+                state["displayId"] = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+                    as? NSNumber)?.stringValue
+                let display = screen.frame
+                let marker = window.convertToScreen(rect)
+                state["displayMarker"] = [
+                    (marker.minX - display.minX) / display.width,
+                    (display.maxY - marker.maxY) / display.height,
+                    marker.width / display.width,
+                    marker.height / display.height,
+                ]
+            }
+            state["displayRects"] = NSScreen.screens.map { [$0.frame.minX, $0.frame.minY, $0.frame.width, $0.frame.height] }
+            state["inputEvents"] = inputEvents
+            state["transitions"] = transitions
+            state["activeChanges"] = activeChanges
+            state["chordEvents"] = chordEvents
+            state["loopCount"] = loopCount
+            state["richPastes"] = rich.pastes
+            state["richText"] = rich.string
+            if !rich.string.isEmpty,
+               let font = rich.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
+                state["richBold"] = NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+            }
+            state["clipboardCheck"] = clipboardCheck
+            state["clipboardAfter"] = clipboardAfter ?? NSNull() as Any
             if compareMode == "small", let box = boxes.first {
                 let boxRect = box.convert(box.bounds, to: nil)
                 state["checkbox"] = [boxRect.minX, window.frame.height - boxRect.maxY, boxRect.width, boxRect.height]

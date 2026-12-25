@@ -7,14 +7,16 @@ run_in_session() {
     shift
     export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ATSPI_DBUS_IMPLEMENTATION=dbus-daemon
     export XDG_SESSION_TYPE=wayland
+    dbus-daemon --config-file=/session/system.conf --fork
+    # Both compositor portal backends need PipeWire for screen sharing. The
+    # bounded PID namespace stops these services with the compositor.
+    pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
+    wireplumber >"$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 &
     case "$compositor" in
         gnome)
             export XDG_CURRENT_DESKTOP=GNOME GNOME_SHELL_SESSION_MODE=gnome WAYLAND_DISPLAY=isolated-wayland
-            dbus-daemon --config-file=/session/system.conf --fork
             local -a monitors=(--virtual-monitor "$A11Y_ISOLATED_MONITOR")
             if [[ $A11Y_ISOLATED_OUTPUTS == 2 ]]; then monitors+=(--virtual-monitor 1024x768); fi
-            pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
-            wireplumber >"$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 &
             gnome-shell --wayland --no-x11 --headless --wayland-display "$WAYLAND_DISPLAY" "${monitors[@]}" \
                 >"$XDG_RUNTIME_DIR/compositor.log" 2>&1 &
             shell_pid=$!
@@ -113,7 +115,9 @@ if [[ ${A11Y_ISOLATED_NO_BANNER_FONT:-0} == 1 ]]; then
 fi
 # The disposable root shares no host home, devices, user bus, or desktop socket.
 # Glycin loaders stay inside this namespace instead of nesting another user namespace.
-bwrap --unshare-all --die-with-parent --tmpfs / --proc /proc --dev /dev \
+# OMP's native desktop locks use absolute /tmp paths. Use a private mount;
+# TMPDIR still points at /session/runtime for screenshots and other artifacts.
+bwrap --unshare-all --die-with-parent --tmpfs / --size 8388608 --tmpfs /tmp --proc /proc --dev /dev \
     --ro-bind "$root/usr" /usr --ro-bind "$root/etc" /etc "${font_mount[@]}" \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --ro-bind "$run/machine-id" /var/lib/dbus/machine-id \

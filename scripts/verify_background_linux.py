@@ -236,9 +236,18 @@ def exercise_mpx(binary, repetitions, safety_case=None):
 
     try:
         client.initialize()
+        fixture = {
+            "password": "mpx-password",
+            "password-transition": "mpx-password-transition",
+            "takeover-type-transition": "mpx-password-transition",
+            "takeover-key-transition": "mpx-password-transition",
+            "takeover-ping-timeout": "mpx-ping-timeout",
+            "takeover-dialog": "mpx-dialog",
+        }.get(safety_case, "mpx")
+        for path in (receipt, front_receipt):
+            path.unlink(missing_ok=True)
         apps.append(subprocess.Popen([
-            sys.executable, str(ROOT / "tests/fixtures/compare_gtk.py"),
-            f"mpx-{safety_case}" if safety_case in ("password", "password-transition") else "mpx",
+            sys.executable, str(ROOT / "tests/fixtures/compare_gtk.py"), fixture,
             str(receipt),
         ]))
         until(receipt.exists, timeout=10)
@@ -267,12 +276,81 @@ def exercise_mpx(binary, repetitions, safety_case=None):
                 assert x_snapshot() == baseline
             print("x11 password: keyboard and type refused before the MPX seat was opened")
             return
-        if safety_case == "password-transition":
-            report = call(client, "desktop_run", plan(action("type", text="abcdefghijklmnopsecret")))
+        if fixture == "mpx-password-transition":
+            if safety_case == "takeover-key-transition":
+                steps = [
+                    action("type", text="abcdefghijklmno", background=False, takeover=True),
+                    action("key", key="p", background=False, takeover=True),
+                    action("key", key="s", background=False, takeover=True),
+                ]
+            else:
+                takeover = safety_case == "takeover-type-transition"
+                steps = [action("type", text="abcdefghijklmnopsecret",
+                                background=not takeover, takeover=takeover)]
+            report = call(client, "desktop_run", plan(*steps))
             assert [f["reason"] for f in report["failures"]] in (["secure_field"], ["secure_input"]), (report, state())
             received = until(lambda: (s if (s := state())["text"] == "abcdefghijklmnop" else None))
             assert received["passwordLength"] == 0, received
             print("x11 password: stopped after the first piece when a password field gained focus")
+            return
+        if safety_case == "takeover-dialog":
+            front = {"background": False, "takeover": True}
+            for round in range(1, 11):
+                report = call(client, "desktop_run", plan(
+                    action("key", key="F8", **front), {"op": "wait", "ms": 300},
+                    action("type", text="name", **front), action("key", key="return", **front),
+                    action("key", key="w", **front), action("key", key="d", **front)))
+                assert report["done"] == 1 and not report["failures"], (round, report)
+                until(lambda: state()["text"] == "wd" * round and state()["submitted"] == ["name"] * round)
+            print("x11 takeover: keys continue after Return destroys the dialog that received it, 10/10")
+            return
+        if safety_case == "takeover-ping-timeout":
+            text = "abcdefghijklmnopq"
+            try:
+                report = call(client, "desktop_run", plan(action("type", text=text, background=False, takeover=True)))
+            finally:
+                apps[0].send_signal(signal.SIGCONT)
+            assert [f["reason"] for f in report["failures"]] == ["input_failed"], report
+            assert "did not acknowledge" in report["failures"][0]["detail"], report
+            assert not any("does not acknowledge input" in w for w in report.get("warnings", [])), report
+            until(lambda: state()["text"] == text[:16])
+            print("x11 takeover: an advertised but unanswered ping still stops the remaining text")
+            return
+        if safety_case in ("no-ping", "takeover-no-ping"):
+            from Xlib import display
+            conn = display.Display()
+            try:
+                target_window = conn.create_resource_object("window", int(target_xid))
+                ping = conn.intern_atom("_NET_WM_PING")
+                target_window.set_wm_protocols([atom for atom in target_window.get_wm_protocols() if atom != ping])
+                conn.sync()
+                text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv"
+                if safety_case == "takeover-no-ping":
+                    steps = [
+                        action("type", text=text, background=False, takeover=True),
+                        action("key", key="w", background=False, takeover=True),
+                        action("key", key="d", background=False, takeover=True),
+                    ]
+                    report = call(client, "desktop_run", plan(*steps))
+                    assert report["done"] == 1 and not report["failures"], report
+                    warnings = [w for w in report.get("warnings", []) if "does not acknowledge input" in w]
+                    assert len(warnings) == 1, report
+                    until(lambda: state()["text"] == text + "wd")
+                    print("x11 takeover: all ASCII pieces and consecutive keys arrived, with one warning")
+                    mapped = call(client, "desktop_run", plan(action(
+                        "type", text="한글" * 9, background=False, takeover=True,
+                    )))
+                    assert mapped["done"] == 1 and not mapped["failures"], mapped
+                    until(lambda: state()["text"] == text + "wd" + "한글" * 9)
+                    print("x11 takeover: temporarily mapped characters arrived as well")
+                else:
+                    report = call(client, "desktop_run", plan(action("type", text=text)))
+                    assert [f["reason"] for f in report["failures"]] == ["input_failed"], report
+                    assert "_NET_WM_PING" in report["failures"][0]["detail"], report
+                    until(lambda: state()["text"] == text[:16])
+                    print("x11 password: sent one piece only when the app could not acknowledge it")
+            finally:
+                conn.close()
             return
         if safety_case == "idle":
             run(action("click", at=at))
@@ -426,7 +504,10 @@ def main():
     parser.add_argument("--rounds", type=int, default=10, choices=range(1, 20))
     parser.add_argument("--native", action="store_true", help="run the X11 native MPX scenario only")
     parser.add_argument("--repetitions", type=int, default=200)
-    parser.add_argument("--safety-case", choices=["password", "password-transition", "release", "idle"])
+    parser.add_argument("--safety-case", choices=[
+        "password", "password-transition", "takeover-type-transition", "takeover-key-transition",
+        "no-ping", "takeover-no-ping", "takeover-ping-timeout", "takeover-dialog", "release", "idle",
+    ])
     args = parser.parse_args()
     if args.safety_case and not args.native:
         parser.error("--safety-case needs --native")

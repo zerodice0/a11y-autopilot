@@ -135,6 +135,21 @@ def descendants(root):
     return result
 
 
+def has_command(pid, command):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:2] == [command]
+    except FileNotFoundError:
+        return False
+
+
+def private_descendants(pid):
+    # Host clipboard providers intentionally outlive the MCP server. Only the
+    # guardian and its descendants belong to the private desktop.
+    guardians = [child for child in descendants(pid) if has_command(child, b"private-desktop-guardian")]
+    assert len(guardians) == 1, guardians
+    return descendants(guardians[0])
+
+
 def pss_mib(pids):
     total = 0
     for pid in pids:
@@ -195,7 +210,7 @@ def regression(client, mode, entry, native, outside, private_runtime):
     elif mode == "idle-timeout":
         workers = [
             (pid, identity) for pid, identity in descendants(client.proc.pid).items()
-            if b"private-desktop-worker" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if has_command(pid, b"private-desktop-worker")
         ]
         assert len(workers) == 1, workers
         worker, identity = workers[0]
@@ -211,13 +226,9 @@ def regression(client, mode, entry, native, outside, private_runtime):
                 pass
         until(lambda: any(row["id"] == native["id"] for row in rows(client)), timeout=4)
     else:
-        known = descendants(client.proc.pid)
-        supervisors = [
-            pid for pid in known
-            if b"private-desktop-supervisor" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        ]
+        known = private_descendants(client.proc.pid)
+        supervisors = [pid for pid in known if has_command(pid, b"private-desktop-supervisor")]
         assert len(supervisors) == 1, supervisors
-        del known[client.proc.pid]
         try:
             os.kill(supervisors[0], signal.SIGKILL)
             until(lambda: cleaned(known, private_runtime), timeout=3)
@@ -248,7 +259,8 @@ def exercise(binary, runtime, mode, iteration, extras, compositor, idle, review)
         client.initialize()
         outside = rows(client, GTK_TITLE)[0]
         assert not outside.get("private") and outside["focused"], outside
-        call(client, "desktop_clipboard", {"action": "write", "text": "outer clipboard"})
+        outer_clipboard = f"outer clipboard {iteration}"
+        call(client, "desktop_clipboard", {"action": "write", "text": outer_clipboard})
         app, cold, failed = client.call_json("desktop_open", {"app": str(term), "private": True}, timeout=35)
         assert not failed and app.get("private"), (app, rows(client))
         native = next(w for w in app["windows"] if w["title"] == TERMINAL_TITLE)
@@ -260,8 +272,7 @@ def exercise(binary, runtime, mode, iteration, extras, compositor, idle, review)
         if review:
             regression(client, review, term, native, outside, private_runtime)
             return None
-        current = descendants(client.proc.pid)
-        cold_pss = pss_mib(set(current) - {client.proc.pid})
+        cold_pss = pss_mib(private_descendants(client.proc.pid))
         print(f"{iteration}: first private app {cold * 1000:.0f} ms, private tree {cold_pss:.1f} MiB PSS", flush=True)
         assert seat(runtime) == baseline, "opening the native app changed the outer seat"
 
@@ -282,7 +293,7 @@ def exercise(binary, runtime, mode, iteration, extras, compositor, idle, review)
         assert any(w["id"] == win and w["private"] for w in rows(client)), "private window not merged"
         call(client, "desktop_clipboard", {"private": True, "action": "write", "text": "inner clipboard"})
         assert call(client, "desktop_clipboard", {"window": win, "action": "read"})["text"] == "inner clipboard"
-        assert call(client, "desktop_clipboard", {"action": "read"})["text"] == "outer clipboard"
+        assert call(client, "desktop_clipboard", {"action": "read"})["text"] == outer_clipboard
         delivery = {mode: True}
         other_mode = {"background" if mode == "takeover" else "takeover": True}
         point = screenshot(client, win)
@@ -342,8 +353,7 @@ def exercise(binary, runtime, mode, iteration, extras, compositor, idle, review)
         error(client, "desktop_clipboard", {"private": True, "window": gtk_id, "action": "read"}, "invalid_arguments")
         assert seat(runtime) == baseline, "private GTK actions changed the outer seat"
 
-        known = descendants(client.proc.pid)
-        known.pop(client.proc.pid)
+        known = private_descendants(client.proc.pid)
         hot_pss = pss_mib(known)
         cleanup_started = time.monotonic()
         if idle:
@@ -373,6 +383,12 @@ def exercise(binary, runtime, mode, iteration, extras, compositor, idle, review)
             client.proc.wait(timeout=3)
             until(lambda: cleaned(known, private_runtime), timeout=5)
             elapsed = (time.monotonic() - cleanup_started) * 1000
+            probe = McpClient(binary, env=extras)
+            try:
+                probe.initialize()
+                assert call(probe, "desktop_clipboard", {"action": "read"})["text"] == outer_clipboard
+            finally:
+                probe.close()
             print(f"{iteration}: {mode} / GTK / clipboard / outer seat unchanged; {hot_pss:.1f} MiB PSS, SIGKILL cleanup {elapsed:.0f} ms", flush=True)
         return cold * 1000, cold_pss, hot_pss
     finally:

@@ -172,6 +172,8 @@ def frames(mcp, binary, directory, stack):
         return next((win["id"] for win in value["windows"] if win["title"] == TITLE), None)
 
     window = until(find)
+    # The accessibility bus can list a window before the compositor maps it.
+    until(lambda: not mcp.call("desktop_screenshot", {"window": window})[0].get("isError"))
     args = {"kind": "frames", "window": window, "count": 8, "fps": 8, "maxWidth": 360, "maxHeight": 240}
     expect_error(mcp, {**args, "count": 121}, "invalid_arguments")
     expect_error(mcp, {**args, "saveTo": "relative"}, "invalid_arguments")

@@ -21,6 +21,8 @@ Scenarios (all run a whole plan with one desktop_run call):
   gesture      macOS and isolated Linux, opt-in. Captures the fixture during
                a held drag, changes its path and releases it. On Linux, also
                checks a held modifier, idle release and server-death recovery.
+  read-input-guard
+               Isolated Linux. Read-only plans overlap held gestures, clicks and drags.
   guard        macOS only, not part of the default run. Checks the user input
                guard with synthetic key presses: input in another app does not
                stop a run, input in the target app does (user_intervened), Esc
@@ -950,6 +952,67 @@ def scenario_gesture(client, report):
     log("[PASS] gesture: held movement, captured frame and release observed by the fixture")
 
 
+def scenario_read_input_guard(client, report):
+    target = {"name": "Input Surface"}
+    with Fixture(client, parity=True) as fx:
+        def call(tool, args):
+            result, _, error = client.call_json(tool, args)
+            assert not error, result
+            return result
+
+        def run(steps):
+            result = call("desktop_run", {"window": fx.window, "items": [{"steps": steps}]})
+            assert result["done"] == 1 and not result.get("stopped"), result
+
+        row = find_window(client, lambda w: w["id"] == fx.window)
+        ref = next(r for _, _, name, r, _ in parse_tree(observe(client, fx.window))
+                   if name == target["name"])
+        pad = call("desktop_inspect", {"ref": ref})["frame"]
+        shot, _ = client.call("desktop_screenshot", {"window": fx.window})
+        status = next(item["text"] for item in shot["content"] if item["type"] == "text")
+        frame, width, height = re.search(r"frame (f\d+) · (\d+)x(\d+) px", status).groups()
+        drag_to = {
+            "frame": frame,
+            "x": (pad["x"] + pad["width"] / 2 + 24 - row["x"]) * int(width) / row["width"],
+            "y": (pad["y"] + pad["height"] / 2 - row["y"]) * int(height) / row["height"],
+        }
+        # Keep the delivering watcher alive before starting the read; it must
+        # still own the XTEST stream or the Wayland seat after the read starts.
+        held = call("desktop_gesture", {"action": "start", "window": fx.window,
+                                        "steps": [{"op": "down", "target": target}]})
+        read = client.send_request("tools/call", {"name": "desktop_run", "arguments": {
+            "window": fx.window, "items": [{"steps": [
+                *({"op": "wait", "ms": 500} for _ in range(6)),
+                {"op": "read", "target": {"name": "Notes"}, "as": "notes"},
+            ]}],
+        }})
+        try:
+            call("desktop_gesture", {"action": "advance", "gesture": held["gesture"], "steps": [
+                {"op": "wait", "ms": 120}, {"op": "move", "dx": 24, "dy": 5, "durationMs": 80},
+            ]})
+        finally:
+            call("desktop_gesture", {"action": "finish", "gesture": held["gesture"]})
+        run([{"op": "click", "target": target, "takeover": True}])
+        run([{"op": "drag", "from": target, "to": drag_to,
+              "durationMs": 150, "takeover": True}])
+        assert read not in client._pending, "the read ended before the input plans"
+        response = client.wait_response(read)["result"]
+        reads = response["structuredContent"]
+        assert not response.get("isError") and reads["done"] == 1 and "notes" in reads["reads"], reads
+        assert not reads.get("stopped"), reads
+
+        def all_arrived(state):
+            events = state["inputEvents"]
+            return (sum(e["kind"] == "release" for e in events) == 3
+                    and sum(events[i - 1]["kind"] == "drag" for i in range(1, len(events))
+                            if events[i]["kind"] == "release") >= 2)
+
+        delivered = fx.wait_state(all_arrived, timeout=3)
+        assert delivered and all_arrived(delivered), delivered
+    report.results.append({"name": "read-input-guard", "ok": True})
+    log("[PASS] read-input-guard: concurrent reads, held gestures, clicks and drags completed")
+
+
 def check_wayland_control(client, fx, target, gesture_call):
     from pathlib import Path
     from verify_wayland_input import VirtualPointer
@@ -1462,7 +1525,8 @@ def main():
         "--scenario",
         action="append",
         choices=["calculator", "calculator-background", "checkboxes", "extras", "mac-parity",
-                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard", "gesture", "virtual-tools"],
+                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard", "gesture", "virtual-tools",
+                 "read-input-guard"],
     )
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")
@@ -1473,7 +1537,10 @@ def main():
     if not IS_MAC and mac_only.intersection(scenarios):
         parser.error(f"{', '.join(sorted(mac_only.intersection(scenarios)))} need macOS")
 
-    isolated = {"virtual-tools", "gesture"}.intersection(scenarios) if not IS_MAC else {"virtual-tools"}.intersection(scenarios)
+    isolated_tools = {"virtual-tools", "read-input-guard"}
+    if not IS_MAC:
+        isolated_tools.add("gesture")
+    isolated = isolated_tools.intersection(scenarios)
     if isolated:
         runtime = os.environ.get("XDG_RUNTIME_DIR", "")
         lock = os.environ.get("A11Y_AUTOPILOT_LOCK_FILE")
@@ -1499,6 +1566,7 @@ def main():
         "mac-parity": scenario_mac_parity,
         "mac-release": scenario_mac_release,
         "gesture": scenario_gesture,
+        "read-input-guard": scenario_read_input_guard,
         "mac-occlusion": scenario_mac_occlusion,
         "guard": scenario_guard,
         "takeover": scenario_takeover,

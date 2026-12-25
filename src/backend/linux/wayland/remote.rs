@@ -90,8 +90,15 @@ pub fn input_support() -> Result<(), TakeoverError> {
 }
 
 pub fn eis_support() -> Result<(), String> {
-    if !ei::available() {
+    if !ei::text_available() {
         return Err("Wayland seat activity monitoring on KWin needs libei 1.6".into());
+    }
+    eis_support_generic()
+}
+
+pub fn eis_support_generic() -> Result<(), String> {
+    if !ei::available() {
+        return Err("Wayland seat activity monitoring with the portal needs libei".into());
     }
     block_on(async {
         let conn = checked(
@@ -511,6 +518,13 @@ impl RemoteDesktop {
 
     /// Enable acknowledged input for the idle guard when the portal supports EIS.
     pub fn connect_eis(&mut self) -> Result<bool, TakeoverError> {
+        if self.ei.is_none() && !ei::text_available() {
+            return Ok(false);
+        }
+        self.connect_eis_generic()
+    }
+
+    pub fn connect_eis_generic(&mut self) -> Result<bool, TakeoverError> {
         if self.ei.is_none() && ei::available() {
             let reply = block_on(timed(
                 CALL_WAIT,
@@ -557,6 +571,13 @@ impl RemoteDesktop {
         }
     }
 
+    pub fn keyboard_modifiers(&mut self) -> Result<Option<[u32; 4]>, TakeoverError> {
+        match &mut self.ei {
+            Some(ei) => ei.keyboard_modifiers().map_err(TakeoverError::failed),
+            None => Ok(None),
+        }
+    }
+
     pub fn commit_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         self.ei
             .as_mut()
@@ -575,6 +596,29 @@ impl RemoteDesktop {
 
     pub fn close(&mut self) -> bool {
         block_on(self.close_async())
+    }
+
+    /// Open the authorized PipeWire graph; the socket cannot see unshared nodes.
+    pub fn screencast_socket(&self) -> Result<OwnedFd, TakeoverError> {
+        block_on(async {
+            let reply = checked(
+                CALL_WAIT,
+                "OpenPipeWireRemote",
+                self.conn.call_method(
+                    Some(self.owner.as_str()),
+                    PORTAL_PATH,
+                    Some(SCREENCAST),
+                    "OpenPipeWireRemote",
+                    &(self.path()?, Options::new()),
+                ),
+            )
+            .await?;
+            reply
+                .body()
+                .deserialize::<zbus::zvariant::OwnedFd>()
+                .map(OwnedFd::from)
+                .map_err(|e| unavailable(format!("the portal returned no PipeWire socket: {e}")))
+        })
     }
 
     fn notify<B: serde::Serialize + zbus::zvariant::DynamicType>(

@@ -30,7 +30,7 @@ use crate::backend::{BackendError, ErrorKind};
 
 #[path = "wayland/remote.rs"]
 mod remote;
-pub use remote::{eis_support, forget_input_token, input_support, RemoteDesktop};
+pub use remote::{eis_support, eis_support_generic, forget_input_token, input_support, RemoteDesktop};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";

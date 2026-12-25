@@ -934,7 +934,12 @@ impl Backend for LinuxBackend {
     }
 
     fn keyboard_window(&self) -> BackendResult<Option<WindowInfo<AtspiRef>>> {
-        let native = native_windows()?;
+        let native = match native_windows() {
+            Err(_) if session_kind() == SessionKind::Wayland && wayland::ax_only_focus() => {
+                return wayland::ax_keyboard_window(self.bus()?.as_ref());
+            }
+            result => result?,
+        };
         let mut focused = native.iter().filter(|win| win.focused && !win.minimized);
         let Some(window) = focused.next().filter(|_| focused.next().is_none()) else {
             return Ok(None);

@@ -5,9 +5,12 @@ Run: /usr/bin/python3 scripts/verify_wayland_input.py --bin target/debug/a11y-au
 Add --umbriel /path/to/umbriel to use an isolated headless Umbriel instead
 of KWin and the KDE portal. GTK3 is required; Alacritty is probed if installed.
 The probe does not use the user's desktop, clipboard or portal state.
+Use --display-compositor {gnome,sway} with A11Y_WAYLAND_ROOT pointing to
+the extracted Arch desktop root to verify display input with the new launchers.
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -17,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -655,7 +659,318 @@ def exercise_umbriel(umbriel, binary, idle_repeat=0):
                 stop(proc)
 
 
+def display_fixture(state_path, monitor_index):
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    state = {"clicks": 0, "drag": 0, "scroll": 0, "shortcuts": 0, "text": ""}
+    window = Gtk.Window(title="Wayland display probe")
+    window.set_default_size(500, 300)
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=45)
+    window.add(content)
+    button = Gtk.Button(label="Display probe")
+    button.set_name("display-probe")
+    color = Gtk.CssProvider()
+    color.load_from_data(b"#display-probe { background: #ef00c9; color: black; min-height: 90px; }")
+    button.get_style_context().add_provider(color, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    area = Gtk.EventBox()
+    area.set_size_request(-1, 100)
+    area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK |
+                    Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.SCROLL_MASK)
+    area.add(Gtk.Label(label="Pointer probe"))
+    entry = Gtk.Entry()
+    password = Gtk.Entry(visibility=False)
+    password.set_placeholder_text("Password probe")
+    content.pack_start(button, False, False, 0)
+    content.pack_start(area, False, False, 0)
+    content.pack_start(entry, False, False, 0)
+    content.pack_start(password, False, False, 0)
+
+    def clicked(_):
+        state["clicks"] += 1
+        entry.grab_focus()
+
+    def motion(_, event):
+        if event.state & Gdk.ModifierType.BUTTON1_MASK:
+            state["drag"] += 1
+        return False
+
+    def scroll(*_):
+        state["scroll"] += 1
+        return True
+
+    def shortcut(_, event):
+        if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval == Gdk.KEY_F6:
+            state["shortcuts"] += 1
+            return True
+        if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval == Gdk.KEY_F7:
+            password.grab_focus()
+            return True
+        return False
+
+    def save():
+        surface = window.get_window()
+        monitor = window.get_display().get_monitor_at_window(surface) if surface is not None else None
+        if monitor is not None:
+            rect = monitor.get_geometry()
+            state["monitor"] = [rect.x, rect.y, rect.width, rect.height]
+            state["window_size"] = list(window.get_size())
+        path = Path(state_path)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(state), encoding="utf-8")
+        temp.replace(path)
+        return GLib.SOURCE_CONTINUE
+
+    button.connect("clicked", clicked)
+    area.connect("motion-notify-event", motion)
+    area.connect("scroll-event", scroll)
+    window.connect("key-press-event", shortcut)
+    entry.connect("changed", lambda widget: state.update(text=widget.get_text()))
+    password.connect("changed", lambda widget: state.update(password_received=bool(widget.get_text())))
+    if os.environ["XDG_CURRENT_DESKTOP"] == "GNOME":
+        window.fullscreen_on_monitor(window.get_screen(), int(monitor_index))
+    window.show_all()
+    entry.grab_focus()
+    GLib.timeout_add(50, save)
+    Gtk.main()
+
+
+def portal_buttons(action, requested):
+    # Intentionally confined to the portal backend in this disposable bus.
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    Atspi.set_timeout(500, 500)
+    desktop = Atspi.get_desktop(0)
+
+    def descendants(node):
+        if node is None:
+            return
+        yield node
+        for index in range(node.get_child_count()):
+            yield from descendants(node.get_child_at_index(index))
+
+    def activate(node):
+        iface = node.get_action_iface()
+        return iface is not None and iface.get_n_actions() > 0 and iface.do_action(0)
+
+    stop = time.monotonic() + 12
+    while time.monotonic() < stop and not requested.is_set():
+        for index in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(index)
+            if app is None or "portal" not in (app.get_name() or "").lower():
+                continue
+            nodes = list(descendants(app))
+            for node in nodes:
+                name = (node.get_name() or "").strip("_").lower()
+                states = node.get_state_set()
+                if not states.contains(Atspi.StateType.SHOWING):
+                    continue
+                if action == "grant" and (
+                    node.get_role() == Atspi.Role.TOGGLE_BUTTON
+                    or node.get_role_name() == "toggle button"
+                    or (node.get_role_name() == "switch" and "clipboard" not in name)
+                    or (node.get_role_name() == "check box" and "remember" in name)
+                ) and not states.contains(Atspi.StateType.CHECKED) and not states.contains(Atspi.StateType.PRESSED):
+                    activate(node)
+                if name in ({"share", "allow"} if action == "grant" else {"cancel", "deny"}) and states.contains(Atspi.StateType.SENSITIVE):
+                    if activate(node):
+                        return
+        requested.wait(0.08)
+
+
+def marker_point(image):
+    import gi
+
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.write(base64.b64decode(image))
+    loader.close()
+    pixbuf = loader.get_pixbuf()
+    width, height = pixbuf.get_width(), pixbuf.get_height()
+    stride, channels = pixbuf.get_rowstride(), pixbuf.get_n_channels()
+    data = pixbuf.get_pixels()
+    points = []
+    for y in range(0, height, 5):
+        for x in range(0, width, 5):
+            i = y * stride + x * channels
+            if abs(data[i] - 239) <= 3 and data[i + 1] <= 3 and abs(data[i + 2] - 201) <= 3:
+                points.append((x, y))
+    assert len(points) > 50, (width, height, len(points))
+    return (min(x for x, _ in points) + max(x for x, _ in points)) // 2, max(y for _, y in points), height
+
+
+def probe_gnome_scale():
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    service = "org.gnome.Mutter.DisplayConfig"
+    path = "/org/gnome/Mutter/DisplayConfig"
+
+    def dbus(method, args=None):
+        return bus.call_sync(service, path, service, method, args, None, Gio.DBusCallFlags.NONE, 2000, None)
+
+    serial, physical, logical, props = dbus("GetCurrentState").unpack()
+    rows = []
+    right = 0
+    for _, _, _, transform, primary, monitors, _ in logical:
+        members = []
+        for spec in monitors:
+            modes = next(modes for monitor, modes, _ in physical if monitor == spec)
+            selected = next(mode for mode in modes if mode[-1].get("is-current"))
+            scale = 2.0 if primary else 1.0
+            assert scale in selected[-2], selected
+            members.append((spec[0], selected[0], {}))
+        rows.append((right, 0, scale, transform, primary, members))
+        right += round(selected[1] / scale)
+    dbus("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, rows, {"layout-mode": GLib.Variant("u", props["layout-mode"])})))
+
+
+def exercise_displays(binary, compositor):
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    assert runtime == Path("/session/runtime") and os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1", "use the isolated display launcher"
+    gnome = compositor == "gnome"
+    if gnome:
+        subprocess.run([binary, "install", "--allow-input"], check=True, stdout=subprocess.DEVNULL)
+        if os.environ["A11Y_ISOLATED_SCALE"] == "2":
+            probe_gnome_scale()
+    client = McpClient(binary)
+    client.initialize()
+
+    def with_portal(action, execute):
+        if not gnome:
+            return execute()
+        done = threading.Event()
+        waiter = threading.Thread(target=portal_buttons, args=(action, done), daemon=True)
+        waiter.start()
+        try:
+            return execute()
+        finally:
+            done.set()
+            waiter.join(timeout=2)
+
+    try:
+        info = call(client, "desktop_info", {})
+        outputs = info["displays"]
+        assert len(outputs) == int(os.environ["A11Y_ISOLATED_OUTPUTS"]), info
+        assert max(row["scale"] for row in outputs) == int(os.environ["A11Y_ISOLATED_SCALE"]), info
+        print(f"{compositor} output geometry:", outputs, flush=True)
+        for index, display in enumerate(outputs):
+            display_id = display["id"]
+            state_path = runtime / f"screen-{index}.json"
+            proc = subprocess.Popen([sys.executable, __file__, "--display-fixture", str(state_path), str(index)])
+            try:
+                def state():
+                    return json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+
+                def screenshot():
+                    return client.call("desktop_screenshot", {"display": display_id}, timeout=35)[0]
+
+                def plan(*steps):
+                    return client.call_json("desktop_run", {"display": display_id, "items": [{"id": "display-probe", "steps": list(steps)}]}, timeout=35)[0]
+
+                until(lambda: bool(state()))
+                if not gnome:
+                    subprocess.run(
+                        ["swaymsg", f'[title="^Wayland display probe$"] move container to output {display_id}; '
+                                    '[title="^Wayland display probe$"] focus'],
+                        check=True, stdout=subprocess.DEVNULL,
+                    )
+                if index == 0 and gnome:
+                    refused = with_portal("deny", lambda: plan(key("ctrl+f6")))
+                    assert "portal refused" in json.dumps(refused) and state()["shortcuts"] == 0, refused
+                    row = next(row for row in call(client, "desktop_windows", {"title": "Wayland display probe"})["windows"]
+                               if row["title"] == "Wayland display probe")
+                    refused, _, _ = client.call_json("desktop_run", {"window": row["id"], "items": [{"steps": [key("ctrl+f6")]}]})
+                    assert "use a display plan" in json.dumps(refused) and state()["shortcuts"] == 0, refused
+                expected_monitor = [display[field] for field in ("x", "y", "width", "height")]
+                until(lambda: state().get("monitor") == expected_monitor)
+                if gnome:
+                    until(lambda: state().get("window_size") == expected_monitor[2:])
+                    # A nested GNOME can start on its Activities overview.
+                    # Its window thumbnails are not the fixture's input surface.
+                    subprocess.run([
+                        "gdbus", "call", "--session", "--dest", "org.gnome.Shell",
+                        "--object-path", "/org/gnome/Shell",
+                        "--method", "org.freedesktop.DBus.Properties.Set",
+                        "org.gnome.Shell", "OverviewActive", "<false>",
+                    ], check=True, stdout=subprocess.DEVNULL)
+
+                shot = with_portal("grant", screenshot) if index == 0 else screenshot()
+                assert not shot.get("isError"), shot
+                if index == 0 and gnome:
+                    # Confirm that capture works again without another consent
+                    # prompt, after the consent dialog has left the desktop.
+                    shot = screenshot()
+                    assert not shot.get("isError"), shot
+                line = next(part["text"] for part in shot["content"] if part["type"] == "text")
+                frame, _, _ = re.search(r"frame (f\d+) · (\d+)x(\d+) px", line).groups()
+                data = next(part["data"] for part in shot["content"] if part["type"] == "image")
+                x, bottom, height = marker_point(data)
+
+                def at(px, py):
+                    assert 0 <= py < height, (px, py, height)
+                    return {"frame": frame, "x": px, "y": py}
+
+                ratio = height / display["height"]
+                point = at(x, bottom - round(25 * ratio))
+                pointer_area = at(x, bottom + round(45 * ratio))
+                endpoint = at(x + round(60 * ratio), pointer_area["y"])
+                result = plan(
+                    {"op": "move", "at": point, "takeover": True},
+                    {"op": "click", "at": point, "takeover": True},
+                    {"op": "drag", "path": [pointer_area, endpoint], "takeover": True},
+                    {"op": "scroll", "at": endpoint, "dy": 200, "takeover": True},
+                )
+                assert not result["failures"], result
+                if gnome:
+                    assert any("banner" in warning for warning in result["warnings"]), result
+                try:
+                    until(lambda: state()["clicks"] == 1 and state()["drag"] > 0 and state()["scroll"] > 0)
+                except AssertionError as error:
+                    raise AssertionError((state(), point, pointer_area, endpoint, result)) from error
+
+                result = plan(key("ctrl+f6"), text("Ab!?"))
+                assert not result["failures"], result
+                until(lambda: state()["shortcuts"] == 1 and state()["text"] == "Ab!?")
+                korean = plan(text("z한글"))
+                if korean["failures"]:
+                    assert gnome and "no EIS text device" in json.dumps(korean), korean
+                    assert state()["text"] == "Ab!?", state()
+                else:
+                    until(lambda: state()["text"] == "Ab!?z한글")
+                result = plan(key("ctrl+f7"), text("must-not-arrive"))
+                assert [failure["reason"] for failure in result["failures"]] == ["secure_field"], result
+                assert not state().get("password_received"), state()
+                if not gnome and index == 0:
+                    target = window(client, "Wayland display probe")
+                    shot, _ = client.call("desktop_screenshot", {"window": target["id"]}, timeout=12)
+                    assert not shot.get("isError"), shot
+                    line = next(part["text"] for part in shot["content"] if part["type"] == "text")
+                    win_frame = re.search(r"frame (f\d+) ·", line)[1]
+                    data = next(part["data"] for part in shot["content"] if part["type"] == "image")
+                    wx, wy, _ = marker_point(data)
+                    run(client, target["id"], {"op": "click", "at": {"frame": win_frame, "x": wx, "y": wy - 20}, "takeover": True})
+                    until(lambda: state()["clicks"] == 2)
+                print(f"{compositor} {display_id}: screenshot click, drag, scroll, shortcut, ASCII, "
+                      f"Korean {'refused before sending' if korean['failures'] else 'delivered'}, password rejected", flush=True)
+            finally:
+                stop(proc)
+    finally:
+        client.close()
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--display-fixture":
+        display_fixture(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--xwayland-fixture":
         xwayland_fixture(sys.argv[2])
         return
@@ -665,10 +980,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/a11y-autopilot")
     parser.add_argument("--umbriel", type=Path)
+    parser.add_argument("--display-compositor", choices=["gnome", "sway"])
     parser.add_argument("--idle-repeat", type=int, default=0)
     args = parser.parse_args()
     binary = str(args.bin.resolve(strict=True))
-    if os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
+    if args.display_compositor:
+        if os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
+            exercise_displays(binary, args.display_compositor)
+        else:
+            launcher = HERE / ("isolated_gnome.sh" if args.display_compositor == "gnome" else "isolated_wlroots.sh")
+            os.execve(launcher, [str(launcher), "python3", __file__, *sys.argv[1:]], os.environ)
+    elif os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
         if args.umbriel:
             exercise_umbriel(args.umbriel.resolve(strict=True), binary, args.idle_repeat)
         else:

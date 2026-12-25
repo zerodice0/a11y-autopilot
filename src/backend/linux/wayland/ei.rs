@@ -42,6 +42,7 @@ libei! {
     ei_unref(*mut Context) -> *mut Context;
     ei_configure_name(*mut Context, *const c_char);
     ei_setup_backend_fd(*mut Context, c_int) -> c_int;
+    ei_setup_backend_socket(*mut Context, *const c_char) -> c_int;
     ei_get_fd(*mut Context) -> c_int;
     ei_dispatch(*mut Context);
     ei_get_event(*mut Context) -> *mut Event;
@@ -49,6 +50,10 @@ libei! {
     ei_event_get_type(*mut Event) -> c_int;
     ei_event_get_seat(*mut Event) -> *mut Seat;
     ei_event_get_device(*mut Event) -> *mut Device;
+    ei_event_keyboard_get_xkb_mods_depressed(*mut Event) -> u32;
+    ei_event_keyboard_get_xkb_mods_latched(*mut Event) -> u32;
+    ei_event_keyboard_get_xkb_mods_locked(*mut Event) -> u32;
+    ei_event_keyboard_get_xkb_group(*mut Event) -> u32;
     ei_event_pong_get_ping(*mut Event) -> *mut Ping;
     ei_ping_get_id(*mut Ping) -> u64;
     ei_new_ping(*mut Context) -> *mut Ping;
@@ -66,7 +71,25 @@ libei! {
     ei_device_button_button(*mut Device, u32, bool);
     ei_device_scroll_discrete(*mut Device, i32, i32);
     ei_device_keyboard_key(*mut Device, u32, bool);
-    ei_device_text_utf8_with_length(*mut Device, *const c_char, usize);
+}
+
+type Text = unsafe extern "C" fn(*mut Device, *const c_char, usize);
+
+fn text_api() -> Option<Text> {
+    static TEXT_API: LazyLock<Option<Text>> = LazyLock::new(|| {
+        api()?;
+        // SAFETY: the resident libei defines this signature in version 1.6 or later.
+        unsafe {
+            let handle = libc::dlopen(c"libei.so.1".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = libc::dlsym(handle, c"ei_device_text_utf8_with_length".as_ptr());
+            libc::dlclose(handle);
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, Text>(ptr))
+        }
+    });
+    *TEXT_API
 }
 
 // ei_seat_bind_capabilities is variadic, terminated by a zero capability.
@@ -83,6 +106,7 @@ const SEAT_ADDED: c_int = 3;
 const DEVICE_REMOVED: c_int = 6;
 const DEVICE_PAUSED: c_int = 7;
 const DEVICE_RESUMED: c_int = 8;
+const KEYBOARD_MODIFIERS: c_int = 9;
 const PONG: c_int = 90;
 const WAIT: Duration = Duration::from_millis(500);
 
@@ -111,6 +135,10 @@ pub fn available() -> bool {
     api().is_some()
 }
 
+pub fn text_available() -> bool {
+    text_api().is_some()
+}
+
 pub struct Sender {
     api: &'static Api,
     context: NonNull<Context>,
@@ -120,6 +148,7 @@ pub struct Sender {
     wants_text: bool,
     disconnected: bool,
     sequence: u32,
+    modifiers: Option<(NonNull<Device>, [u32; 4])>,
 }
 
 // SAFETY: the context is exclusively owned and libei needs serialization, not a fixed thread.
@@ -127,7 +156,21 @@ unsafe impl Send for Sender {}
 
 impl Sender {
     pub fn new(fd: OwnedFd) -> Result<Self, String> {
-        let (api, bind) = api().ok_or("libei 1.6 is not installed")?;
+        Self::connect(|api, context| {
+            // SAFETY: the live context takes ownership of the descriptor.
+            unsafe { (api.ei_setup_backend_fd)(context, fd.into_raw_fd()) }
+        })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::connect(|api, context| {
+            // SAFETY: a NULL path asks libei to use the configured LIBEI_SOCKET.
+            unsafe { (api.ei_setup_backend_socket)(context, std::ptr::null()) }
+        })
+    }
+
+    fn connect(setup: impl FnOnce(&Api, *mut Context) -> c_int) -> Result<Self, String> {
+        let (api, bind) = api().ok_or("libei is not installed")?;
         // SAFETY: creates a new owned context with no user data.
         let context = NonNull::new(unsafe { (api.ei_new_sender)(std::ptr::null_mut()) })
             .ok_or("cannot allocate an EIS sender")?;
@@ -140,12 +183,11 @@ impl Sender {
             wants_text: false,
             disconnected: false,
             sequence: 0,
+            modifiers: None,
         };
-        // SAFETY: the context is live and libei takes ownership of fd on setup.
-        let result = unsafe {
-            (api.ei_configure_name)(context.as_ptr(), c"a11y-autopilot".as_ptr());
-            (api.ei_setup_backend_fd)(context.as_ptr(), fd.into_raw_fd())
-        };
+        // SAFETY: the context is live and the name is NUL terminated.
+        unsafe { (api.ei_configure_name)(context.as_ptr(), c"a11y-autopilot".as_ptr()) };
+        let result = setup(api, context.as_ptr());
         if result < 0 {
             return Err(format!(
                 "cannot connect to EIS: {}",
@@ -218,11 +260,21 @@ impl Sender {
                     }
                     SEAT_ADDED => {
                         let seat = (api.ei_event_get_seat)(event);
-                        self.wants_text |= (api.ei_seat_has_capability)(seat, TEXT);
-                        for cap in BASE.into_iter().chain([TEXT]) {
+                        self.wants_text |= text_api().is_some() && (api.ei_seat_has_capability)(seat, TEXT);
+                        for cap in BASE.into_iter().chain(self.wants_text.then_some(TEXT)) {
                             if (api.ei_seat_has_capability)(seat, cap) {
                                 (self.bind)(seat, cap, 0 as c_int);
                             }
+                        }
+                    }
+                    KEYBOARD_MODIFIERS => {
+                        if let Some(device) = NonNull::new((api.ei_event_get_device)(event)) {
+                            self.modifiers = Some((device, [
+                                (api.ei_event_keyboard_get_xkb_mods_depressed)(event),
+                                (api.ei_event_keyboard_get_xkb_mods_latched)(event),
+                                (api.ei_event_keyboard_get_xkb_mods_locked)(event),
+                                (api.ei_event_keyboard_get_xkb_group)(event),
+                            ]));
                         }
                     }
                     state @ (DEVICE_PAUSED | DEVICE_REMOVED | DEVICE_RESUMED) => {
@@ -234,6 +286,9 @@ impl Sender {
                                 self.devices.push(device);
                                 (api.ei_device_start_emulating)(device.as_ptr(), self.sequence);
                             } else if state != DEVICE_RESUMED {
+                                if self.modifiers.is_some_and(|(keyboard, _)| keyboard == device) {
+                                    self.modifiers = None;
+                                }
                                 if let Some(pos) = pos {
                                     self.devices.swap_remove(pos);
                                     (api.ei_device_unref)(device.as_ptr());
@@ -281,18 +336,34 @@ impl Sender {
         self.send(device, event)
     }
 
+    pub fn keyboard_modifiers(&mut self) -> Result<Option<[u32; 4]>, String> {
+        self.sync()?;
+        Ok(self.modifiers.and_then(|(device, state)| {
+            (self.device(KEYBOARD) == Some(device)).then_some(state)
+        }))
+    }
+
     pub fn has_text(&mut self) -> Result<bool, String> {
         self.dispatch()?;
         Ok(self.device(TEXT).is_some())
     }
 
     pub fn text(&mut self, text: &str) -> Result<(), String> {
-        self.send_to(TEXT, |api, d| {
-            // libei expects a trailing NUL even when a byte length is supplied.
-            let text = std::ffi::CString::new(text).expect("Wayland text was preflighted");
+        let send = text_api().ok_or("the installed libei has no text support")?;
+        // libei expects a trailing NUL even when a byte length is supplied.
+        let text = std::ffi::CString::new(text).map_err(|_| "the text contains a NUL")?;
+        self.send_to(TEXT, |_, d| {
             // SAFETY: the text and resumed device are valid for this call.
+            unsafe { send(d, text.as_ptr(), text.as_bytes().len()) }
+        })
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        self.devices.iter().any(|device| {
+            // SAFETY: each pointer is owned by this sender and these calls are read-only.
             unsafe {
-                (api.ei_device_text_utf8_with_length)(d, text.as_ptr(), text.as_bytes().len())
+                (self.api.ei_device_has_capability)(device.as_ptr(), ABSOLUTE)
+                    && !(self.api.ei_device_get_region_at)(device.as_ptr(), x, y).is_null()
             }
         })
     }

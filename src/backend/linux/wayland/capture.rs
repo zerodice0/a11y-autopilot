@@ -10,7 +10,7 @@ use futures_lite::AsyncReadExt;
 use zbus::zvariant::{Fd, OwnedValue, Value};
 use zbus::Connection;
 
-use super::{kwin, portal, umbriel, umbriel_capture, AtspiRef, SCREENSHOT_WAIT};
+use super::{kwin, outputs, pipewire, portal, umbriel, umbriel_capture, AtspiRef, Desktop, SCREENSHOT_WAIT};
 use crate::backend::{
     BackendError, BackendResult, Capture, CaptureRequest, CaptureStream, CaptureTarget,
     DisplayInfo, Rect,
@@ -73,7 +73,37 @@ pub fn capture(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture>
     if umbriel::session() {
         return capture_umbriel(request);
     }
-    let desktop = super::snapshot();
+    let desktop = Desktop::connect();
+    if desktop.generic() {
+        match &request.target {
+            CaptureTarget::Display(display) => return generic_capture(display, request.region),
+            CaptureTarget::Window(window) if matches!(&desktop, Desktop::Sway(_)) => {
+                let snapshot = desktop.snapshot().map_err(BackendError::failed)?;
+                let window = snapshot.pick(window)?;
+                if window.minimized || !window.on_desktop {
+                    return Err(BackendError::failed("the requested sway window is not visible"));
+                }
+                let bounds = window.frame();
+                let displays = outputs::displays().map_err(BackendError::failed)?;
+                let display = displays.iter().find(|display| intersect(display.bounds, bounds) == Some(bounds)).ok_or_else(|| {
+                    BackendError::unsupported("the sway window is not wholly on one display; capture its display instead")
+                })?;
+                let region = match request.region {
+                    Some(region) => intersect(region, bounds).ok_or_else(|| BackendError::failed("the screenshot region is outside the sway window"))?,
+                    None => bounds,
+                };
+                let mut capture = generic_capture(display, Some(region))?;
+                let current = desktop.snapshot().map_err(BackendError::failed)?;
+                if current.window(&window.id).is_none_or(|current| current.frame() != bounds || !current.on_desktop) {
+                    return Err(BackendError::stale("the sway window moved during capture; take another screenshot"));
+                }
+                capture.note = Some("Cropped from the sway display. Windows above the target remain visible.".into());
+                return Ok(capture);
+            }
+            CaptureTarget::Window(_) => (),
+        }
+    }
+    let desktop = desktop.snapshot();
     let mut native_error = None;
     let mut target = match request.target {
         CaptureTarget::Display(display) => Some(display.bounds),
@@ -151,6 +181,42 @@ pub fn capture(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture>
         pixels, area: None,
         note: Some("Full-screen portal screenshot: the compositor did not provide geometry that maps the image to the desktop or isolates the target window.".into()),
     })
+}
+
+fn generic_capture(display: &DisplayInfo, region: Option<Rect>) -> BackendResult<Capture> {
+    verify_display(outputs::displays().map_err(BackendError::failed)?, display)?;
+    let pixels = match outputs::capture_protocol().map_err(BackendError::failed)? {
+        Some(outputs::CaptureProtocol::Ext) => umbriel_capture::capture(
+            umbriel_capture::Target::Display(&display.id),
+        ).map_err(BackendError::failed)?,
+        Some(outputs::CaptureProtocol::Wlr) => outputs::screencopy(&display.id).map_err(BackendError::failed)?,
+        None => {
+            let remote = portal::RemoteDesktop::start().map_err(|e| BackendError::new(
+                crate::backend::ErrorKind::Permission, e.message,
+            ))?;
+            let mut matching = remote.streams.iter().filter(|(_, rect)| *rect == display.bounds);
+            let Some((node, _)) = matching.next().filter(|_| matching.next().is_none()) else {
+                return Err(BackendError::failed(format!("the Wayland portal did not share the named display {:?} at its current position; select that display and try again", display.id)));
+            };
+            let socket = remote.screencast_socket().map_err(|e| BackendError::failed(e.message))?;
+            pipewire::capture(socket, *node).map_err(BackendError::failed)?
+        }
+    };
+    verify_display(outputs::displays().map_err(BackendError::failed)?, display)?;
+    let sx = f64::from(pixels.width) / display.bounds.width;
+    let sy = f64::from(pixels.height) / display.bounds.height;
+    // The portal can deliver a logical-size picture rather than native pixels.
+    // Validate the aspect ratio, not its resolution. Never map a rotated or
+    // ambiguously cropped buffer to the logical display just by its node ID.
+    if (sx - sy).abs() * display.bounds.width.min(display.bounds.height) > 2.0 {
+        return Err(BackendError::failed("the Wayland screenshot does not match the logical monitor aspect ratio"));
+    }
+    let (pixels, area) = if let Some(region) = region {
+        crop(&pixels, display.bounds, region)?
+    } else {
+        (pixels, display.bounds)
+    };
+    Ok(Capture { pixels, area: Some(area), note: None })
 }
 
 fn capture_umbriel(request: &CaptureRequest<'_, AtspiRef>) -> BackendResult<Capture> {

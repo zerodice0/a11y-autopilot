@@ -404,13 +404,13 @@ delegate_noop!(Globals: ignore vp::ZwlrVirtualPointerV1);
 
 fn globals() -> Result<(Connection, EventQueue<Globals>, Globals), String> {
     let conn = Connection::connect_to_env()
-        .map_err(|e| format!("cannot connect to Umbriel's Wayland socket: {e}"))?;
+        .map_err(|e| format!("cannot connect to the Wayland socket: {e}"))?;
     let mut queue = conn.new_event_queue();
     conn.display().get_registry(&queue.handle(), ());
     let mut globals = Globals::default();
     super::wire::roundtrip(&conn, &mut queue, &mut globals)?;
     if globals.keyboard.is_none() || globals.pointer.is_none() || globals.seat.is_none() {
-        return Err("Umbriel does not advertise both virtual-keyboard-v1 and virtual-pointer-v1 on a Wayland seat".into());
+        return Err("the compositor does not advertise both virtual-keyboard-v1 and virtual-pointer-v1 on a Wayland seat".into());
     }
     Ok((conn, queue, globals))
 }
@@ -419,6 +419,10 @@ pub fn support() -> Result<(), String> {
     globals()?;
     snapshot()?;
     Ok(())
+}
+
+pub(super) fn virtual_input_support() -> Result<(), String> {
+    globals().map(|_| ())
 }
 
 // Evdev's I248–I255 slots are unused by the physical shortcuts we expose.
@@ -436,6 +440,7 @@ pub struct Input {
     text_symbol_count: usize,
     width: u32,
     height: u32,
+    units: f64,
     x: f64,
     y: f64,
     pub displays: Vec<DisplayInfo>,
@@ -443,12 +448,15 @@ pub struct Input {
 
 impl Input {
     pub fn start() -> Result<Self, String> {
-        let displays = displays()?;
+        Self::with_displays(displays()?, false)
+    }
+
+    pub(super) fn with_displays(displays: Vec<DisplayInfo>, precise: bool) -> Result<Self, String> {
         let bounds = || displays.iter().map(|display| display.bounds);
         let left = bounds()
             .map(|b| b.x)
             .reduce(f64::min)
-            .ok_or("Umbriel has no enabled display")?;
+            .ok_or("the compositor has no enabled display")?;
         let top = bounds().map(|b| b.y).reduce(f64::min).unwrap_or(0.0);
         let right = bounds()
             .map(|b| b.x + b.width)
@@ -471,6 +479,7 @@ impl Input {
             .as_ref()
             .ok_or("Umbriel has no virtual pointer")?
             .create_virtual_pointer(Some(seat), &qh, ());
+        let units = if precise { 256.0 } else { 1.0 };
         let mut input = Self {
             conn,
             queue,
@@ -482,8 +491,9 @@ impl Input {
             text_symbol_count: 0,
             x: left,
             y: top,
-            width: (right - left) as u32,
-            height: (bottom - top) as u32,
+            width: ((right - left) * units) as u32,
+            height: ((bottom - top) * units) as u32,
+            units,
             displays,
         };
         input.upload_keymap(&[])?;
@@ -612,8 +622,8 @@ impl Input {
     pub fn motion(&mut self, x: f64, y: f64) -> Result<(), String> {
         self.pointer.motion_absolute(
             self.timestamp(),
-            (x - self.x).round() as u32,
-            (y - self.y).round() as u32,
+            ((x - self.x) * self.units).round() as u32,
+            ((y - self.y) * self.units).round() as u32,
             self.width,
             self.height,
         );

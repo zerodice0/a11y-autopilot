@@ -106,6 +106,13 @@ impl Background {
         Ok(self.native_input.as_mut().expect("prepared X11 input"))
     }
 
+    fn await_native_keyboard(&mut self) -> Outcome {
+        if let Some(native) = &mut self.native_input {
+            native.await_keyboard()?;
+        }
+        Ok(())
+    }
+
     fn native_point(&self, x: f64, y: f64) -> Outcome {
         match self.hit(x, y) {
             Ok(el) => {
@@ -559,6 +566,7 @@ impl InputSession for Background {
         if self.take_target().is_some() {
             return Err(not_sent("the accessibility route cannot hold multiple physical keys on a specific element"));
         }
+        self.await_native_keyboard()?;
         self.nonsecure_key_focus()?;
         self.native()?.hold_keys(combos, hold, stop)
     }
@@ -579,6 +587,7 @@ impl InputSession for Background {
             let el = self.in_window(bus, el)?;
             return bus.background_edit_key(&el, combo);
         }
+        self.await_native_keyboard()?;
         let focused = self.nonsecure_key_focus()?;
         let bus = &self.bus;
         let shortcut =
@@ -615,8 +624,11 @@ impl InputSession for Background {
             return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
         }
         let explicit = self.take_target();
-        let bus = &self.bus;
         let from_focus = explicit.is_none();
+        if from_focus {
+            self.await_native_keyboard()?;
+        }
+        let bus = &self.bus;
         let translated: Result<AtspiRef, TakeoverError> = (|| {
             let el = match explicit {
                 Some(el) => self.in_window(bus, el)?,

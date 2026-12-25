@@ -12,7 +12,7 @@ use crate::safety;
 mod mpx;
 mod seat;
 
-pub(in crate::backend::linux) use mpx::Mpx;
+pub(in crate::backend::linux) use mpx::{Mpx, DEFAULT_DRAG_DURATION};
 pub(super) use seat::owned_pointer;
 pub use seat::{run_child, SUBCOMMAND};
 

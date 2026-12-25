@@ -19,6 +19,8 @@ use crate::backend::{Button, ClickOpts, DragOpts, InputSession, StopCheck, Takeo
 use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::safety;
 
+pub(in crate::backend::linux) const DEFAULT_DRAG_DURATION: Duration = Duration::from_millis(250);
+
 struct Worker {
     process: Child,
     stdin: Option<ChildStdin>,
@@ -230,6 +232,13 @@ impl Mpx {
         Ok((x as i16, y as i16))
     }
 
+    pub(in crate::backend::linux) fn await_keyboard(&mut self) -> Outcome {
+        match &mut self.worker {
+            Some(worker) => worker.send_op(Op::AwaitKeyboard),
+            None => Ok(()),
+        }
+    }
+
     fn with_input(
         &mut self,
         points: Vec<Point>,
@@ -237,6 +246,7 @@ impl Mpx {
         run: impl FnOnce(&mut Worker, Option<&mut Keyboard>) -> Outcome,
     ) -> Outcome {
         if keys {
+            self.await_keyboard()?;
             check_keyboard(self.keyboard.as_mut())?;
         }
         self.worker()?;
@@ -318,7 +328,7 @@ impl InputSession for Mpx {
         let points = path.iter().map(|&(x,y)| self.point(x,y)).collect::<Result<Vec<_>,_>>()?;
         if points.len() < 2 { return Err(TakeoverError::failed("a drag needs at least two points")); }
         let at = points[0];
-        let duration = if opts.duration.is_zero() { Duration::from_millis(250) } else { opts.duration };
+        let duration = if opts.duration.is_zero() { DEFAULT_DRAG_DURATION } else { opts.duration };
         let samples = input::drag_samples(&points, duration);
         let footprint = std::iter::once(at).chain(samples.iter().map(|&(pt,_)|pt)).collect();
         input::wait_stop(Duration::ZERO, stop)?;
@@ -420,6 +430,7 @@ impl InputSession for Mpx {
 
     fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Outcome {
         let Text { map, missing } = self.text.take().ok_or_else(|| not_sent("the X11 text was not preflighted"))?;
+        self.await_keyboard()?;
         check_keyboard(self.keyboard.as_mut())?;
         let window = self.window;
         // Open the worker before borrowing the original connection for the
@@ -433,6 +444,9 @@ impl InputSession for Mpx {
                 let shift_code = map.lookup(KEYSYM_SHIFT_L).map(|stroke| stroke.keycode);
                 let mut sent = false;
                 run(&mut |piece| {
+                    if sent {
+                        worker.send_op(Op::AwaitKeyboard)?;
+                    }
                     check_keyboard(self.keyboard.as_mut()).map_err(|err| {
                         if sent {
                             TakeoverError::new(err.kind, "the X11 keyboard destination could no longer be verified as nonsecure; stopped before sending the remaining text")

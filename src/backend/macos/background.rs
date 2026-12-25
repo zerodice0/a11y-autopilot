@@ -1567,15 +1567,15 @@ impl InputSession for MacBackground {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
-        _stop: &mut StopCheck<'_>,
+        stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
         self.run(&[(x, y)], false, false, Menu::None, |delivery| {
             self.synth.scroll(
                 Route::Window(delivery.route),
                 CgPoint { x, y },
-                dx,
-                dy,
+                (dx, dy),
                 modifiers,
+                stop,
                 &mut |at| delivery.before(at),
             )
         })

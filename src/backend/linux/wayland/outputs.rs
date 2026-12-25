@@ -1,7 +1,11 @@
 //! Logical output geometry and wlroots full-output captures.
 
 use std::io::{Read, Seek};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+
+use async_io::Async;
+use wayland_client::backend::WaylandError;
 
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
@@ -17,6 +21,7 @@ const MAX_BYTES: u32 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 struct Output {
+    global: u32,
     name: String,
     description: String,
     origin: Option<(i32, i32)>,
@@ -56,6 +61,9 @@ struct State {
     copy: Option<copy::ZwlrScreencopyManagerV1>,
     ext_source: bool,
     ext_copy: bool,
+    layer_shell: bool,
+    monitor_layout: bool,
+    topology_changed: bool,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     keymap: Option<Result<Vec<u8>, String>>,
@@ -67,16 +75,24 @@ struct State {
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        let wl_registry::Event::Global { name, interface, version } = event else { return };
+        let wl_registry::Event::Global { name, interface, version } = event else {
+            if let wl_registry::Event::GlobalRemove { name } = event {
+                state.topology_changed |= state.monitor_layout
+                    && state.outputs.iter().any(|(_, output)| output.global == name);
+            }
+            return;
+        };
         match interface.as_str() {
             "wl_output" if version >= 2 => {
+                state.topology_changed |= state.monitor_layout;
                 let output = registry.bind(name, version.min(4), qh, state.outputs.len());
-                state.outputs.push((output, Output::default()));
+                state.outputs.push((output, Output { global: name, ..Output::default() }));
             }
             "zxdg_output_manager_v1" => state.manager = Some(registry.bind(name, version.min(3), qh, ())),
             "zwlr_screencopy_manager_v1" => state.copy = Some(registry.bind(name, version.min(3), qh, ())),
             "ext_output_image_capture_source_manager_v1" => state.ext_source = true,
             "ext_image_copy_capture_manager_v1" => state.ext_copy = true,
+            "zwlr_layer_shell_v1" => state.layer_shell = true,
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" if state.seat.is_none() => state.seat = Some(registry.bind(name, version.min(7), qh, ())),
             _ => (),
@@ -94,7 +110,9 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
             wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. }
                 if flags.contains(wl_output::Mode::Current) && width > 0 && height > 0 => output.mode = Some((width, height)),
             wl_output::Event::Geometry { transform, .. } => {
-                output.transform = transform.into_result().ok();
+                let current = transform.into_result().ok();
+                state.topology_changed |= state.monitor_layout && output.transform != current;
+                output.transform = current;
             }
             _ => (),
         }
@@ -122,7 +140,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 Err("the Wayland XKB keymap exceeded the size limit".into())
             } else {
                 let mut data = vec![0; size as usize];
-                std::fs::File::from(fd).read_exact(&mut data).map(|()| data).map_err(|e| format!("cannot read the Wayland XKB keymap: {e}"))
+                // Wayland can send the same memfd again with a shared offset.
+                // Read the keymap without seeking or changing the client's offset.
+                std::fs::File::from(fd).read_exact_at(&mut data, 0).map(|()| data)
+                    .map_err(|e| format!("cannot read the Wayland XKB keymap: {e}"))
             });
         }
     }
@@ -170,13 +191,22 @@ pub(super) fn displays() -> Result<Vec<DisplayInfo>, String> {
     display_state()?.displays()
 }
 
+pub(super) fn takeover_layout() -> Result<(Vec<DisplayInfo>, bool), String> {
+    let state = display_state()?;
+    Ok((state.displays()?, state.layer_shell))
+}
+
 fn display_state() -> Result<State, String> {
+    layout_queue().map(|(state, _)| state)
+}
+
+fn layout_queue() -> Result<(State, EventQueue<State>), String> {
     let (conn, mut queue, mut state) = connect()?;
     if state.manager.is_none() {
         return Err("the compositor does not expose logical output geometry via xdg-output".into());
     }
     read_output_names(&conn, &mut queue, &mut state)?;
-    Ok(state)
+    Ok((state, queue))
 }
 
 impl State {
@@ -189,6 +219,44 @@ impl State {
         displays.sort_by(|a, b| b.bounds.contains(0.0, 0.0).cmp(&a.bounds.contains(0.0, 0.0)).then_with(|| a.id.cmp(&b.id)));
         displays[0].primary = true;
         Ok(displays)
+    }
+}
+
+pub(in crate::backend::linux) struct OutputWatch {
+    state: State,
+    queue: EventQueue<State>,
+    fd: Async<OwnedFd>,
+}
+
+impl OutputWatch {
+    pub fn open() -> Result<(Vec<DisplayInfo>, Self), String> {
+        let (mut state, queue) = layout_queue()?;
+        let layout = state.displays()?;
+        let fd = queue.as_fd().try_clone_to_owned().and_then(Async::new)
+            .map_err(|error| error.to_string())?;
+        state.monitor_layout = true;
+        Ok((layout, Self { state, queue, fd }))
+    }
+
+    /// Return on the first topology change or when the monitor disconnects.
+    pub async fn changed(mut self, before: &[DisplayInfo]) {
+        loop {
+            let Ok(events) = self.queue.dispatch_pending(&mut self.state) else { return };
+            if self.state.topology_changed
+                || (events != 0 && !self.state.displays().is_ok_and(|current| current == before))
+            {
+                return;
+            }
+            if self.fd.readable().await.is_err() {
+                return;
+            }
+            let Some(read) = self.queue.prepare_read() else { continue };
+            match read.read() {
+                Ok(_) => (),
+                Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(_) => return,
+            }
+        }
     }
 }
 

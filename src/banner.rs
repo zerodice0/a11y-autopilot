@@ -53,17 +53,32 @@ pub fn run_child(worker: bool) -> std::process::ExitCode {
 /// here, it would hold a relay connection or a listening socket for as long as
 /// the banner shows.
 pub(crate) fn close_inherited_descriptors() {
+    close_inherited_descriptors_except(None);
+}
+
+pub(crate) fn close_inherited_descriptors_except(keep: Option<libc::c_int>) {
     // SAFETY: sysconf and close have no memory safety requirements; closing a
     // descriptor that is not open only returns EBADF.
     unsafe {
         #[cfg(target_os = "linux")]
-        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0 {
-            return;
+        {
+            let close = |first: u32, last: u32| libc::syscall(libc::SYS_close_range, first, last, 0u32) == 0;
+            let closed = match keep {
+                Some(fd) if fd >= 3 => {
+                    (fd == 3 || close(3, fd as u32 - 1)) && close(fd as u32 + 1, u32::MAX)
+                }
+                _ => close(3, u32::MAX),
+            };
+            if closed {
+                return;
+            }
         }
         let max = libc::sysconf(libc::_SC_OPEN_MAX);
         let max = if max <= 0 { 1024 } else { max.min(65_536) } as libc::c_int;
         for fd in 3..max {
-            libc::close(fd);
+            if Some(fd) != keep {
+                libc::close(fd);
+            }
         }
     }
 }

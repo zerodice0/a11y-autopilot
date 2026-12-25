@@ -48,6 +48,13 @@ pub fn input_watch_support() -> Result<(), String> {
     require_xi2(&conn).map(|_| ())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Delivery,
+    ReadOnly,
+    Control,
+}
+
 pub(super) struct Watch {
     server: Xserver,
     app: Option<AppInfo>,
@@ -58,7 +65,7 @@ pub(super) struct Watch {
     xtest_buttons: Vec<u16>,
     own_held_keys: HashSet<u8>,
     strict: bool,
-    control: bool,
+    mode: Mode,
     escape: Option<u8>,
     last_escape: Option<u32>,
     interrupted: Option<Interruption>,
@@ -67,16 +74,23 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    fn select(server: &Xserver, strict: bool) -> Result<(), String> {
+    fn select(server: &Xserver, strict: bool, mode: Mode) -> Result<(), String> {
         let mut events = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS;
         if strict {
             events |= XIEventMask::RAW_KEY_RELEASE | XIEventMask::RAW_BUTTON_RELEASE | XIEventMask::RAW_MOTION;
         }
-        let mask = EventMask { deviceid: Device::ALL_MASTER.into(), mask: vec![events] };
+        let raw = EventMask { deviceid: Device::ALL_MASTER.into(), mask: vec![events] };
+        let with_hierarchy;
+        let masks = if mode == Mode::Delivery {
+            std::slice::from_ref(&raw)
+        } else {
+            with_hierarchy = [raw, EventMask { deviceid: Device::ALL.into(), mask: vec![XIEventMask::HIERARCHY] }];
+            &with_hierarchy
+        };
         for root in &server.conn.setup().roots {
             x(
                 x(
-                    server.conn.xinput_xi_select_events(root.root, std::slice::from_ref(&mask)),
+                    server.conn.xinput_xi_select_events(root.root, masks),
                     "selecting XInput 2 raw events",
                 )?.check(),
                 "selecting XInput 2 raw events",
@@ -85,10 +99,7 @@ impl Watch {
         Ok(())
     }
 
-    fn start(app: Option<&AppInfo>, control: bool) -> Result<Self, String> {
-        let server = Xserver::connect()?;
-        let minor = require_xi2(&server.conn)?;
-        Self::select(&server, false)?;
+    fn xtest_devices(server: &Xserver) -> Result<(Vec<u16>, Vec<u16>), String> {
         let devices = x(
             x(
                 server.conn.xinput_xi_query_device(Device::ALL),
@@ -109,6 +120,14 @@ impl Watch {
         if server.check_xtest().is_ok() && (xtest_keys.is_empty() || xtest_buttons.is_empty()) {
             return Err("XInput 2 did not identify the XTEST source devices".into());
         }
+        Ok((xtest_keys, xtest_buttons))
+    }
+
+    fn start(app: Option<&AppInfo>, mode: Mode) -> Result<Self, String> {
+        let server = Xserver::connect()?;
+        let minor = require_xi2(&server.conn)?;
+        Self::select(&server, false, mode)?;
+        let (xtest_keys, xtest_buttons) = Self::xtest_devices(&server)?;
         let target_active = if let Some(app) = app.filter(|_| server.active_property().is_some()) {
             x(
                 x(
@@ -152,7 +171,7 @@ impl Watch {
             warning,
             own_held_keys: HashSet::new(),
             strict: false,
-            control,
+            mode,
             last_keyboard_or_click: None,
         })
     }
@@ -196,6 +215,12 @@ impl Watch {
                         .map(|app| target_is_active(&self.server, app));
                     continue;
                 }
+                Event::XinputHierarchy(_) if self.mode != Mode::Delivery => {
+                    // A background plan can add its XTEST seat after a reader
+                    // opens. Refresh before processing the seat's raw events.
+                    (self.xtest_keys, self.xtest_buttons) = Self::xtest_devices(&self.server)?;
+                    continue;
+                }
                 Event::MappingNotify(_) => {
                     self.escape = self
                         .server
@@ -223,10 +248,9 @@ impl Watch {
             if xtest && key_press && repeat && self.own_held_keys.contains(&detail) {
                 continue;
             }
-            // A control watcher remains open across plans. Their XTEST presses
-            // use a different watching connection; never treat those as the
-            // user's physical Escape shortcut.
-            if self.control && xtest {
+            // Independent watchers cannot attribute a request to a sender.
+            // Only the delivery watcher can match and subtract its own events.
+            if xtest && self.mode != Mode::Delivery {
                 continue;
             }
             if let Some(last) = &mut self.last_keyboard_or_click {
@@ -243,7 +267,7 @@ impl Watch {
                     self.last_escape = Some(time);
                 }
             }
-            if !self.control && self.interrupted.is_none()
+            if self.mode != Mode::Control && self.interrupted.is_none()
                 && (self.strict || self.app.as_ref().is_none_or(|app| {
                     self.target_active
                         .unwrap_or_else(|| target_is_active(&self.server, app))
@@ -338,7 +362,7 @@ pub(super) fn track_held(feed: &Feed, enable: bool) -> Result<(), TakeoverError>
     let watch = feed.upgrade().ok_or_else(|| TakeoverError::unavailable("cannot monitor the held X11 input"))?;
     let mut watch = watch.lock().unwrap();
     if watch.strict != enable {
-        Watch::select(&watch.server, enable).map_err(TakeoverError::failed)?;
+        Watch::select(&watch.server, enable, watch.mode).map_err(TakeoverError::failed)?;
         watch.strict = enable;
     }
     Ok(())
@@ -472,7 +496,7 @@ impl InputGuard for Guard {
 }
 
 pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
-    let mut watch = Watch::start(None, false)?;
+    let mut watch = Watch::start(None, Mode::Delivery)?;
     if require_xi2(&watch.server.conn)? == 0 {
         return Err("XInput 2.0 cannot observe input during another client's device grab".into());
     }
@@ -508,21 +532,25 @@ pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::ba
 }
 
 pub fn input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {
-    create_guard(app, false)
+    create_guard(app, Mode::Delivery)
+}
+
+pub(in crate::backend::linux) fn read_input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+    create_guard(app, Mode::ReadOnly)
 }
 
 pub(super) fn control_guard() -> Box<dyn InputGuard> {
-    create_guard(None, true)
+    create_guard(None, Mode::Control)
 }
 
-fn create_guard(app: Option<&AppInfo>, control: bool) -> Box<dyn InputGuard> {
+fn create_guard(app: Option<&AppInfo>, mode: Mode) -> Box<dyn InputGuard> {
     let mut guard = Guard {
         watch: None,
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         warning: None,
     };
-    let started = Watch::start(app, control).and_then(|watch| {
+    let started = Watch::start(app, mode).and_then(|watch| {
         let watch = Arc::new(Mutex::new(watch));
         let stop = Arc::clone(&guard.stop);
         let reader = Arc::clone(&watch);
@@ -542,7 +570,7 @@ fn create_guard(app: Option<&AppInfo>, control: bool) -> Box<dyn InputGuard> {
                 }
             })
             .map_err(|e| format!("cannot start the XInput 2 monitor: {e}"))?;
-        if !control {
+        if mode == Mode::Delivery {
             *CURRENT.lock().unwrap() = Arc::downgrade(&watch);
         }
         Ok((watch, worker))

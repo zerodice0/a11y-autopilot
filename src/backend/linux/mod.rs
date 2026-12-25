@@ -20,7 +20,18 @@ mod stream;
 mod test_peer;
 mod wake;
 mod wayland;
+pub(crate) use wayland::confirm_overlay_exit;
 mod x11;
+
+pub(crate) fn cursor_drag_duration(_points: &[(f64, f64)], foreground: bool) -> std::time::Duration {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        wayland::DEFAULT_DRAG_DURATION
+    } else if foreground {
+        x11::DEFAULT_DRAG_DURATION
+    } else {
+        x11::background::DEFAULT_DRAG_DURATION
+    }
+}
 
 pub(crate) use x11::release_guard_event;
 #[doc(hidden)]
@@ -451,6 +462,14 @@ impl Backend for LinuxBackend {
             app.handle.push_str(QUICK);
         }
         Some(apps)
+    }
+
+    fn watch_windows(&self) -> Option<Box<dyn crate::backend::WindowWatch>> {
+        match session_kind() {
+            SessionKind::Wayland => wayland::watch_windows(),
+            SessionKind::X11 => x11::watch_windows(),
+            SessionKind::Headless => None,
+        }
     }
 
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<AtspiRef>>> {
@@ -1238,6 +1257,13 @@ impl Backend for LinuxBackend {
             SessionKind::Wayland => Box::new(self.wayland_activity.clone()),
             SessionKind::X11 => x11::input_guard(app),
             SessionKind::Headless => Box::new(NoGuard),
+        }
+    }
+
+    fn read_input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+        match session_kind() {
+            SessionKind::X11 => x11::read_input_guard(app),
+            SessionKind::Wayland | SessionKind::Headless => Box::new(NoGuard),
         }
     }
 

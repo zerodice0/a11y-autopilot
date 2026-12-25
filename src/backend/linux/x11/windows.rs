@@ -6,7 +6,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, EventMask,
     InputFocus, MapState, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -24,6 +25,53 @@ use crate::backend::x11_logic::{capture_area, pick_window, KeyMap, WindowCandida
 use crate::backend::{AppInfo, BackendError, BackendResult, DisplayInfo, WindowInfo, WindowState};
 
 const ACTIVATE_WAIT: Duration = Duration::from_millis(1500);
+
+struct WindowWatch {
+    conn: RustConnection,
+    root: Window,
+    clients: Atom,
+}
+
+pub(in crate::backend::linux) fn watch_windows() -> Option<Box<dyn crate::backend::WindowWatch>> {
+    let (conn, screen) = super::connect().ok()?;
+    let root = conn.setup().roots[screen].root;
+    let clients = conn.intern_atom(true, b"_NET_CLIENT_LIST").ok()?.reply().ok()?.atom;
+    if clients == 0 {
+        return None;
+    }
+    conn.change_window_attributes(
+        root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    ).ok()?.check().ok()?;
+    Some(Box::new(WindowWatch { conn, root, clients }))
+}
+
+impl crate::backend::WindowWatch for WindowWatch {
+    fn wait(&mut self, deadline: Instant, cancelled: &mut dyn FnMut() -> bool) -> bool {
+        while !cancelled() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::PropertyNotify(e))) if e.window == self.root && e.atom == self.clients => return true,
+                Ok(Some(_)) => continue,
+                Ok(None) => (),
+                Err(_) => return false,
+            }
+            let mut fd = libc::pollfd {
+                fd: self.conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd belongs to the live X11 connection.
+            let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis().clamp(1, 10) as libc::c_int) };
+            if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 struct Atoms {
     active: Atom,
@@ -531,6 +579,12 @@ impl Xserver {
         pointer
             .same_screen
             .then_some((pointer.root_x, pointer.root_y))
+    }
+
+    /// Buttons whose press the server has processed and whose release it has not.
+    pub(super) fn buttons(&self) -> Option<u16> {
+        let pointer = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some(u16::from(pointer.mask))
     }
 
     pub(super) fn keymap(&self) -> Result<KeyMap, String> {

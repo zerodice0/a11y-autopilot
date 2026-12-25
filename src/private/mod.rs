@@ -70,22 +70,28 @@ fn remote(
         // guarded input path and its banner, which is visible only on that seat.
         if let Some(items) = args.get_mut("items").and_then(Value::as_array_mut) {
             for item in items {
-                if let Some(steps) = item.get_mut("steps").and_then(Value::as_array_mut) {
-                    for step in steps {
-                        if step["background"] == true
-                            && step
-                                .get("takeover")
-                                .is_none_or(|v| v.is_null() || v.is_boolean())
-                        {
-                            step["background"] = json!(false);
-                            step["takeover"] = json!(true);
-                        }
-                    }
-                }
+                take_over_steps(item.get_mut("steps"));
             }
         }
     }
     desktop.call(generation, name, args, cancel)
+}
+
+/// Sends background steps through takeover, inside flow bodies as well.
+fn take_over_steps(steps: Option<&mut Value>) {
+    for step in steps.and_then(Value::as_array_mut).into_iter().flatten() {
+        if step["background"] == true
+            && step
+                .get("takeover")
+                .is_none_or(|v| v.is_null() || v.is_boolean())
+        {
+            step["background"] = json!(false);
+            step["takeover"] = json!(true);
+        }
+        for body in ["then", "else", "steps"] {
+            take_over_steps(step.get_mut(body));
+        }
+    }
 }
 
 fn windows<B: Backend>(
@@ -256,4 +262,22 @@ pub(crate) fn route<B: Backend>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_steps_inside_flow_bodies_take_over_the_private_seat() {
+        let mut steps = json!([{"op": "if", "then": [{"op": "repeat", "steps": [
+            {"op": "click", "background": true},
+            {"op": "click", "background": true, "takeover": "yes"}
+        ]}], "else": [{"op": "key", "background": true}]}]);
+        take_over_steps(Some(&mut steps));
+        let body = &steps[0]["then"][0]["steps"];
+        assert_eq!(body[0]["takeover"], true);
+        assert_eq!(body[1]["takeover"], "yes", "invalid arguments must stay invalid");
+        assert_eq!(steps[0]["else"][0]["takeover"], true);
+    }
 }

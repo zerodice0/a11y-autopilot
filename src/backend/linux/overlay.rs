@@ -278,7 +278,7 @@ impl Surfaces for X11 {
         Ok(())
     }
 
-    fn sync_hidden(&mut self) -> Result<(), String> {
+    fn sync_hidden(&mut self, _: Option<Rect>) -> Result<(), String> {
         self.sync()?;
         self.repaint.wait();
         Ok(())

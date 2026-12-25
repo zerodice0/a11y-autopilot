@@ -83,6 +83,7 @@ impl<B: Backend> Engine<B> {
             show_cursor: parent.show_cursor,
             cancel: parent.cancel,
             guard: Box::new(WorkerGuard(guard.clone())),
+            reads_only: parent.reads_only,
             settle: parent.settle,
             step: None,
             takeover: SessionSlot::NotStarted,

@@ -15,7 +15,7 @@ use super::*;
 
 atom_manager! {
     Atoms: AtomsCookie {
-        CLIPBOARD, TARGETS, INCR, MULTIPLE, TIMESTAMP, SAVE_TARGETS, DELETE, ATOM_PAIR,
+        CLIPBOARD, TARGETS, INCR, MULTIPLE, ATOM_PAIR,
         UTF8_STRING, TEXT, UTF8_PLAIN: b"text/plain;charset=utf-8", PLAIN: b"text/plain",
         HTML: b"text/html", TRANSFER: b"_A11Y_AUTOPILOT_CLIPBOARD",
         HINT: b"x-kde-passwordManagerHint", TRANSIENT: b"application/x-a11y-autopilot-transient",
@@ -333,18 +333,18 @@ impl Provider for X11 {
         let mut snapshot = HashMap::new();
         if owner != NONE {
             let until = Instant::now() + SNAPSHOT_TIME;
-            let targets = self.targets(until)?.ok_or_else(|| io_error("clipboard owner did not list its formats"))?;
+            let mut targets = self.targets(until)?.ok_or_else(|| io_error("clipboard owner did not list its formats"))?;
             // Check every name for a protected hint before requesting any values.
             let names: Vec<_> = targets.iter().map(|&t| self.conn.get_atom_name(t).map_err(io_error)).collect::<Result<_, _>>()?;
-            for name in names {
+            for (target, name) in targets.iter_mut().zip(names) {
                 let name = name.reply().map_err(io_error)?.name;
-                if protected(&String::from_utf8_lossy(&name)) { return Err(protected_error()); }
+                let name = String::from_utf8_lossy(&name);
+                if protected(&name) { return Err(protected_error()); }
+                if is_selection_metadata(&name) { *target = NONE; }
             }
             let mut remaining = LIMIT;
             for target in targets {
-                if target == self.atoms.TARGETS || target == self.atoms.MULTIPLE || target == self.atoms.TIMESTAMP
-                    || target == self.atoms.SAVE_TARGETS || target == self.atoms.DELETE || snapshot.contains_key(&target)
-                { continue; }
+                if target == NONE || snapshot.contains_key(&target) { continue; }
                 let data = self.convert(target, remaining, until, Some((owner, generation)))?
                     .ok_or_else(|| io_error("clipboard owner would not provide one of its advertised formats"))?;
                 remaining -= data.bytes.len();

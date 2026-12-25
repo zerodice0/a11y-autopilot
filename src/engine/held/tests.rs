@@ -165,6 +165,37 @@ fn gesture_cleanup_warning_survives_idle_and_failed_start() {
 }
 
 #[test]
+fn abort_seen_first_by_gesture_closes_the_control_lease() {
+    let (_files, engine) = held_key_fixture(false);
+    let cancel = CancelToken::new();
+    let call = |tool, args: Value| crate::tools::call_session(&engine, tool, &args, &cancel)
+        .unwrap().structured.unwrap();
+    assert_eq!(call("desktop_control", json!({"action":"acquire"}))["active"], true);
+    let gesture = call("desktop_gesture", json!({"action":"start","app":"Gesture","steps":[
+        {"op":"keyDown","key":"shift"}
+    ]}));
+    struct BeforeIntervention;
+    impl InputGuard for BeforeIntervention {
+        fn poll(&mut self) -> Option<Interruption> { None }
+        fn warnings(&self) -> Vec<String> { Vec::new() }
+    }
+    let owner = Arc::clone(&engine);
+    engine.held.request(move |state| {
+        // Simulate input arriving after a successful control poll, but before
+        // the gesture guard polls the shared Wayland seat monitor.
+        state.control.as_mut().unwrap().guard = Box::new(BeforeIntervention);
+        owner.backend().script_guard(0, Interruption::UserAbort);
+        state.tick();
+        assert!(state.control.is_none());
+        Ok(())
+    }).unwrap();
+    assert_eq!(call("desktop_control", json!({"action":"state"}))["active"], false);
+    let ended = call("desktop_gesture", json!({"action":"finish","gesture":gesture["gesture"]}));
+    assert_eq!(ended["reason"], "user_abort", "{ended}");
+    assert!(engine.backend().with(|state| state.takeover.inputs.last().unwrap().starts_with("up:")));
+}
+
+#[test]
 fn input_worker_panic_releases_control_and_accepts_new_input() {
     let (_files, engine) = held_key_fixture(false);
     let cancel = CancelToken::new();

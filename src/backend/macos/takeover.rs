@@ -760,7 +760,7 @@ impl InputSession for MacTakeover {
         on_screen(&displays, at)?;
         self.guard.wait_for_pointer_window(at, stop)?;
         self.synth
-            .scroll(Route::Hid, at, dx, dy, modifiers, &mut |at| {
+            .scroll(Route::Hid, at, (dx, dy), modifiers, stop, &mut |at| {
                 self.guard.before(at, &displays, None, true)
             })
     }

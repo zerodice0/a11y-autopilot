@@ -7,7 +7,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _, Window};
 use super::super::{native, password::{PasswordCache, PasswordCheck, PASSWORD_RESCAN}};
 use super::{guard, keymap, windows::Xserver, AtspiRef, Bus};
 use crate::backend::takeover::{
-    Button, ClickOpts, DragOpts, GestureKey, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
+    Button, ClickOpts, DragOpts, GestureKey, InputSession, KeyTransaction, Rect, SessionTarget, StopCheck, TakeoverError,
     TakeoverErrorKind as Kind, TextTransaction,
 };
 use crate::backend::x11_logic::{
@@ -18,12 +18,16 @@ use crate::banner::Banner;
 use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::safety;
 
-const KEY_HOLD: Duration = Duration::from_millis(10);
-const CLICK_GAP: Duration = Duration::from_millis(35);
+// Qt and Chromium can miss a double-click without a gap between presses.
+const CLICK_GAP: Duration = Duration::from_millis(1);
+pub(crate) const DEFAULT_DRAG_DURATION: Duration = Duration::from_millis(150);
 const CURSOR_TOLERANCE: i32 = 3;
 const STOP_SLICE: Duration = Duration::from_millis(20);
 const POINTER_WINDOW_WAIT: Duration = Duration::from_millis(500);
+const NO_KEY_ACK: &str =
+    "The app does not acknowledge input, so a focus change inside it may be noticed late.";
 
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
 const KEY_PRESS: u8 = xproto::KEY_PRESS_EVENT;
 const KEY_RELEASE: u8 = xproto::KEY_RELEASE_EVENT;
 const BUTTON_PRESS: u8 = xproto::BUTTON_PRESS_EVENT;
@@ -59,6 +63,7 @@ pub struct X11Takeover {
     previous_pointer: Option<Point>,
     last_pointer: Option<Point>,
     password_scan: Option<FocusScan>,
+    keyboard: keymap::InputFence,
     text: Option<keymap::Prepared>,
     notes: Vec<String>,
     gesture: Held,
@@ -141,6 +146,7 @@ pub fn begin(
         previous_pointer,
         last_pointer: None,
         password_scan: None,
+        keyboard: keymap::InputFence::default(),
         text: None,
         notes: Vec::new(),
     };
@@ -269,7 +275,45 @@ impl X11Takeover {
         }
     }
 
+    /// Check a recipient of modifiers held during pointer input, only after
+    /// the app has handled the keys sent before them.
+    fn ready_keys(&mut self) -> Result<(), TakeoverError> {
+        self.await_keyboard()?;
+        if let Some(window) = self.ready_window(true)? {
+            self.keyboard.note(window);
+        }
+        Ok(())
+    }
+
+    fn await_keyboard(&mut self) -> Result<(), TakeoverError> {
+        use keymap::FenceOutcome::*;
+        match self.keyboard.wait(&self.server, Some(&self.feed)).map_err(TakeoverError::failed)? {
+            Idle => return Ok(()),
+            Acknowledged => {}
+            NotAdvertised => {
+                self.keyboard.skip_unadvertised();
+                if !self.notes.iter().any(|warning| warning == NO_KEY_ACK) {
+                    self.notes.push(NO_KEY_ACK.into());
+                }
+            }
+        }
+        if let Some(cache) = &mut self.password_scan {
+            if cache.root.as_ref().is_some_and(|root| {
+                !matches!(self.bus.collection_has_password(root), Ok(false))
+            }) {
+                // The previous input can reveal or transform an editor even
+                // when its toolkit omits the AT-SPI structural notification.
+                cache.scan = PasswordCache::default();
+            }
+        }
+        Ok(())
+    }
+
     fn ready(&mut self, keyboard: bool) -> Result<(), TakeoverError> {
+        self.ready_window(keyboard).map(|_| ())
+    }
+
+    fn ready_window(&mut self, keyboard: bool) -> Result<Option<Window>, TakeoverError> {
         if guard::interrupted(&self.feed) {
             return Err(TakeoverError::new(
                 Kind::Stopped,
@@ -322,9 +366,10 @@ impl X11Takeover {
                     ));
                 }
                 self.check_password(window, app.pid)?;
+                return Ok(Some(window));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn move_pointer(&mut self, point: Point) -> Result<(), TakeoverError> {
@@ -333,6 +378,12 @@ impl X11Takeover {
         })?;
         self.last_pointer = Some(point);
         Ok(())
+    }
+
+    fn checked_keyboard_window(&mut self) -> Result<Window, TakeoverError> {
+        self.ready_window(true)?.ok_or_else(|| TakeoverError::new(
+            Kind::FocusLost, "no X11 window owns keyboard focus; nothing was sent",
+        ))
     }
 
     fn type_stroke(&self, stroke: KeyStroke, map: &KeyMap) -> Result<(), TakeoverError> {
@@ -571,7 +622,21 @@ impl Held {
         if let Some(id) = armed {
             crate::release_guard::forget(id);
         }
+        if kind == BUTTON_RELEASE {
+            self.wait_released(code);
+        }
         Ok(())
+    }
+
+    /// A window manager freezes the pointer while it raises a clicked window.
+    /// Motion sent before the server handles the queued release turns that
+    /// click into a drag, so wait for the button state to change.
+    fn wait_released(&self, button: u8) {
+        let Some(mask) = 1u16.checked_shl(7 + u32::from(button)).filter(|_| button <= 3) else { return };
+        let deadline = Instant::now() + RELEASE_WAIT;
+        while self.server.buttons().is_some_and(|held| held & mask != 0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn release(&mut self, kind: u8, code: u8) -> Result<(), TakeoverError> {
@@ -674,8 +739,10 @@ impl InputSession for X11Takeover {
             }
             // Moving first can open a popup, so check the actual landing spot
             // again immediately before pressing the button.
-            self.ready(index == 0 && !keys.is_empty())?;
-            if index == 0 && !keys.is_empty() {
+            if index > 0 || keys.is_empty() {
+                self.ready(false)?;
+            } else {
+                self.ready_keys()?;
                 check_pointer_target(&self.server, self.target.as_ref(), point)?;
                 held.down_keys(&keys)?;
             }
@@ -706,8 +773,9 @@ impl InputSession for X11Takeover {
             .iter()
             .map(|&point| self.root_point(point))
             .collect::<Result<Vec<_>, _>>()?;
-        let duration = if opts.duration.is_zero() {
-            Duration::from_millis(250)
+        let default_timing = opts.duration.is_zero();
+        let duration = if default_timing {
+            DEFAULT_DRAG_DURATION
         } else {
             opts.duration
         };
@@ -720,8 +788,10 @@ impl InputSession for X11Takeover {
             self.wait_for_pointer_window(point, deadline, stop)?;
         }
         self.move_pointer(points[0])?;
-        self.ready(!keys.is_empty())?;
-        if !keys.is_empty() {
+        if keys.is_empty() {
+            self.ready(false)?;
+        } else {
+            self.ready_keys()?;
             check_pointer_target(&self.server, self.target.as_ref(), points[0])?;
         }
         let server = Arc::clone(&self.server);
@@ -730,12 +800,27 @@ impl InputSession for X11Takeover {
         held.down_keys(&keys)?;
         held.down_pointer(self.target.as_ref(), points[0], button_code(opts.button))?;
         let started = Instant::now();
+        let mut previous = Duration::ZERO;
+        // Do not bunch up default motion after a scheduling pause: Xdnd
+        // recipients need to process movement while the button is held.
+        // Explicit durations still use the original absolute deadlines.
         for (point, time) in samples {
-            wait_stop(time.saturating_sub(started.elapsed()), stop)?;
+            let elapsed = if default_timing {
+                previous
+            } else {
+                started.elapsed()
+            };
+            wait_stop(time.saturating_sub(elapsed), stop)?;
             self.ready(false)?;
             self.move_pointer(point)?;
+            previous = time;
         }
-        wait_stop(duration.saturating_sub(started.elapsed()), stop)?;
+        let elapsed = if default_timing {
+            previous
+        } else {
+            started.elapsed()
+        };
+        wait_stop(duration.saturating_sub(elapsed), stop)?;
         held.release_all()
     }
 
@@ -766,8 +851,10 @@ impl InputSession for X11Takeover {
         self.ready(!keys.is_empty())?;
         self.wait_for_pointer_window(point, Instant::now() + POINTER_WINDOW_WAIT, stop)?;
         self.move_pointer(point)?;
-        self.ready(!keys.is_empty())?;
-        if !keys.is_empty() {
+        if keys.is_empty() {
+            self.ready(false)?;
+        } else {
+            self.ready_keys()?;
             check_pointer_target(&self.server, self.target.as_ref(), point)?;
         }
         let server = Arc::clone(&self.server);
@@ -790,13 +877,15 @@ impl InputSession for X11Takeover {
         hold: Duration,
         stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
-        self.ready(true)?;
+        self.await_keyboard()?;
+        let target = self.checked_keyboard_window()?;
         let map = self.server.keymap().map_err(TakeoverError::failed)?;
         let keys = held_keys(&map, combo.modifiers, &[combo.key])?;
         wait_stop(Duration::ZERO, stop)?;
+        self.keyboard.note(target);
         let mut held = Held::new(&self.server, &self.feed);
         held.down_keys(&keys)?;
-        wait_stop(if hold.is_zero() { KEY_HOLD } else { hold }, stop)?;
+        wait_stop(hold, stop)?;
         held.release_all()
     }
 
@@ -806,14 +895,26 @@ impl InputSession for X11Takeover {
         hold: Duration,
         stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError> {
-        self.ready(true)?;
+        self.await_keyboard()?;
+        let target = self.checked_keyboard_window()?;
         let map = self.server.keymap().map_err(TakeoverError::failed)?;
         let keys = key_bundle(&map, combos)?;
         wait_stop(Duration::ZERO, stop)?;
+        self.keyboard.note(target);
         let mut held = Held::new(&self.server, &self.feed);
         held.down_keys(&keys)?;
-        wait_stop(hold.max(KEY_HOLD), stop)?;
+        wait_stop(hold, stop)?;
         held.release_all()
+    }
+
+    fn key_transaction(&mut self, combo: &KeyCombo, hold: Duration, run: &mut KeyTransaction<'_>) -> Result<(), TakeoverError> {
+        self.await_keyboard()?;
+        run(&mut |stop| self.key(combo, hold, stop))
+    }
+
+    fn hold_keys_transaction(&mut self, combos: &[KeyCombo], hold: Duration, run: &mut KeyTransaction<'_>) -> Result<(), TakeoverError> {
+        self.await_keyboard()?;
+        run(&mut |stop| self.hold_keys(combos, hold, stop))
     }
 
     fn gesture_check(&mut self) -> Result<(), TakeoverError> {
@@ -852,6 +953,7 @@ impl InputSession for X11Takeover {
     fn gesture_key(&mut self, key: GestureKey, down: bool) -> Result<(), TakeoverError> {
         if down {
             self.gesture_check()?;
+            self.ready_keys()?;
             let (modifiers, keycode) = key.parts();
             let codes = pointer_keys(&self.server, modifiers, keycode.as_slice())?;
             let target = self.target.as_ref().map(|target| target.window);
@@ -900,6 +1002,7 @@ impl InputSession for X11Takeover {
         if !text.is_empty() {
             // An explicit secure recipient is focused after keymap preflight.
             // Each actual stroke below still checks that exact recipient.
+            self.await_keyboard()?;
             self.ready(!crate::policy::has_secure_recipient::<AtspiRef>())?;
             self.text = Some(keymap::Prepared::new(&self.server, text, true)?);
         }
@@ -923,13 +1026,21 @@ impl InputSession for X11Takeover {
         let feed = self.feed.clone();
         plan.run(&server, &feed, |batch| {
             run(&mut |text| {
+                self.await_keyboard()?;
+                let mut recipient = None;
                 batch.type_piece(&server, &feed, text, |stroke, map| {
-                    self.ready(true)?;
+                    let target = self.checked_keyboard_window()?;
+                    if recipient.replace(target).is_some_and(|prior| prior != target) {
+                        return Err(TakeoverError::new(Kind::FocusLost, "the X11 keyboard recipient changed before the remaining text was sent"));
+                    }
                     match stroke {
                         keymap::Stroke::PrepareMap => Ok(()),
-                        keymap::Stroke::Key(key, None) => self.type_stroke(key, map),
-                        keymap::Stroke::Key(key, Some((target, symbol))) => {
-                            keymap::tap_mapped(&server, &feed, key.keycode, target, symbol)
+                        keymap::Stroke::Key(key, mapping) => {
+                            self.keyboard.note(target);
+                            match mapping {
+                                Some((window, symbol)) => keymap::tap_mapped(&server, &feed, key.keycode, window, symbol),
+                                None => self.type_stroke(key, map),
+                            }
                         }
                     }
                 })

@@ -200,7 +200,12 @@ fn generic_capture(display: &DisplayInfo, region: Option<Rect>) -> BackendResult
                 return Err(BackendError::failed(format!("the Wayland portal did not share the named display {:?} at its current position; select that display and try again", display.id)));
             };
             let socket = remote.screencast_socket().map_err(|e| BackendError::failed(e.message))?;
-            pipewire::capture(socket, *node).map_err(BackendError::failed)?
+            let pixels = pipewire::capture(socket, *node).map_err(BackendError::failed)?;
+            remote.check_live().map_err(|e| BackendError::failed(e.message))?;
+            if !remote.finish() {
+                return Err(BackendError::failed("the Wayland portal did not acknowledge closing the capture session"));
+            }
+            pixels
         }
     };
     verify_display(outputs::displays().map_err(BackendError::failed)?, display)?;

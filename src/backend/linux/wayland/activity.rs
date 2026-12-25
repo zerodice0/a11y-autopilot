@@ -196,8 +196,15 @@ impl Activity {
             let point = watch.position();
             watch.observe(point);
         }
-        (watch.intervened || watch.control && watch.idle.is_none())
-            .then_some(Interruption::UserIntervened)
+        if watch.control && watch.idle.is_none() {
+            Some(Interruption::UserIntervened)
+        } else if watch.intervened {
+            // Both guards read the same latch. It must have the same meaning
+            // regardless of which one first observes the input.
+            Some(if watch.control { Interruption::UserAbort } else { Interruption::UserIntervened })
+        } else {
+            None
+        }
     }
 }
 
@@ -209,12 +216,7 @@ impl InputGuard for ControlGuard {
     }
 
     fn poll(&mut self) -> Option<Interruption> {
-        let intervention = self.0.interruption();
-        if self.can_watch_held() {
-            intervention.map(|_| Interruption::UserAbort)
-        } else {
-            None
-        }
+        self.0.interruption().filter(|&event| event == Interruption::UserAbort)
     }
 
     fn warnings(&self) -> Vec<String> {

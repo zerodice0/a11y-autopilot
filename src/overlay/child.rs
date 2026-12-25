@@ -37,7 +37,10 @@ pub(crate) trait Surfaces {
     }
     fn clear(&mut self, id: u32) -> Result<(), String>;
     fn sync(&mut self) -> Result<(), String>;
-    fn sync_hidden(&mut self) -> Result<(), String> {
+    fn sync_cleared(&mut self) -> Result<(), String> {
+        self.sync()
+    }
+    fn sync_hidden(&mut self, _area: Option<Rect>) -> Result<(), String> {
         self.sync()
     }
     fn reduced_motion(&self) -> bool;
@@ -76,7 +79,7 @@ struct DragPath {
 }
 
 impl DragPath {
-    fn new(points: Vec<Point>, requested: Duration) -> Self {
+    fn new(points: Vec<Point>, duration: Duration) -> Self {
         // X11 and macOS pace by distance; Wayland gives each segment equal time.
         let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
         let mut distances = Vec::with_capacity(points.len());
@@ -86,15 +89,6 @@ impl DragPath {
             length += if wayland { 1.0 } else { (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1) };
             distances.push(length);
         }
-        let duration = if !requested.is_zero() {
-            requested
-        } else if cfg!(target_os = "macos") {
-            Duration::from_secs_f64((length / 900.0).clamp(0.10, 1.0))
-        } else if wayland {
-            Duration::from_millis(300)
-        } else {
-            Duration::from_millis(250)
-        };
         Self { points, distances, duration }
     }
 
@@ -139,7 +133,7 @@ impl Desktop {
     fn event(&mut self, event: Event) -> Result<(), String> {
         let now = Instant::now();
         match event {
-            Event::Tiles(cleared, tiles, deadline) => {
+            Event::Tiles(cleared, tiles, deadline, confirm_clear) => {
                 let check = || {
                     if deadline.is_some_and(|limit| super::monotonic_nanos() >= limit) {
                         Err("the annotation drawing deadline expired".to_string())
@@ -148,6 +142,7 @@ impl Desktop {
                     }
                 };
                 check()?;
+                let confirm_clear = confirm_clear && !cleared.is_empty();
                 for id in cleared {
                     check()?;
                     self.tiles.remove(&id);
@@ -158,16 +153,20 @@ impl Desktop {
                         check()?;
                         self.platform.tile(*id, tile.rect, &tile.pixels)?;
                     }
-                    self.platform.sync()?;
+                    if confirm_clear {
+                        self.platform.sync_cleared()?;
+                    } else {
+                        self.platform.sync()?;
+                    }
                 }
                 self.tiles.extend(tiles);
                 if let Some(cursor) = &mut self.cursor {
                     cursor.painted = false;
                 }
             }
-            Event::Hidden(hide) if self.hidden != hide => {
-                self.hidden = hide;
-                if hide {
+            Event::Hidden(true, area) => {
+                if !self.hidden {
+                    self.hidden = true;
                     for &id in self.tiles.keys() {
                         self.platform.clear(id)?;
                     }
@@ -175,15 +174,17 @@ impl Desktop {
                     if let Some(cursor) = &mut self.cursor {
                         cursor.painted = false;
                     }
-                    self.platform.sync_hidden()?;
-                } else {
-                    for (&id, tile) in &self.tiles {
-                        self.platform.tile(id, tile.rect, &tile.pixels)?;
-                    }
-                    self.platform.sync()?;
                 }
+                self.platform.sync_hidden(area)?;
             }
-            Event::Hidden(_) => (),
+            Event::Hidden(false, _) if self.hidden => {
+                self.hidden = false;
+                for (&id, tile) in &self.tiles {
+                    self.platform.tile(id, tile.rect, &tile.pixels)?;
+                }
+                self.platform.sync()?;
+            }
+            Event::Hidden(false, _) => (),
             Event::Cursor(to, count, hold) if !self.cursor_failed => {
                 let previous = self.cursor.take();
                 let from = previous.as_ref().map_or(self.last_point.unwrap_or(to), |c| c.point(now, self.reduced));
@@ -276,8 +277,8 @@ impl Desktop {
 }
 
 enum Event {
-    Tiles(Vec<u32>, Vec<(u32, Tile)>, Option<u64>),
-    Hidden(bool),
+    Tiles(Vec<u32>, Vec<(u32, Tile)>, Option<u64>, bool),
+    Hidden(bool, Option<Rect>),
     Cursor(Point, u32, Option<Duration>),
     ReleaseCursor(Point),
     Drag(Vec<Point>, Duration),
@@ -322,13 +323,22 @@ fn read(input: &mut impl BufRead, line: &mut String) -> Result<Option<Event>, St
                 input.read_exact(&mut rgba).map_err(|e| e.to_string())?;
                 tiles.push((id(&v[0])?, Tile { rect, pixels: Pixels { width: width as u32, height: height as u32, rgba } }));
             }
-            Event::Tiles(cleared, tiles, data.get(3).and_then(Value::as_u64))
+            Event::Tiles(cleared, tiles, data.get(3).and_then(Value::as_u64), data.get(4).and_then(Value::as_bool).unwrap_or(false))
         }
-        Some("hidden") => Event::Hidden(boolean(1)?),
+        Some("hidden") => {
+            let area = data.get(2).filter(|v| !v.is_null()).map(|v| {
+                let [x, y, w, h] = serde_json::from_value::<[f64; 4]>(v.clone()).map_err(|e| e.to_string())?;
+                Ok::<_, String>(Rect::new(x, y, w, h))
+            }).transpose()?;
+            Event::Hidden(boolean(1)?, area)
+        }
         Some("cursor") => Event::Cursor((num(1)?, num(2)?), uint(3)?, value(4)?.as_u64().map(Duration::from_millis)),
         Some("release_cursor") => Event::ReleaseCursor((num(1)?, num(2)?)),
         Some("drag") => {
             let duration = Duration::from_millis(u64::from(uint(1)?));
+            if duration.is_zero() {
+                return Err("invalid cursor drag duration".into());
+            }
             let path = value(2)?
                 .as_array()
                 .ok_or("invalid cursor path")?
@@ -500,7 +510,7 @@ mod tests {
             last_point: None,
         };
         let tile = Tile { rect: Rect::new(0.0, 0.0, 1.0, 1.0), pixels: Pixels::new(1, 1, vec![255; 4]).unwrap() };
-        let error = desktop.event(Event::Tiles(vec![1], vec![(2, tile)], Some(0))).unwrap_err();
+        let error = desktop.event(Event::Tiles(vec![1], vec![(2, tile)], Some(0), false)).unwrap_err();
         assert!(error.contains("deadline expired"));
         assert!(desktop.tiles.is_empty());
     }

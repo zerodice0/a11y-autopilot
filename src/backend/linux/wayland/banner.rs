@@ -158,11 +158,12 @@ fn prepare() -> Result<(Connection, EventQueue<Desktop>, Desktop), String> {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
-    let mut desktop = Desktop {
-        text: Some(prepare_font()?),
-        ..Desktop::default()
-    };
+    let mut desktop = Desktop::default();
     wire::roundtrip(&conn, &mut queue, &mut desktop)?;
+    if desktop.shell.is_none() {
+        return Err("this Wayland compositor has no wlr-layer-shell overlay for the takeover banner".into());
+    }
+    desktop.text = Some(prepare_font()?);
     Ok((conn, queue, desktop))
 }
 

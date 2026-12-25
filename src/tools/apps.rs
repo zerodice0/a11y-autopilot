@@ -121,6 +121,7 @@ pub(super) fn open<B: Backend>(
         OpenRequest::Item { with, .. } => with.as_ref(),
     };
     let _lock = input_lock(engine, cancel)?;
+    let watch = (wait != 0).then(|| engine.backend().watch_windows()).flatten();
     let before_filter = WindowFilter {
         #[cfg(target_os = "macos")]
         app: app.map(|app| app.id.clone()),
@@ -151,7 +152,7 @@ pub(super) fn open<B: Backend>(
             .or(before_filter.app),
         ..WindowFilter::default()
     };
-    let windows = poll(Duration::from_millis(wait), cancel, |expired| {
+    let windows = poll(Duration::from_millis(wait), watch, cancel, |expired| {
         let windows = engine.find_windows(&after_filter)?;
         let same_app = |a: &AppInfo| -> bool {
             if let Some(actual) = &opened {

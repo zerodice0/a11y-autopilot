@@ -90,13 +90,8 @@ struct Retained {
 impl Prepared {
     pub fn new(server: &Xserver, text: &str, use_layout: bool) -> Result<Self, TakeoverError> {
         let map = checked_map(server).map_err(TakeoverError::failed)?;
-        let mut plan = Self {
-            map,
-            use_layout,
-            retained: None,
-        };
-        let layout = use_layout.then_some(&plan.map);
-        let needs_mapping = |sym| layout.is_none_or(|map| map.lookup(sym).is_none());
+        let needs_mapping = |sym| !use_layout || map.lookup(sym).is_none();
+        let mut retained = None;
         if text.chars().map(symbol).any(needs_mapping) {
             let target = keyboard_target(server)?;
             if !Protocols::read(server, target)
@@ -114,13 +109,13 @@ impl Prepared {
                         symbols.len()
                     )));
                 }
-                plan.retained = Some(Retained {
+                retained = Some(Retained {
                     target,
                     symbols: symbols.into_iter().collect(),
                 });
             }
         }
-        Ok(plan)
+        Ok(Self { map, use_layout, retained })
     }
 
     pub fn run(
@@ -505,7 +500,7 @@ fn hold_mapping(request: Request) -> Result<(), String> {
     {
         return Err("invalid X11 keyboard mapping request".into());
     }
-    let mut client = Client::new(&server, request.target, request.marker)?;
+    let mut client = Client::new(&server, request.target, Some(request.marker))?;
     if !request.retain && !client.protocols.supports_ping {
         return Err(
             "the new X11 recipient does not support _NET_WM_PING; nothing was sent to it".into(),
@@ -730,17 +725,94 @@ impl<'a> Mapping<'a> {
 struct Client<'a> {
     server: &'a Xserver,
     target: Window,
-    marker: Window,
+    marker: Option<Window>,
     protocols: Protocols,
     nonce: u32,
     marker_gone: bool,
     target_gone: bool,
 }
 
+/// Await the target application's X event queue, not merely the X server's
+/// acknowledgment of its input requests. Start only if more keys will be sent.
+#[derive(Default)]
+pub(super) struct InputFence {
+    target: Option<Window>,
+    receiver: Option<Xserver>,
+}
+
+pub(super) const PING_NOT_ADVERTISED: &str =
+    "the previous X11 input recipient does not support _NET_WM_PING; remaining input was not sent";
+
+pub(super) enum FenceOutcome {
+    Idle,
+    Acknowledged,
+    NotAdvertised,
+}
+
+impl InputFence {
+    pub(super) fn note(&mut self, window: Window) {
+        self.target = Some(window);
+    }
+
+    pub(super) fn skip_unadvertised(&mut self) {
+        self.target = None;
+    }
+
+    pub(super) fn wait(
+        &mut self, sender: &Xserver, feed: Option<&guard::Feed>,
+    ) -> Result<FenceOutcome, String> {
+        let Some(target) = self.target else { return Ok(FenceOutcome::Idle); };
+        let outcome = self.acknowledge(target, sender, feed);
+        // A dialog closed by its own Return or Escape has consumed that key.
+        // The caller checks the new recipient and its password state again.
+        if outcome.is_err() && window_gone(sender, target) {
+            self.target = None;
+            return Ok(FenceOutcome::Acknowledged);
+        }
+        outcome
+    }
+
+    fn acknowledge(
+        &mut self, target: Window, sender: &Xserver, feed: Option<&guard::Feed>,
+    ) -> Result<FenceOutcome, String> {
+        if self.receiver.is_none() {
+            self.receiver = Some(Xserver::connect()?);
+        }
+        let mut client = Client::new(self.receiver.as_ref().expect("X11 ping receiver"), target, None)?;
+        if !client.protocols.supports_ping {
+            return if client.protocols.unadvertised_ping_verified {
+                Ok(FenceOutcome::NotAdvertised)
+            } else {
+                Err(PING_NOT_ADVERTISED.into())
+            };
+        }
+        // The watcher consumes all events on the XTEST connection. Subscribe
+        // for the reply on a separate connection, but send on the XTEST one.
+        let mut submit = |sender: &Xserver| client.request_ping(sender);
+        let sent = match feed {
+            Some(feed) => guard::with_sender(sender, feed, submit),
+            None => submit(sender),
+        };
+        sent.map_err(|err| format!("cannot confirm the preceding X11 keyboard input: {err}; remaining input was not sent"))?;
+        if !client.wait_client(Some(ACK_WAIT), true)? {
+            return Err("the X11 app did not acknowledge preceding keyboard input; remaining input was not sent".into());
+        }
+        self.target = None;
+        Ok(FenceOutcome::Acknowledged)
+    }
+}
+
+fn window_gone(server: &Xserver, window: Window) -> bool {
+    server.conn.get_window_attributes(window).is_ok_and(|request| {
+        matches!(request.reply(), Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Window)
+    })
+}
+
 struct Protocols {
     atom: Atom,
     ping: Atom,
     supports_ping: bool,
+    unadvertised_ping_verified: bool,
 }
 
 pub(super) fn supports_ping(server: &Xserver, window: Window) -> Result<bool, String> {
@@ -764,16 +836,22 @@ impl Protocols {
         let supports_ping = methods
             .value32()
             .is_some_and(|mut methods| methods.any(|method| method == ping));
+        // An incomplete or malformed property does not prove that PING was
+        // unadvertised and must not enable unsynchronized takeover.
+        let unadvertised_ping_verified = methods.type_ == u32::from(AtomEnum::NONE)
+            || (methods.type_ == u32::from(AtomEnum::ATOM)
+                && methods.format == 32 && methods.bytes_after == 0);
         Ok(Self {
             atom: protocols,
             ping,
             supports_ping,
+            unadvertised_ping_verified,
         })
     }
 }
 
 impl<'a> Client<'a> {
-    fn new(server: &'a Xserver, target: Window, marker: Window) -> Result<Self, String> {
+    fn new(server: &'a Xserver, target: Window, marker: Option<Window>) -> Result<Self, String> {
         let protocols = Protocols::read(server, target)?;
         checked(
             server.conn.change_window_attributes(
@@ -783,7 +861,7 @@ impl<'a> Client<'a> {
             ),
             "watching X11 text acknowledgements",
         )?;
-        for window in [target, marker] {
+        for window in std::iter::once(target).chain(marker) {
             checked(
                 server.conn.change_window_attributes(
                     window,
@@ -822,12 +900,12 @@ impl<'a> Client<'a> {
 
     fn watch_marker(&mut self, event: &Event) {
         if let Event::DestroyNotify(ev) = event {
-            self.marker_gone |= ev.window == self.marker;
+            self.marker_gone |= Some(ev.window) == self.marker;
             self.target_gone |= ev.window == self.target;
         }
     }
 
-    fn ping(&mut self, timeout: Option<Duration>) -> Result<bool, String> {
+    fn request_ping(&mut self, sender: &Xserver) -> Result<(), ReplyError> {
         self.nonce = self.nonce.wrapping_add(1).max(1);
         let message = ClientMessageEvent::new(
             32,
@@ -835,13 +913,11 @@ impl<'a> Client<'a> {
             self.protocols.atom,
             [self.protocols.ping, self.nonce, self.target, 0, 0],
         );
-        let request = x(
-            self.server
-                .conn
-                .send_event(false, self.target, EventMask::NO_EVENT, message),
-            "checking that the X11 app drained its key queue",
-        )?;
-        match request.check() {
+        sender.conn.send_event(false, self.target, EventMask::NO_EVENT, message)?.check()
+    }
+
+    fn ping(&mut self, timeout: Option<Duration>) -> Result<bool, String> {
+        match self.request_ping(self.server) {
             Ok(()) => self.wait_client(timeout, true),
             Err(ReplyError::X11Error(e))
                 if e.error_kind == ErrorKind::Window && self.marker_gone =>

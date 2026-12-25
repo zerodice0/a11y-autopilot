@@ -314,11 +314,15 @@ impl<B: Backend> State<B> {
         }
     }
 
+    fn end_control(&mut self, reason: &'static str) {
+        self.control_cleanup = self.end_gesture(reason);
+        self.control = None;
+        self.control_status.lock().unwrap().take();
+    }
+
     fn tick(&mut self) {
         if let Some(reason) = self.control.as_mut().and_then(Control::ended) {
-            self.control_cleanup = self.end_gesture(reason);
-            self.control = None;
-            self.control_status.lock().unwrap().take();
+            self.end_control(reason);
         }
         let reason = self.gesture.as_mut().and_then(|gesture| {
             if gesture.last_call.is_cancelled() { Some("cancelled") }
@@ -326,7 +330,11 @@ impl<B: Backend> State<B> {
             else { gesture.active.check().err().map(|err| err.code) }
         });
         if let Some(reason) = reason {
-            self.end_gesture(reason);
+            if reason == "user_abort" && self.control.is_some() {
+                self.end_control(reason);
+            } else {
+                self.end_gesture(reason);
+            }
         }
     }
 
@@ -382,7 +390,12 @@ impl<B: Backend> State<B> {
                         Ok(GestureReply { id, active: true, screenshots, warnings })
                     }
                     Err(error) => {
-                        let warnings = self.end_gesture(error.code);
+                        let warnings = if error.code == "user_abort" && self.control.is_some() {
+                            self.end_control(error.code);
+                            self.control_cleanup.clone()
+                        } else {
+                            self.end_gesture(error.code)
+                        };
                         Err(error.with_warnings(warnings))
                     }
                 }

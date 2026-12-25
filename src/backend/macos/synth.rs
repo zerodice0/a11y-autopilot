@@ -160,7 +160,21 @@ const KEY_HOLD: Duration = Duration::from_millis(10);
 const TYPE_PACE: Duration = Duration::from_millis(5);
 const UNICODE_PACE: Duration = Duration::from_millis(1);
 const DRAG_TICK: Duration = Duration::from_millis(16);
+const DRAG_DROP_SETTLE: Duration = Duration::from_millis(50);
 const STOP_TICK: Duration = Duration::from_millis(20);
+
+pub(crate) fn default_drag_duration(path: &[(f64, f64)], hid: bool) -> Duration {
+    let length: f64 = path.windows(2)
+        .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
+        .sum();
+    drag_duration_for_length(length, hid)
+}
+
+fn drag_duration_for_length(length: f64, hid: bool) -> Duration {
+    // Give a native drag's source and destination time even on short paths.
+    let minimum = if hid { 0.30 } else { 0.10 };
+    Duration::from_secs_f64((length / 900.0).clamp(minimum, 1.0))
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Route {
@@ -614,7 +628,10 @@ pub(super) fn check_stop(stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> 
 }
 
 fn pace(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
-    let until = Instant::now() + duration;
+    pace_until(Instant::now() + duration, stop)
+}
+
+fn pace_until(until: Instant, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
     loop {
         check_stop(stop)?;
         let left = until.saturating_duration_since(Instant::now());
@@ -637,21 +654,31 @@ fn wait_for_pointer(at: CgPoint, stop: &mut StopCheck<'_>) -> Result<(), Takeove
         if Instant::now() >= deadline {
             return Err(TakeoverError::new(
                 TakeoverErrorKind::FocusLost,
-                "the pointer did not reach the click point; no button was pressed",
+                "the pointer did not reach the requested point",
             ));
         }
         thread::sleep(Duration::from_millis(1));
     }
 }
 
-fn wait_for_release(timestamp: u64, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
-    let deadline = Instant::now() + POINTER_SETTLE;
+/// Session tap receipts confirm dispatch, not that the target handled the event.
+fn wait_for_session(
+    timestamp: u64,
+    limit: Duration,
+    saw: fn(u64) -> bool,
+    stop: &mut StopCheck<'_>,
+) -> Result<(), TakeoverError> {
+    let deadline = Instant::now() + limit;
     loop {
         check_stop(stop)?;
-        if super::input::saw_release(timestamp) || Instant::now() >= deadline {
+        if saw(timestamp) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(1));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(left.min(Duration::from_millis(1)));
     }
 }
 
@@ -803,6 +830,21 @@ impl Synth {
         Ok(())
     }
 
+    fn position_pointer(
+        &self,
+        route: Route,
+        at: CgPoint,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.move_to(route, at)?;
+        match route {
+            Route::Hid => wait_for_pointer(at, stop),
+            // A PID-directed move does not move the global pointer. Quartz
+            // cannot confirm the local move with the global position.
+            Route::Window(_) => pace(POINTER_SETTLE, stop),
+        }
+    }
+
     fn button_press(
         &self,
         route: Route,
@@ -890,22 +932,16 @@ impl Synth {
         check_stop(stop)?;
         let _keys = self.hold_keys(route, &opts.keys, opts.modifiers, stop, before)?;
         before(Some(at))?;
-        self.move_to(route, at)?;
+        self.position_pointer(route, at, stop)?;
         // The guard checks the top window again just before the press.
-        let fast = confirmed_window
+        let watched_left_click = confirmed_window
             && matches!(route, Route::Hid)
             && opts.button == Button::Left
-            && opts.count == 1
-            && opts.hold.is_zero()
             && opts.keys.is_empty()
             && opts.modifiers.is_empty()
             && !opts.opens_menu
-            && super::input::watches_release();
-        if fast {
-            wait_for_pointer(at, stop)?;
-        } else {
-            pace(POINTER_SETTLE, stop)?;
-        }
+            && super::input::watches_synthetic();
+        let fast = watched_left_click && opts.count == 1 && opts.hold.is_zero();
         for state in counts {
             let mouse = Mouse {
                 button: opts.button,
@@ -916,18 +952,22 @@ impl Synth {
             let held = self.button_press(route, at, mouse, self.source.0, before)?;
             if fast {
                 pace(QUICK_CLICK_HOLD, stop)?;
-                return wait_for_release(held.finish(), stop);
+                return wait_for_session(
+                    held.finish(),
+                    POINTER_SETTLE,
+                    super::input::saw_release,
+                    stop,
+                );
             }
             pace(opts.hold.max(CLICK_HOLD), stop)?;
-            drop(held);
-            pace(
-                if state == opts.count {
-                    POINTER_SETTLE
-                } else {
-                    CLICK_GAP
-                },
-                stop,
-            )?;
+            if state < opts.count && watched_left_click {
+                // Keep the old gap if the Quartz tap misses the first release.
+                wait_for_session(held.finish(), CLICK_GAP, super::input::saw_release, stop)?;
+            } else {
+                drop(held);
+                let delay = if state == opts.count { POINTER_SETTLE } else { CLICK_GAP };
+                pace(delay, stop)?;
+            }
         }
         Ok(())
     }
@@ -952,8 +992,9 @@ impl Synth {
             .windows(2)
             .map(|p| distance(point(&p[0]), point(&p[1])))
             .sum();
+        let default_hid = opts.duration.is_zero() && matches!(route, Route::Hid);
         let duration = if opts.duration.is_zero() {
-            Duration::from_secs_f64((length / 900.0).clamp(0.10, 1.0))
+            drag_duration_for_length(length, default_hid)
         } else {
             opts.duration
         };
@@ -973,10 +1014,11 @@ impl Synth {
         check_stop(stop)?;
         let _keys = self.hold_keys(route, &opts.keys, opts.modifiers, stop, before)?;
         before(Some(first))?;
-        self.move_to(route, first)?;
-        pace(POINTER_SETTLE, stop)?;
+        self.position_pointer(route, first, stop)?;
         let mut held = self.button_press(route, first, mouse, route_source, before)?;
         pace(CLICK_HOLD, stop)?;
+        let mut last_post = default_hid.then(Instant::now);
+        let mut check_lead = Duration::ZERO;
         let mut from = first;
         let mut last = first;
         let mut primed = false;
@@ -990,8 +1032,29 @@ impl Synth {
                 .ceil()
                 .max(1.0) as u32;
             let interval = segment / steps;
-            let mut move_button = |at: CgPoint| -> Result<(), TakeoverError> {
+            let mut move_button = |at: CgPoint, gap: Option<Duration>, stop: &mut StopCheck<'_>| {
+                let deadline = last_post.zip(gap).map(|(post, gap)| post + gap);
+                if let Some(gap) = gap {
+                    if let Some(deadline) = deadline {
+                        // Let the checks and guarded-release bookkeeping count
+                        // toward this event's minimum gap, never toward later gaps.
+                        pace_until(deadline - check_lead.min(gap), stop)?;
+                    } else {
+                        pace(gap, stop)?;
+                    }
+                }
+                let checked = default_hid.then(Instant::now);
                 before(Some(at))?;
+                if let Some(checked) = checked {
+                    // Budget conservatively. If the check finishes early,
+                    // recheck after the remaining wait, next to the actual post.
+                    check_lead = checked.elapsed() / 2;
+                    if let Some(deadline) = deadline.filter(|&time| time > Instant::now()) {
+                        pace_until(deadline, stop)?;
+                        before(Some(at))?;
+                    }
+                    check_stop(stop)?;
+                }
                 let event = self.mouse(mouse.kinds().3, at, mouse, route_source)?;
                 event.field(FIELD_DELTA_X, (at.x - last.x).round() as i64);
                 event.field(FIELD_DELTA_Y, (at.y - last.y).round() as i64);
@@ -999,6 +1062,9 @@ impl Synth {
                     event.field(FIELD_SUBTYPE, 3);
                 }
                 event.post(route, Some(at));
+                if let Some(post) = &mut last_post {
+                    *post = Instant::now();
+                }
                 held.at = Some(at);
                 if let Some(id) = held.registration {
                     super::release_guard::move_release(id, at).map_err(|e| {
@@ -1008,21 +1074,28 @@ impl Synth {
                     })?;
                 }
                 last = at;
-                Ok(())
+                Ok::<(), TakeoverError>(())
             };
             if !primed && span / f64::from(steps) > 2.0 {
                 let scale = 2.0 / span;
-                move_button(CgPoint {
-                    x: from.x + scale * (to.x - from.x),
-                    y: from.y + scale * (to.y - from.y),
-                })?;
+                move_button(
+                    CgPoint {
+                        x: from.x + scale * (to.x - from.x),
+                        y: from.y + scale * (to.y - from.y),
+                    },
+                    None,
+                    stop,
+                )?;
             }
             primed = true;
             for step in 1..=steps {
-                pace(interval, stop)?;
-                move_button(interpolate(from, to, step, steps))?;
+                move_button(interpolate(from, to, step, steps), Some(interval), stop)?;
             }
             from = to;
+        }
+        if default_hid && primed {
+            pace(DRAG_DROP_SETTLE, stop)?;
+            before(Some(last))?;
         }
         drop(held);
         pace(POINTER_SETTLE, stop)
@@ -1032,15 +1105,15 @@ impl Synth {
         &self,
         route: Route,
         at: CgPoint,
-        dx: f64,
-        dy: f64,
+        delta: (f64, f64),
         modifiers: Modifiers,
+        stop: &mut StopCheck<'_>,
         before: &mut Before<'_>,
     ) -> Result<(), TakeoverError> {
-        let steps = wheel_steps(dx, dy)?;
+        let steps = wheel_steps(delta.0, delta.1)?;
         before(Some(at))?;
-        self.move_to(route, at)?;
-        thread::sleep(POINTER_SETTLE);
+        self.position_pointer(route, at, stop)?;
+        let watched = matches!(route, Route::Hid) && super::input::watches_synthetic();
         for (x, y) in steps {
             before(Some(at))?;
             if matches!(route, Route::Hid)
@@ -1053,8 +1126,12 @@ impl Synth {
                     "the pointer left the scroll point; no further wheel events were sent",
                 ));
             }
-            self.scroll_event(x, y, modifiers)?.post(route, Some(at));
-            thread::sleep(DRAG_TICK);
+            let timestamp = self.scroll_event(x, y, modifiers)?.post(route, Some(at));
+            if watched {
+                wait_for_session(timestamp, DRAG_TICK, super::input::saw_scroll, stop)?;
+            } else {
+                pace(DRAG_TICK, stop)?;
+            }
         }
         Ok(())
     }
@@ -1530,6 +1607,13 @@ mod tests {
         assert_eq!(click_states(3).unwrap().collect::<Vec<_>>(), [1, 2, 3]);
         assert!(click_states(0).is_err());
         assert!(click_states(4).is_err());
+    }
+
+    #[test]
+    fn a_session_receipt_does_not_override_user_intervention() {
+        let error = wait_for_session(42, Duration::ZERO, |stamp| stamp == 42, &mut || true)
+            .unwrap_err();
+        assert_eq!(error.kind, TakeoverErrorKind::Stopped);
     }
 
     #[test]

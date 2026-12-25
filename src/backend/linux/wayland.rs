@@ -14,13 +14,21 @@ mod pipewire;
 mod pointer;
 mod sway;
 pub(super) use overlay::Wayland as Overlay;
+pub(crate) use overlay::confirm_exited as confirm_overlay_exit;
 mod umbriel;
 mod umbriel_capture;
+mod window_watch;
+pub(super) use window_watch::watch_windows;
 mod wire;
 use super::password;
 pub(super) use banner::{show as show_banner, worker as banner_worker};
 pub(super) use capture::{stream, stream_support};
+pub(super) use outputs::OutputWatch;
 pub use held_input::{run_child as run_held_input_worker, SUBCOMMAND as HELD_INPUT_WORKER};
+
+pub(super) fn portal_layout() -> Result<Vec<DisplayInfo>, String> {
+    outputs::displays()
+}
 
 use std::sync::Arc;
 use std::thread;
@@ -46,6 +54,7 @@ use password::scan_password_fields;
 use portal::RemoteDesktop;
 
 type Outcome = Result<(), TakeoverError>;
+pub(super) const DEFAULT_DRAG_DURATION: Duration = Duration::from_millis(300);
 const POLL: Duration = Duration::from_millis(12);
 // A compositor can acknowledge input before its input method returns the key
 // to the seat. Leave room for the observed ~100 ms round trip before switching.
@@ -415,6 +424,13 @@ impl Input {
         )
     }
 
+    fn finish(&mut self) -> bool {
+        match std::mem::replace(self, Self::Direct(None)) {
+            Self::Portal(portal) => portal.finish(),
+            mut other => other.close(),
+        }
+    }
+
     fn close(&mut self) -> bool {
         match self {
             Self::Portal(portal) => portal.close(),
@@ -606,10 +622,11 @@ pub fn begin(
             })
         }
     };
-    let mut generic_displays = if desktop.generic() {
-        Some(outputs::displays().map_err(TakeoverError::unavailable)?)
+    let (mut generic_displays, layer_shell) = if desktop.generic() {
+        let (displays, layer_shell) = outputs::takeover_layout().map_err(TakeoverError::unavailable)?;
+        (Some(displays), layer_shell)
     } else {
-        None
+        (None, true)
     };
     let route = desktop.generic().then(generic_route).transpose()?;
     let required_banner = if matches!(route, Some(Route::Virtual | Route::Direct)) {
@@ -638,7 +655,14 @@ pub fn begin(
             Route::Direct => Input::Direct(Some(ei::Sender::from_env().map_err(TakeoverError::unavailable)?)),
         },
     };
-    let (banner, banner_warning) = match required_banner.map_or_else(Banner::start, Ok) {
+    let show_banner = || {
+        if !layer_shell {
+            // Neither the warmed nor the fresh helper can show this banner.
+            return Err("this Wayland compositor has no wlr-layer-shell overlay for the takeover banner".into());
+        }
+        Banner::start()
+    };
+    let (banner, banner_warning) = match required_banner.map_or_else(show_banner, Ok) {
         Ok(banner) => (Some(banner), None),
         Err(e) => {
             // GNOME Shell shows the active Remote Desktop share. Do not infer
@@ -1496,11 +1520,11 @@ impl InputSession for Takeover {
         self.ready_to_press((x, y), !keys.is_empty(), positioned)?;
         self.with_keys(&keys, |session| {
             for i in 0..opts.count {
-                if i != 0 {
-                    pause(Duration::from_millis(35), stop)?;
-                    session.ready_to_press((x, y), !keys.is_empty(), None)?;
-                }
                 stopped(stop)?;
+                if i != 0 {
+                    session.ready_to_press((x, y), !keys.is_empty(), None)?;
+                    stopped(stop)?;
+                }
                 session.held(Hold::Button(button_code(opts.button)), |_| {
                     pause(opts.hold.max(POLL), stop)
                 })?;
@@ -1530,7 +1554,7 @@ impl InputSession for Takeover {
         let positioned = self.approach(first, stop)?;
         self.ready_to_press(first, !keys.is_empty(), positioned)?;
         let duration = if opts.duration.is_zero() {
-            Duration::from_millis(300)
+            DEFAULT_DRAG_DURATION
         } else {
             opts.duration
         };
@@ -1935,7 +1959,9 @@ impl InputSession for Takeover {
                 warnings.push("An active KWin input method can consume physical keys. Use an app-state expectation to confirm their effect.".into());
             }
         }
+        let keep_session;
         if self.banner.as_mut().is_some_and(|banner| !banner.is_running()) {
+            keep_session = false;
             warnings
                 .push("the Wayland takeover banner closed before input could be restored".into());
         } else {
@@ -1949,6 +1975,7 @@ impl InputSession for Takeover {
                 Ok(snapshot) => {
                     let pointer = snapshot.pointer.or_else(|| self.activity.position());
                     let intervened = self.activity.observe(pointer);
+                    keep_session = !intervened;
                     if let (Some(last), Some(current), Some(previous)) =
                         (self.last_pointer, pointer, self.previous_pointer)
                     {
@@ -1997,12 +2024,14 @@ impl InputSession for Takeover {
                         }
                     }
                 }
-                Err(e) => warnings.push(format!(
-                    "could not verify the pointer or previous window to restore: {e}"
-                )),
+                Err(e) => {
+                    keep_session = false;
+                    warnings.push(format!("could not verify the pointer or previous window to restore: {e}"));
+                }
             }
         }
-        if !self.input.close() {
+        let closed_or_retained = if keep_session { self.input.finish() } else { self.input.close() };
+        if !closed_or_retained {
             warnings
                 .push("the Wayland portal did not acknowledge closing the input session".into());
         }

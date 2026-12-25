@@ -48,6 +48,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 # Synthetic input (XTest) and the takeover banner window on X11.
 x11rb = { version = "0.14", features = ["xtest", "randr", "shape", "xinput", "composite", "res", "xfixes"] }
 x11rb-protocol = "0.14"

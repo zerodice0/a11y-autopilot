@@ -27,6 +27,16 @@ fn protected(name: &str) -> bool {
         .iter().any(|hint| name.eq_ignore_ascii_case(hint))
 }
 
+/// X11 selection protocol requests and clipboard-manager markers, not data.
+/// Wayland sources backed by GTK or XWayland can advertise these atom names.
+fn is_selection_metadata(name: &str) -> bool {
+    matches!(
+        name,
+        "TARGETS" | "TARGET_SIZES" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" | "DELETE"
+            | "INSERT_PROPERTY" | "INSERT_SELECTION"
+    )
+}
+
 fn protected_error() -> BackendError {
     BackendError::new(ErrorKind::Permission, "the clipboard is marked sensitive or transient; paste did not read or replace it")
 }

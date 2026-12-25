@@ -9,7 +9,7 @@
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::image::Pixels;
 use std::io::Write;
@@ -452,7 +452,7 @@ pub struct Capabilities {
 pub enum Interruption {
     /// The user typed or clicked in the target app.
     UserIntervened,
-    /// The user pressed Esc twice in quick succession.
+    /// The user cancelled control (any external input on Wayland, Esc twice elsewhere).
     UserAbort,
 }
 
@@ -531,6 +531,37 @@ pub trait PasteClipboard {
     ) -> BackendResult<PasteStatus>;
 }
 
+/// Window list events are wakeups only; they never replace a live scan.
+pub trait WindowWatch {
+    /// False means the subscription could not wait (for example, it disconnected).
+    fn wait(&mut self, deadline: Instant, cancelled: &mut dyn FnMut() -> bool) -> bool;
+}
+
+pub(crate) fn wait_for_window_change<E>(
+    watch: &mut Option<Box<dyn WindowWatch>>,
+    deadline: Instant,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut status = Ok(());
+    let mut cancelled = || {
+        if status.is_ok() {
+            status = check();
+        }
+        status.is_err()
+    };
+    if !watch.as_mut().is_some_and(|watch| watch.wait(deadline, &mut cancelled)) {
+        *watch = None;
+        while !cancelled() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+    status.and_then(|()| check())
+}
+
 /// The platform specific half of the server.
 pub trait Backend: Send + Sync + 'static {
     /// Handle to one accessibility element. Equality and hashing must identify
@@ -542,6 +573,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Top-level windows of one application.
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<Self::Element>>>;
+
+    /// Subscribe before reading the window list or starting a launch.
+    fn watch_windows(&self) -> Option<Box<dyn WindowWatch>> {
+        None
+    }
 
     /// [`Self::windows`] of several apps; results keep the order.
     fn windows_many(&self, apps: &[AppInfo]) -> Vec<BackendResult<Vec<WindowInfo<Self::Element>>>> {
@@ -1007,6 +1043,12 @@ pub trait Backend: Send + Sync + 'static {
     /// Starts watching for human input while a plan runs against `app`, or
     /// against the whole screen (`None`: input anywhere is an intervention).
     fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard>;
+
+    /// A concurrent read-only plan must not replace or poll an input session's
+    /// watcher, or treat that session's own events as user intervention.
+    fn read_input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+        self.input_guard(app)
+    }
 
     fn control_banner(&self) -> Result<Option<crate::banner::Banner>, TakeoverError> {
         crate::banner::Banner::start()

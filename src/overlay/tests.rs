@@ -32,7 +32,7 @@ fn shows(fault: &str, replacement: &str) -> (Result<(), String>, Result<(), Stri
                 let script = scripts.next().ok_or("unexpected extra overlay child")?;
                 let mut command = Command::new("/bin/sh");
                 command.args(["-c", &format!("{READY}; {script}")]);
-                Process::start_command(lifecycle, command, Duration::from_millis(400))
+                Process::start_command(lifecycle, command, Duration::from_millis(400), false)
             });
         });
         let show = || {
@@ -104,7 +104,8 @@ fn capture_recovers_after_overlay_worker_exits() {
     let thread = thread::spawn(move || {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf 'ready\\n'; read -r request"]);
-        let process = Process::start_command(&state, command, Duration::from_secs(1)).unwrap();
+        let process = Process::start_command(&state, command, Duration::from_secs(1), false).unwrap();
+        state.drawing(process.pid);
         report.send(process.pid).unwrap();
         drop(rx);
         panic!("the overlay thread died during presentation");
@@ -114,7 +115,7 @@ fn capture_recovers_after_overlay_worker_exits() {
 
     // The dead receiver cannot acknowledge hide. Capture still succeeds only
     // once even its previously mapped child is gone.
-    drop(overlay.hide().expect("a reaped overlay cannot block capture"));
+    drop(overlay.hide(None).expect("a reaped overlay cannot block capture"));
     assert!(!lifecycle.alive(pid));
     assert!(!owns_surface_pid(pid));
     let budget = RenderBudget::new(&CancelToken::new());
@@ -128,8 +129,9 @@ fn capture_retires_a_worker_blocked_on_presentation() {
     let lifecycle = Arc::new(Lifecycle::new(overlay.worker.lock().unwrap().shared.clone()));
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "printf 'ready\\n'; read -r request"]);
-    let process = Process::start_command(&lifecycle, command, Duration::from_secs(1)).unwrap();
+    let process = Process::start_command(&lifecycle, command, Duration::from_secs(1), false).unwrap();
     let pid = process.pid;
+    lifecycle.drawing(pid);
     let (tx, rx) = mpsc::sync_channel(1);
     let (release, blocked) = mpsc::channel();
     let thread = thread::spawn(move || {
@@ -139,7 +141,7 @@ fn capture_retires_a_worker_blocked_on_presentation() {
     overlay.worker.lock().unwrap().worker = Some(Worker { tx, lifecycle: lifecycle.clone(), thread });
 
     let started = Instant::now();
-    drop(overlay.hide().expect("capture must not wait for the painting worker"));
+    drop(overlay.hide(None).expect("capture must not wait for the painting worker"));
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!lifecycle.alive(pid));
     assert!(lifecycle.retired());

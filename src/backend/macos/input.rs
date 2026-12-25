@@ -91,13 +91,18 @@ const CONTROL_OR_COMMAND: u64 = 0x0014_0000;
 static MONITORS: AtomicUsize = AtomicUsize::new(0);
 static USER_CHOICES: AtomicU64 = AtomicU64::new(0);
 static SYNTHETIC_RELEASE: AtomicU64 = AtomicU64::new(0);
+static SYNTHETIC_SCROLL: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn watches_release() -> bool {
+pub(super) fn watches_synthetic() -> bool {
     MONITORS.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn saw_release(timestamp: u64) -> bool {
     SYNTHETIC_RELEASE.load(Ordering::Acquire) == timestamp
+}
+
+pub(super) fn saw_scroll(timestamp: u64) -> bool {
+    SYNTHETIC_SCROLL.load(Ordering::Acquire) == timestamp
 }
 
 /// Window/app switches can follow a real click or shortcut, but input posted
@@ -217,6 +222,21 @@ unsafe fn posted_by_this_server(event: EventRef) -> bool {
     )
 }
 
+/// A marker alone is enough to ignore synthetic input, but only this process
+/// can acknowledge dispatch of an event it is currently waiting on.
+///
+/// # Safety
+/// `event` must be valid for the duration of the call.
+unsafe fn acknowledge(event: EventRef, receipt: &AtomicU64) -> bool {
+    if CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_USER_DATA) != synth::SYNTHETIC_MARK
+        || CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_PID) != i64::from(std::process::id())
+    {
+        return false;
+    }
+    receipt.store(CGEventGetTimestamp(event), Ordering::Release);
+    true
+}
+
 extern "C" fn tap_callback(
     _proxy: TapProxy,
     kind: u32,
@@ -259,18 +279,9 @@ extern "C" fn tap_callback(
             }
         }
         LEFT_MOUSE_UP => {
-            // SAFETY: the event stays valid for the tap callback. Match both
-            // the marker and PID so another process cannot acknowledge it.
-            let ours = unsafe {
-                CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_USER_DATA)
-                    == synth::SYNTHETIC_MARK
-                    && CGEventGetIntegerValueField(event, synth::FIELD_SOURCE_PID)
-                        == i64::from(std::process::id())
-            };
-            if ours {
-                // SAFETY: the event is still borrowed by the tap.
-                SYNTHETIC_RELEASE.store(unsafe { CGEventGetTimestamp(event) }, Ordering::Release);
-            } else if shared.held.load(Ordering::Relaxed)
+            // SAFETY: the event stays valid for the tap callback.
+            if !unsafe { acknowledge(event, &SYNTHETIC_RELEASE) }
+                && shared.held.load(Ordering::Relaxed)
                 && !unsafe { posted_by_this_server(event) }
             {
                 shared.human_event(None);
@@ -291,8 +302,13 @@ extern "C" fn tap_callback(
                 }
             }
         }
-        MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED
-        | SCROLL_WHEEL => {
+        SCROLL_WHEEL => {
+            // SAFETY: the event is still borrowed by the tap.
+            if !unsafe { acknowledge(event, &SYNTHETIC_SCROLL) || posted_by_this_server(event) } {
+                shared.human_event(shared.native_front());
+            }
+        }
+        MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
             // SAFETY: `event` is valid for the duration of the callback.
             if !unsafe { posted_by_this_server(event) } {
                 shared.human_event(shared.native_front());

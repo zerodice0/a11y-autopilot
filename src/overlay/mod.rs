@@ -2,6 +2,8 @@
 
 pub(crate) mod child;
 mod lifecycle;
+#[cfg(target_os = "linux")]
+pub(crate) mod paint_log;
 pub(crate) mod raster;
 pub(crate) mod scene;
 
@@ -135,7 +137,7 @@ struct EditRequest<E> {
 
 enum Event<E> {
     Edit(EditRequest<E>, ResultSender<Receipt>),
-    Hide(ResultSender),
+    Hide(Option<Rect>, ResultSender),
     Resume,
     Cursor(Point, u32, Option<Duration>),
     ReleaseCursor(Point),
@@ -258,13 +260,13 @@ impl<B: Backend> Overlay<B> {
         }
     }
 
-    pub(crate) fn hide(&self) -> Result<Hidden<'_, B::Element>, String> {
+    pub(crate) fn hide(&self, area: Option<Rect>) -> Result<Hidden<'_, B::Element>, String> {
         let (shared, pending) = {
             let slot = self.worker.lock().unwrap();
             slot.shared.captures.fetch_add(1, Ordering::SeqCst);
             let pending = slot.worker.as_ref().map(|worker| {
                 let (reply, rx) = mpsc::channel();
-                let rx = worker.tx.try_send(Event::Hide(reply)).ok().map(|()| rx);
+                let rx = worker.tx.try_send(Event::Hide(area, reply)).ok().map(|()| rx);
                 (worker.lifecycle.clone(), rx)
             });
             (slot.shared.clone(), pending)
@@ -275,8 +277,15 @@ impl<B: Backend> Overlay<B> {
                 lifecycle.retire()?;
             }
         }
-        shared.settled();
+        shared.settled(area)?;
         Ok(guard)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_wayland_paint(&self) -> bool {
+        let slot = self.worker.lock().unwrap();
+        slot.worker.as_ref().is_some_and(|w| w.lifecycle.pending_wayland_paint())
+            || slot.shared.pending_wayland_paint()
     }
 
     fn cursor_event(&self, event: impl FnOnce() -> Event<B::Element>) {
@@ -340,9 +349,17 @@ impl<B: Backend> Overlay<B> {
     }
 
     pub(crate) fn drag_action<T, E>(
-        &self, enabled: bool, path: &[Point], duration: Duration, input: impl FnOnce() -> Result<T, E>,
+        &self, enabled: bool, path: &[Point], duration: Duration, foreground: bool,
+        input: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        if enabled { self.drag(path, duration); }
+        if enabled {
+            #[cfg(target_os = "linux")]
+            use crate::backend::linux::cursor_drag_duration;
+            #[cfg(target_os = "macos")]
+            use crate::backend::macos::cursor_drag_duration;
+            let duration = if duration.is_zero() { cursor_drag_duration(path, foreground) } else { duration };
+            self.drag(path, duration);
+        }
         let result = input();
         if enabled {
             match (&result, path.last()) {
@@ -412,11 +429,12 @@ impl Process {
     fn start(lifecycle: &Arc<Lifecycle>) -> Result<Self, String> {
         let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         command.arg(SUBCOMMAND);
-        Self::start_command(lifecycle, command, TIMEOUT)
+        let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        Self::start_command(lifecycle, command, TIMEOUT, wayland)
     }
 
-    fn start_command(lifecycle: &Arc<Lifecycle>, command: Command, timeout: Duration) -> Result<Self, String> {
-        let (pid, stdin, stdout) = lifecycle.spawn(command)?;
+    fn start_command(lifecycle: &Arc<Lifecycle>, command: Command, timeout: Duration, wayland: bool) -> Result<Self, String> {
+        let (pid, stdin, stdout) = lifecycle.spawn(command, wayland)?;
         let mut process = Self {
             lifecycle: lifecycle.clone(),
             pid,
@@ -505,6 +523,11 @@ impl Process {
         bytes: impl IntoIterator<Item = &'a [u8]>,
         acknowledge: bool,
     ) -> Result<(), CommandError> {
+        if matches!(message[0].as_str(), Some("cursor" | "drag"))
+            || message[0] == "tiles" && message[2].as_array().is_some_and(|tiles| !tiles.is_empty())
+        {
+            self.lifecycle.drawing(self.pid);
+        }
         let input = &mut self.stdin;
         serde_json::to_writer(&mut *input, &message).map_err(|e| {
             CommandError::Disconnected(format!("cannot send the overlay command: {e}"))
@@ -605,6 +628,7 @@ impl<E: Clone> Scenes<E> {
         let mut watch = watch.unwrap();
         let now = Instant::now();
         let query = edit.is_query();
+        let confirm_clear = matches!(edit, Edit::Clear);
         let animate = animate && process.as_ref().is_some_and(|p| !p.reduced);
         let result = watch.scene.edit(edit, &lifecycle.shared.next_mark, now, animate, &|| budget.check());
         let mut receipt = match result {
@@ -620,7 +644,7 @@ impl<E: Clone> Scenes<E> {
         if !query {
             let shown = if animate { now + Duration::from_millis(16) } else { now };
             watch.scene.advance(shown);
-            if let Err(error) = watch.flush(process, lifecycle, &mut self.next_surface, shown, &budget) {
+            if let Err(error) = watch.flush(process, lifecycle, &mut self.next_surface, shown, &budget, confirm_clear) {
                 // A rejected platform call may have updated some tiles. Remove
                 // its scene, never replay a cancelled or outdated edit.
                 if budget.check_paint(lifecycle).is_err() {
@@ -650,7 +674,7 @@ impl<E: Clone> Scenes<E> {
             if animate && watch.scene.animating() {
                 watch.scene.advance(now);
                 let budget = RenderBudget { deadline: Instant::now() + FRAME_LIMIT, cancel: CancelToken::default() };
-                if watch.flush(process, lifecycle, &mut self.next_surface, now, &budget).is_err() {
+                if watch.flush(process, lifecycle, &mut self.next_surface, now, &budget, false).is_err() {
                     *process = None;
                     return false;
                 }
@@ -667,7 +691,7 @@ fn remove_surfaces(process: &mut Option<Process>, ids: impl Iterator<Item = u32>
 }
 
 impl<E> Watch<E> {
-    fn flush(&mut self, process: &mut Option<Process>, lifecycle: &Lifecycle, next: &mut u32, now: Instant, budget: &RenderBudget) -> Result<(), String> {
+    fn flush(&mut self, process: &mut Option<Process>, lifecycle: &Lifecycle, next: &mut u32, now: Instant, budget: &RenderBudget, confirm_clear: bool) -> Result<(), String> {
         let Some(child) = process else { return Err("the overlay process stopped".into()) };
         let mut clear = Vec::new();
         let mut cleared_tiles = Vec::new();
@@ -678,7 +702,8 @@ impl<E> Watch<E> {
             budget.check()?;
             if let Some(((x, y), pixels)) = self.scene.tile(tile, now, &check)? {
                 let id = self.scene.tiles.entry(tile).or_insert_with(|| {
-                    *next = next.checked_add(1).expect("overlay surface IDs exhausted");
+                    // u32::MAX belongs to the Wayland paint fence.
+                    *next = next.checked_add(1).filter(|id| *id < u32::MAX).expect("overlay surface IDs exhausted");
                     *next
                 });
                 headers.push(json!([id, self.rect.x.round()+x, self.rect.y.round()+y, pixels.width, pixels.height]));
@@ -691,7 +716,7 @@ impl<E> Watch<E> {
         if clear.is_empty() && images.is_empty() { return Ok(()); }
         budget.check()?;
         if !images.is_empty() { check()?; }
-        let result = child.command(json!(["tiles", clear, headers, budget.wire_deadline()]), images.iter().map(|p| p.rgba.as_slice()), true);
+        let result = child.command(json!(["tiles", clear, headers, budget.wire_deadline(), confirm_clear]), images.iter().map(|p| p.rgba.as_slice()), true);
         finish_command(process, result)?;
         budget.check()?;
         for tile in cleared_tiles {
@@ -768,8 +793,9 @@ fn work<B: Backend>(
                 };
                 let _ = reply.send(result);
             }
-            Event::Hide(reply) => {
-                if !hidden && send(&mut process, json!(["hidden", true]), true).is_err() {
+            Event::Hide(area, reply) => {
+                let area = area.map(|r| [r.x, r.y, r.width, r.height]);
+                if send(&mut process, json!(["hidden", true, area]), true).is_err() {
                     process = None;
                     scenes.watches.clear();
                 }
@@ -823,6 +849,11 @@ fn send_visual(
 }
 
 pub fn run_child() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    crate::banner::close_inherited_descriptors_except(
+        paint_log::PaintLog::inherited_descriptor().ok().flatten(),
+    );
+    #[cfg(not(target_os = "linux"))]
     crate::banner::close_inherited_descriptors();
     match child::run() {
         Ok(()) => ExitCode::SUCCESS,

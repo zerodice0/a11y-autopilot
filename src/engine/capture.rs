@@ -165,7 +165,7 @@ impl<B: Backend> Engine<B> {
                     .map_err(|(reason, detail)| ToolError::new(reason, detail))
             }).transpose()?.unwrap_or(bounds);
             let shot = {
-                let _hidden = self.overlay.hide().map_err(|e| ToolError::new("overlay_unavailable", e))?;
+                let _hidden = self.overlay.hide(Some(area)).map_err(|e| ToolError::new("overlay_unavailable", e))?;
                 self.compose_displays(&displays, area, max_size)?
             };
             return self.register_capture(shot, FrameOutput {
@@ -345,16 +345,28 @@ impl<B: Backend> Engine<B> {
                     .map_err(|(reason, detail)| ToolError::new(reason, detail))
             })
             .transpose()?;
+        let overlay_area = match target {
+            CaptureTarget::Display(display) => Some(screen_rect.unwrap_or(display.bounds)),
+            CaptureTarget::Window(_) => None,
+        };
         let shot = {
             let _hidden = self
                 .overlay
-                .hide()
+                .hide(overlay_area)
                 .map_err(|e| ToolError::new("overlay_unavailable", e))?;
-            self.backend.capture(&CaptureRequest {
-                target,
-                region: screen_rect,
-                max_size,
-            })?
+            let request = CaptureRequest { target, region: screen_rect, max_size };
+            let shot = self.backend.capture(&request)?;
+            // A portal may fall back to the full desktop. Do not use that
+            // image if we only confirmed removal for the requested display.
+            #[cfg(target_os = "linux")]
+            let shot = if shot.area.is_none() && overlay_area.is_some() && self.overlay.pending_wayland_paint() {
+                let _all_hidden = self.overlay.hide(None)
+                    .map_err(|e| ToolError::new("overlay_unavailable", e))?;
+                self.backend.capture(&request)?
+            } else {
+                shot
+            };
+            shot
         };
         let shot = Capture { pixels: shot.pixels.fit(max_size.0, max_size.1), ..shot };
         self.register_capture(shot, FrameOutput {

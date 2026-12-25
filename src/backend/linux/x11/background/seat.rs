@@ -11,7 +11,7 @@ use x11rb::protocol::{xinput as xi, xproto as xp, xtest};
 use x11rb::protocol::{xinput::ConnectionExt as _, xproto::ConnectionExt as _};
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::super::{windows::Xserver, x};
+use super::super::{keymap::{FenceOutcome, InputFence, PING_NOT_ADVERTISED}, windows::Xserver, x};
 use crate::safety;
 
 pub const SUBCOMMAND: &str = "x11-background-guard";
@@ -42,6 +42,7 @@ pub(super) enum Hold {
 pub(super) enum Command {
     Begin(Vec<Point>),
     Keyboard,
+    AwaitKeyboard,
     Move(Point),
     Down(Hold, Point),
     Up(Hold),
@@ -190,6 +191,7 @@ struct Seat {
     event_base: u8,
     front: Option<Front>,
     held: Vec<Hold>,
+    keyboard: InputFence,
     sent: bool,
     unsafe_focus: bool,
 }
@@ -242,7 +244,7 @@ impl Seat {
             Ok(pair)
         })?;
         Ok(Self { server, target, devices: pair, xtest: xtest.major_opcode, event_base: xi.first_event,
-            front: None, held: Vec::new(), sent: false, unsafe_focus: false })
+            front: None, held: Vec::new(), keyboard: InputFence::default(), sent: false, unsafe_focus: false })
     }
 
     fn point_ok(&self, at: Point) -> Result<u32> {
@@ -360,7 +362,11 @@ impl Seat {
             return Err("the X11 background sprite did not reach the verified receiving window".into());
         }
         let (code, kind, dev) = match held {
-            Hold::Key(code) => { self.key_focus()?; (code, xp::KEY_PRESS_EVENT, self.devices.test_keyboard) }
+            Hold::Key(code) => {
+                self.key_focus()?;
+                self.keyboard.note(self.target.window);
+                (code, xp::KEY_PRESS_EVENT, self.devices.test_keyboard)
+            }
             Hold::Button(code) => (code, xp::BUTTON_PRESS_EVENT, self.devices.test_pointer),
         };
         self.held.push(held);
@@ -435,6 +441,13 @@ fn execute(seat: &mut Seat, cmd: Command) -> Result<Reply> {
         seat.front = Some(front);
         return Ok(Reply::Ready);
     }
+    if matches!(cmd, Command::AwaitKeyboard) {
+        return Ok(match seat.keyboard.wait(&seat.server, None) {
+            Ok(FenceOutcome::NotAdvertised) => Reply::Failed(PING_NOT_ADVERTISED.into()),
+            Ok(FenceOutcome::Idle | FenceOutcome::Acknowledged) => Reply::Ready,
+            Err(reason) => Reply::Failed(reason),
+        });
+    }
     if matches!(cmd, Command::Keyboard) {
         seat.verify()?;
         return seat.keyboard_point().map(Reply::Point);
@@ -445,7 +458,7 @@ fn execute(seat: &mut Seat, cmd: Command) -> Result<Reply> {
             if devices(&seat.server)? != Some(seat.devices) { return Err("the X11 seat changed while input was held".into()); }
         } else { seat.verify()?; }
         match cmd {
-            Command::Begin(_) | Command::Keyboard | Command::End => unreachable!(),
+            Command::Begin(_) | Command::Keyboard | Command::AwaitKeyboard | Command::End => unreachable!(),
             Command::Move(at) => {
                 let hit = seat.point_ok(at)?;
                 if seat.pointer()? != (at, hit) {

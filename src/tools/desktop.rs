@@ -1,13 +1,12 @@
 //! Desktop tool dispatch and result formatting.
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::args::{invalid, Args};
 use super::{Content, ToolOutput};
-use crate::backend::{Backend, WindowInfo};
+use crate::backend::{wait_for_window_change, Backend, WindowInfo, WindowWatch};
 use crate::cancel::CancelToken;
 use crate::engine::find::{ElementSearch, WindowFilter};
 use crate::engine::plan::parse_run_args;
@@ -111,9 +110,11 @@ fn input_lock<B: Backend>(
     Ok(lock)
 }
 
-/// Tries immediately, then at 100 ms intervals. The final scan runs at the deadline.
+/// Rescan when the compositor reports a change. Keep a bounded rescan for
+/// changes only AT-SPI sees, such as an accessible title differing from the WM title.
 fn poll<T>(
     wait: Duration,
+    mut watch: Option<Box<dyn WindowWatch>>,
     cancel: &CancelToken,
     mut read: impl FnMut(bool) -> Result<Option<T>, ToolError>,
 ) -> Result<T, ToolError> {
@@ -127,11 +128,8 @@ fn poll<T>(
             return Ok(result);
         }
         debug_assert!(!expired, "the final poll must return its result");
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100)),
-        );
+        let next = deadline.min(Instant::now() + Duration::from_millis(100));
+        wait_for_window_change(&mut watch, next, || check_cancelled(cancel))?;
     }
 }
 
@@ -258,7 +256,8 @@ fn windows_args(args: &Args<'_>) -> Result<(WindowFilter, Duration), ToolError> 
 
 fn windows<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
     let (filter, wait) = windows_args(args)?;
-    let report = poll(wait, cancel, |expired| {
+    let watch = (!wait.is_zero()).then(|| engine.backend().watch_windows()).flatten();
+    let report = poll(wait, watch, cancel, |expired| {
         let report = engine.windows_filtered(&filter)?;
         Ok((expired || !report.windows.is_empty()).then_some(report))
     })?;

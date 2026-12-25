@@ -24,6 +24,7 @@ mod remote_screen;
 mod spaces;
 mod stream;
 mod synth;
+pub(crate) use synth::default_drag_duration as cursor_drag_duration;
 mod takeover;
 mod value;
 mod wake;
@@ -609,10 +610,10 @@ impl Backend for MacBackend {
         application.set_timeout(AX_TIMEOUT_SECONDS);
     }
 
-    /// Every answer is a message to another process, and some apps are slow to
-    /// answer or never do.
+    /// Every answer is a message to another process. Use a wider but bounded
+    /// scan so slow apps don't hold up unrelated window queries.
     fn windows_many(&self, apps: &[AppInfo]) -> Vec<BackendResult<Vec<WindowInfo<AxElement>>>> {
-        ordered_queries(apps, 8, |app| self.windows(app))
+        ordered_queries(apps, 16, |app| self.windows(app))
     }
 
     fn windows(&self, app: &AppInfo) -> BackendResult<Vec<WindowInfo<AxElement>>> {

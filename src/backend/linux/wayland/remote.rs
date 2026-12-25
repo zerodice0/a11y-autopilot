@@ -5,10 +5,13 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, LazyLock};
+use std::thread;
 
 use super::*;
-use crate::backend::linux::wayland::ei;
-use crate::backend::{Rect, TakeoverError};
+use crate::backend::linux::wayland::{ei, portal_layout, OutputWatch};
+use crate::backend::{DisplayInfo, Rect, TakeoverError};
 
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -17,6 +20,7 @@ const DEVICES: u32 = 3; // keyboard and pointer
 const CALL_WAIT: Duration = Duration::from_secs(2);
 const PROMPT_WAIT: Duration = Duration::from_secs(30);
 const CLEANUP_WAIT: Duration = Duration::from_millis(500);
+const REUSE_WINDOW: Duration = Duration::from_secs(3);
 const TOKEN_MAX: u64 = 1024;
 type Options<'a> = HashMap<&'static str, Value<'a>>;
 type Results = HashMap<String, OwnedValue>;
@@ -347,11 +351,45 @@ where
     }
 }
 
+struct Watch {
+    valid: Arc<AtomicBool>,
+    layout: Vec<DisplayInfo>,
+    _task: zbus::Task<()>,
+}
+
+static IDLE: Mutex<Option<(RemoteDesktop, Instant)>> = Mutex::new(None);
+static IDLE_CHANGED: Condvar = Condvar::new();
+static REAPER: LazyLock<bool> = LazyLock::new(|| {
+    thread::Builder::new().name("wayland-remote-idle".into()).spawn(|| {
+        let mut slot = IDLE.lock().unwrap();
+        loop {
+            let Some((remote, until)) = slot.as_ref() else {
+                slot = IDLE_CHANGED.wait(slot).unwrap();
+                continue;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if !left.is_zero() && remote.cacheable() {
+                slot = IDLE_CHANGED.wait_timeout(slot, left).unwrap().0;
+                continue;
+            }
+            let expired = slot.take();
+            drop(slot);
+            drop(expired);
+            slot = IDLE.lock().unwrap();
+        }
+    }).is_ok()
+});
+
 pub struct RemoteDesktop {
     conn: Connection,
     owner: String,
     session: Option<OwnedObjectPath>,
     ei: Option<ei::Sender>,
+    registered: bool,
+    watch: Option<Watch>,
+    faulted: bool,
+    // Presses accepted by the active transport that still need a release.
+    held: Vec<(bool, i32)>,
     /// PipeWire node identifiers are used for coordinates; no video is read.
     pub streams: Vec<(u32, Rect)>,
 }
@@ -367,24 +405,50 @@ impl RemoteDesktop {
     /// Starts the portal session. The input session contract has no cancellation
     /// hook at this stage, so the permission dialog may block for up to 30 s.
     pub fn start() -> Result<Self, TakeoverError> {
-        block_on(async {
-            let conn = checked(
-                CALL_WAIT,
-                "the session bus connection",
-                Connection::session(),
-            )
-            .await?;
-            let (registration, owner) =
-                checked(CALL_WAIT, "application id registration", register(&conn)).await?;
-            if let Registration::Refused(reason) = registration {
-                return Err(unavailable(format!("the Wayland portal refused the application id ({reason}); run `a11y-autopilot install` and retry")));
+        let cached = IDLE.lock().unwrap().take();
+        if let Some((remote, until)) = cached {
+            if Instant::now() < until
+                && remote.cacheable()
+                && remote.watch.as_ref().is_some_and(|watch| {
+                    portal_layout().is_ok_and(|current| current == watch.layout)
+                })
+                && Instant::now() < until
+                && remote.cacheable()
+            {
+                return Ok(remote);
             }
-            let owner = match owner {
-                Some(owner) => owner,
-                None => timed(CALL_WAIT, portal_owner(&conn))
-                    .await
-                    .flatten()
-                    .ok_or_else(|| unavailable("the Wayland portal is not running"))?,
+        }
+        block_on(async {
+            let cached = session_slot().take();
+            let reused = match cached {
+                Some(session) => {
+                    let owner = timed(CALL_WAIT, portal_owner(&session.conn)).await.flatten();
+                    (owner.as_deref() == Some(session.portal.as_str())).then_some(session)
+                }
+                None => None,
+            };
+            let (conn, owner, registered) = match reused {
+                Some(session) => (session.conn, session.portal, true),
+                None => {
+                    let conn = checked(
+                        CALL_WAIT,
+                        "the session bus connection",
+                        Connection::session(),
+                    ).await?;
+                    let (registration, owner) =
+                        checked(CALL_WAIT, "application id registration", register(&conn)).await?;
+                    if let Registration::Refused(reason) = registration {
+                        return Err(unavailable(format!("the Wayland portal refused the application id ({reason}); run `a11y-autopilot install` and retry")));
+                    }
+                    let owner = match owner {
+                        Some(owner) => owner,
+                        None => timed(CALL_WAIT, portal_owner(&conn))
+                            .await
+                            .flatten()
+                            .ok_or_else(|| unavailable("the Wayland portal is not running"))?,
+                    };
+                    (conn, owner, registration == Registration::Registered)
+                }
             };
             available(&conn).await?;
             let session_token = request_token();
@@ -394,10 +458,17 @@ impl RemoteDesktop {
                 owner,
                 session: Some(session),
                 ei: None,
+                registered: false,
+                watch: None,
+                faulted: false,
+                held: Vec::new(),
                 streams: Vec::new(),
             };
             match remote.configure(&session_token).await {
-                Ok(()) => Ok(remote),
+                Ok(()) => {
+                    remote.registered = registered;
+                    Ok(remote)
+                }
                 Err(e) => {
                     remote.close_async().await;
                     Err(e)
@@ -433,6 +504,9 @@ impl RemoteDesktop {
             })
             .ok_or_else(|| unavailable("the Wayland portal returned no input session handle"))?;
         self.session = Some(handle);
+        // Observe revocation and output changes before Start can open the share.
+        // An unsupported watcher leaves this as an ordinary one-shot session.
+        self.watch = self.start_watch().await.ok();
         let session = self.session.as_ref().expect("input session was created");
         let restore_token = read_token().map_err(unavailable)?;
         request(
@@ -516,6 +590,79 @@ impl RemoteDesktop {
         Ok(())
     }
 
+    async fn start_watch(&self) -> Result<Watch, TakeoverError> {
+        let rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(self.owner.as_str())
+            .and_then(|builder| builder.path(self.path().expect("session was created").as_str()))
+            .and_then(|builder| builder.interface(SESSION_IFACE))
+            .and_then(|builder| builder.member("Closed"))
+            .map_err(|error| unavailable(error.to_string()))?
+            .build();
+        let mut signals = checked(
+            CALL_WAIT, "the portal session monitor", MessageStream::for_match_rule(rule, &self.conn, None),
+        ).await?;
+        let (layout, outputs) = OutputWatch::open().map_err(unavailable)?;
+        let valid = Arc::new(AtomicBool::new(true));
+        let task_valid = Arc::clone(&valid);
+        let watched_layout = layout.clone();
+        let owner_rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(DBUS_BUS)
+            .and_then(|builder| builder.interface(DBUS_BUS))
+            .and_then(|builder| builder.member("NameOwnerChanged"))
+            .map_err(|error| unavailable(error.to_string()))?
+            .build();
+        let mut owner_changes = checked(
+            CALL_WAIT, "the portal owner monitor", MessageStream::for_match_rule(owner_rule, &self.conn, None),
+        ).await?;
+        let owner = self.owner.clone();
+        let task = self.conn.executor().spawn(async move {
+            let portal_lost = async {
+                while let Some(Ok(message)) = owner_changes.next().await {
+                    let body = message.body();
+                    if body.deserialize::<(&str, &str, &str)>().is_ok_and(|(name, previous, current)| {
+                        // The frontend can keep exporting its session after its
+                        // implementation exits, without sending Session.Closed.
+                        !previous.is_empty() && previous != current
+                            && (name == owner || name.starts_with("org.freedesktop.impl.portal.desktop."))
+                    }) {
+                        break;
+                    }
+                }
+            };
+            or(or(async { let _ = signals.next().await; }, portal_lost), outputs.changed(&watched_layout)).await;
+            // Serialize notification with the reaper's check to avoid a lost wakeup.
+            let _slot = IDLE.lock().unwrap();
+            task_valid.store(false, Ordering::Release);
+            IDLE_CHANGED.notify_one();
+        }, "wayland-remote-watch");
+        Ok(Watch { valid, layout, _task: task })
+    }
+
+    fn cacheable(&self) -> bool {
+        self.session.is_some() && !self.faulted && self.held.is_empty()
+            && self.watch.as_ref().is_some_and(|watch| watch.valid.load(Ordering::Acquire))
+    }
+
+    pub fn finish(mut self) -> bool {
+        if self.cacheable() && *REAPER {
+            let old = IDLE.lock().unwrap().replace((self, Instant::now() + REUSE_WINDOW));
+            IDLE_CHANGED.notify_one();
+            drop(old);
+            true
+        } else {
+            self.close()
+        }
+    }
+
+    pub fn check_live(&self) -> Result<(), TakeoverError> {
+        if self.watch.as_ref().is_some_and(|watch| !watch.valid.load(Ordering::Acquire)) {
+            return Err(TakeoverError::failed("the Wayland portal closed or the display layout changed; start a new request"));
+        }
+        Ok(())
+    }
+
     /// Enable acknowledged input for the idle guard when the portal supports EIS.
     pub fn connect_eis(&mut self) -> Result<bool, TakeoverError> {
         if self.ei.is_none() && !ei::text_available() {
@@ -525,6 +672,7 @@ impl RemoteDesktop {
     }
 
     pub fn connect_eis_generic(&mut self) -> Result<bool, TakeoverError> {
+        self.check_live()?;
         if self.ei.is_none() && ei::available() {
             let reply = block_on(timed(
                 CALL_WAIT,
@@ -579,19 +727,31 @@ impl RemoteDesktop {
     }
 
     pub fn commit_text(&mut self, text: &str) -> Result<(), TakeoverError> {
-        self.ei
+        self.check_live()?;
+        let result = self.ei
             .as_mut()
             .ok_or_else(|| TakeoverError::failed("the Wayland EIS text device is unavailable"))?
             .text(text)
-            .map_err(TakeoverError::failed)
+            .map_err(TakeoverError::failed);
+        self.faulted |= result.is_err();
+        result
     }
 
     async fn close_async(&mut self) -> bool {
+        self.watch.take();
         self.ei.take();
-        match self.session.take() {
-            Some(session) => close(&self.conn, &self.owner, &session, SESSION_IFACE).await,
-            None => true,
+        let Some(session) = self.session.take() else { return true };
+        let closed = close(&self.conn, &self.owner, &session, SESSION_IFACE).await;
+        if !closed {
+            // Drop the portal's owning connection if explicit closure failed.
+            let _ = timed(CLEANUP_WAIT, self.conn.clone().close()).await;
         }
+        // Only the application registration survives. Input devices and screen
+        // sharing end at the same boundary, even when the next call is waiting.
+        if closed && self.registered {
+            *session_slot() = Some(Session { conn: self.conn.clone(), portal: self.owner.clone() });
+        }
+        closed
     }
 
     pub fn close(&mut self) -> bool {
@@ -625,6 +785,7 @@ impl RemoteDesktop {
 
     /// Open the authorized PipeWire graph; the socket cannot see unshared nodes.
     pub fn screencast_socket(&self) -> Result<OwnedFd, TakeoverError> {
+        self.check_live()?;
         block_on(async {
             let reply = checked(
                 CALL_WAIT,
@@ -675,8 +836,11 @@ impl RemoteDesktop {
     }
 
     pub fn motion(&mut self, x: f64, y: f64) -> Result<(), TakeoverError> {
+        self.check_live()?;
         if let Some(ei) = &mut self.ei {
-            return ei.motion(x, y).map_err(TakeoverError::failed);
+            let result = ei.motion(x, y).map_err(TakeoverError::failed);
+            self.faulted |= result.is_err();
+            return result;
         }
         let (node, bounds) = self
             .streams
@@ -688,46 +852,55 @@ impl RemoteDesktop {
                     "the point is not on a monitor shared with the Wayland input portal",
                 )
             })?;
-        self.notify(
+        let result = self.notify(
             "NotifyPointerMotionAbsolute",
-            (
-                self.path()?,
-                Options::new(),
-                *node,
-                x - bounds.x,
-                y - bounds.y,
-            ),
-        )
+            (self.path()?, Options::new(), *node, x - bounds.x, y - bounds.y),
+        );
+        self.faulted |= result.is_err();
+        result
     }
 
     pub fn button(&mut self, code: i32, down: bool) -> Result<(), TakeoverError> {
-        if let Some(ei) = &mut self.ei {
-            return ei.button(code, down).map_err(TakeoverError::failed);
-        }
-        self.notify(
-            "NotifyPointerButton",
-            (self.path()?, Options::new(), code, u32::from(down)),
-        )
+        self.transition(false, code, down)
     }
 
     pub fn keycode(&mut self, code: i32, down: bool) -> Result<(), TakeoverError> {
-        if let Some(ei) = &mut self.ei {
-            return ei.key(code, down).map_err(TakeoverError::failed);
+        self.transition(true, code, down)
+    }
+
+    fn transition(&mut self, key: bool, code: i32, down: bool) -> Result<(), TakeoverError> {
+        if down {
+            self.check_live()?;
         }
-        self.notify(
-            "NotifyKeyboardKeycode",
-            (self.path()?, Options::new(), code, u32::from(down)),
-        )
+        // Releases must still be attempted after a layout change.
+        let result = match &mut self.ei {
+            Some(ei) if key => ei.key(code, down).map_err(TakeoverError::failed),
+            Some(ei) => ei.button(code, down).map_err(TakeoverError::failed),
+            None => self.notify(
+                if key { "NotifyKeyboardKeycode" } else { "NotifyPointerButton" },
+                (self.path()?, Options::new(), code, u32::from(down)),
+            ),
+        };
+        if result.is_err() {
+            self.faulted = true;
+        } else if down {
+            if !self.held.contains(&(key, code)) {
+                self.held.push((key, code));
+            }
+        } else if let Some(index) = self.held.iter().position(|&event| event == (key, code)) {
+            self.held.swap_remove(index);
+        }
+        result
     }
 
     pub fn scroll(&mut self, axis: u32, steps: i32) -> Result<(), TakeoverError> {
-        if let Some(ei) = &mut self.ei {
-            return ei.scroll(axis, steps).map_err(TakeoverError::failed);
-        }
-        self.notify(
-            "NotifyPointerAxisDiscrete",
-            (self.path()?, Options::new(), axis, steps),
-        )
+        self.check_live()?;
+        let result = match &mut self.ei {
+            Some(ei) => ei.scroll(axis, steps).map_err(TakeoverError::failed),
+            None => self.notify("NotifyPointerAxisDiscrete", (self.path()?, Options::new(), axis, steps)),
+        };
+        self.faulted |= result.is_err();
+        result
     }
 }
 

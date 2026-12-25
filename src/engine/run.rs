@@ -25,7 +25,7 @@ use super::tree::redacted;
 use super::{Engine, ObserveOptions, ToolError};
 use crate::backend::takeover::TextSender;
 use crate::backend::{
-    ActionKind, Backend, BackendError, Check, ErrorKind, InputGuard, InputSession, Interruption,
+    ActionKind, AppInfo, Backend, BackendError, Check, ErrorKind, InputGuard, InputSession, Interruption,
     NodeInfo, ReadOpts, Rect, SecureWrite, SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind,
     Tree, ValueRead, WindowInfo,
 };
@@ -551,6 +551,7 @@ struct RunCtx<'a, E> {
     show_cursor: bool,
     cancel: &'a CancelToken,
     guard: Box<dyn InputGuard>,
+    reads_only: bool,
     settle: Duration,
     /// Index of the step being executed (`None` while checking `expect`).
     step: Option<usize>,
@@ -576,6 +577,7 @@ impl<'a, E> RunCtx<'a, E> {
         current: Current<E>,
         cancel: &'a CancelToken,
         guard: Box<dyn InputGuard>,
+        reads_only: bool,
         settle: Duration,
     ) -> Self {
         let warnings = guard.warnings();
@@ -588,6 +590,7 @@ impl<'a, E> RunCtx<'a, E> {
             show_cursor: false,
             cancel,
             guard,
+            reads_only,
             settle,
             step: None,
             takeover: SessionSlot::NotStarted,
@@ -635,8 +638,11 @@ impl<'a, E> RunCtx<'a, E> {
     }
 
     fn end_sessions(&mut self) {
-        self.warnings.extend(self.background.finish());
-        self.warnings.extend(self.takeover.finish());
+        for warning in self.background.finish().into_iter().chain(self.takeover.finish()) {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
     }
 }
 
@@ -769,16 +775,12 @@ impl<B: Backend> Engine<B> {
         if let Some(app) = app {
             self.backend.prepare_app(app);
         }
-        let guard = if reads_only {
-            Box::new(crate::backend::NoGuard) as Box<dyn InputGuard>
-        } else {
-            self.backend.input_guard(app)
-        };
+        let guard = self.plan_input_guard(app, reads_only);
         let settle = args
             .settle_ms
             .map(Duration::from_millis)
             .unwrap_or(self.cfg.default_settle);
-        let mut ctx = RunCtx::new(current, cancel, guard, settle);
+        let mut ctx = RunCtx::new(current, cancel, guard, reads_only, settle);
         ctx.show_cursor = self.overlay.cursor_requested(args.show_cursor);
         ctx.watch_focus = args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
             match &step.op {
@@ -872,6 +874,14 @@ impl<B: Backend> Engine<B> {
             crate::banner::Banner::prewarm();
         }
         report.ms = started.elapsed().as_millis() as u64;
+    }
+
+    fn plan_input_guard(&self, app: Option<&AppInfo>, reads_only: bool) -> Box<dyn InputGuard> {
+        if reads_only {
+            self.backend.read_input_guard(app)
+        } else {
+            self.backend.input_guard(app)
+        }
     }
 
     fn begin_session(&self, ctx: &mut RunCtx<'_, B::Element>, route: Route) -> Result<(), Flow> {
@@ -1391,6 +1401,7 @@ impl<B: Backend> Engine<B> {
         timeout: Duration,
     ) -> Result<(), Flow> {
         let deadline = Instant::now() + timeout;
+        let mut watch = (!timeout.is_zero()).then(|| self.backend.watch_windows()).flatten();
         loop {
             let mut windows = self.find_windows(filter).map_err(tool_flow)?;
             if windows.len() == 1 {
@@ -1409,7 +1420,7 @@ impl<B: Backend> Engine<B> {
                         self.put_tracked(old, tree);
                     }
                     self.backend.prepare_app(&win.app);
-                    ctx.guard = self.backend.input_guard(Some(&win.app));
+                    ctx.guard = self.plan_input_guard(Some(&win.app), ctx.reads_only);
                     ctx.warnings.extend(ctx.guard.warnings());
                     ctx.current = Current::Window(id, win);
                     ctx.live = None;
@@ -1441,7 +1452,9 @@ impl<B: Backend> Engine<B> {
                     ),
                 ));
             }
-            self.sleep_checked(ctx, self.cfg.poll_interval.min(deadline - now))?;
+            crate::backend::wait_for_window_change(
+                &mut watch, deadline.min(now + self.cfg.poll_interval), || self.check_stop(ctx),
+            )?;
         }
     }
 
@@ -1589,9 +1602,10 @@ impl<B: Backend> Engine<B> {
                 }
                 let pending = self.before_focus_change(ctx, risk);
                 self.check_cancel(ctx)?;
-                let result = self.overlay.drag_action(ctx.show_cursor, &points, opts.duration, || {
-                    ctx.with_input(route, |s, stop| s.drag(&points, opts, stop))
-                });
+                let result = self.overlay.drag_action(
+                    ctx.show_cursor, &points, opts.duration, matches!(route, Route::Takeover),
+                    || ctx.with_input(route, |s, stop| s.drag(&points, opts, stop)),
+                );
                 self.pointer_focus_changed(ctx, pending, &result, false);
                 result
             }

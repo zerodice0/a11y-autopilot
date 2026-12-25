@@ -286,8 +286,18 @@ impl Provider for Wayland {
             let deadline = Instant::now() + SNAPSHOT_TIME;
             let mut remaining = LIMIT;
             for mime in types {
-                if before.contains_key(&mime) { continue; }
-                let data = self.receive(&offer, mime.clone(), deadline, remaining)?;
+                if is_selection_metadata(&mime) || before.contains_key(&mime) { continue; }
+                let data = self.receive(&offer, mime.clone(), deadline, remaining).map_err(|err| {
+                    if err.kind == ErrorKind::Busy {
+                        let name: String = mime.chars().take(160).collect();
+                        BackendError::new(
+                            ErrorKind::Busy,
+                            format!("clipboard format {name:?} did not finish before the deadline; the clipboard was not replaced"),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
                 remaining -= data.len();
                 before.insert(mime, Arc::new(data));
             }

@@ -180,6 +180,7 @@ pub struct FakeState {
     pub menus_on_input: HashMap<String, Vec<usize>>,
     pub prepared_apps: Vec<String>,
     pub guarded_apps: Vec<Option<String>>,
+    pub read_guarded_apps: Vec<Option<String>>,
     pub operation_state_notes: Vec<&'static str>,
     /// Offer `quick_apps`, where the apps with these pids show no window.
     pub quick_without_windows: Option<Vec<u32>>,
@@ -1285,6 +1286,14 @@ impl Backend for FakeBackend {
 
     fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
         self.with(|s| s.guarded_apps.push(app.map(|a| a.name.clone())));
+        Box::new(FakeGuard {
+            polls: AtomicUsize::new(0),
+            script: self.guard.clone(),
+        })
+    }
+
+    fn read_input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+        self.with(|s| s.read_guarded_apps.push(app.map(|a| a.name.clone())));
         Box::new(FakeGuard {
             polls: AtomicUsize::new(0),
             script: self.guard.clone(),

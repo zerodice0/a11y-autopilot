@@ -53,19 +53,25 @@ fn same_frame<B: Backend>(backend: &B, win: &WindowInfo<B::Element>, original: R
     Ok(())
 }
 
+fn interruption_reason(interruption: Interruption) -> StopReason {
+    match interruption {
+        Interruption::UserIntervened => StopReason::UserIntervened,
+        Interruption::UserAbort => StopReason::UserAbort,
+    }
+}
+
 fn monitor(guard: &mut dyn InputGuard, session: &mut dyn InputSession) -> Result<(), Flow> {
     if let Some(interruption) = guard.poll() {
-        return Err(Flow::Stop(match interruption {
-            Interruption::UserIntervened => StopReason::UserIntervened,
-            Interruption::UserAbort => StopReason::UserAbort,
-        }));
+        return Err(Flow::Stop(interruption_reason(interruption)));
     }
     if !guard.can_watch_held() {
         return Err(fail("takeover_unavailable", "cannot monitor user input during a held gesture"));
     }
     session.gesture_check().map_err(|err| {
         if err.kind == TakeoverErrorKind::Stopped {
-            Flow::Stop(StopReason::UserIntervened)
+            // The native check can see input after the preceding poll. Recover
+            // the latched reason instead of guessing which event stopped it.
+            Flow::Stop(guard.poll().map_or(StopReason::UserIntervened, interruption_reason))
         } else {
             takeover_flow(&err, "gesture")
         }
@@ -375,7 +381,7 @@ impl<B: Backend> ActiveGesture<B> {
         cancel: &CancelToken,
     ) -> Result<(Vec<GestureScreenshot>, Vec<String>), ToolError> {
         let guard = std::mem::replace(&mut self.guard, Box::new(crate::backend::NoGuard));
-        let mut ctx = RunCtx::new(self.current.clone(), cancel, guard, engine.cfg.default_settle);
+        let mut ctx = RunCtx::new(self.current.clone(), cancel, guard, false, engine.cfg.default_settle);
         ctx.show_cursor = self.cursor.is_some();
         ctx.takeover = std::mem::replace(&mut self.takeover, SessionSlot::NotStarted);
         let result = engine.gesture_steps(&mut ctx, &mut self.motion, steps, self.deadline).and_then(|()| {

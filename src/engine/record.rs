@@ -99,9 +99,13 @@ impl<B: Backend> Engine<B> {
         }
         check_cancelled(cancel)?;
         // The backend can fetch frames between calls to the sampler.
+        let overlay_area = match target {
+            CaptureTarget::Display(display) => Some(display.bounds),
+            CaptureTarget::Window(_) => None,
+        };
         let hidden = self
             .overlay
-            .hide()
+            .hide(overlay_area)
             .map_err(|e| ToolError::new("overlay_unavailable", e))?;
         let cancelled = || cancel.is_cancelled();
         let mut stream = self.backend.capture_stream(

@@ -4059,6 +4059,30 @@ fn a_stop_while_a_key_is_held_releases_input_and_ends_both_sessions_under_the_lo
 }
 
 #[test]
+fn read_only_plan_keeps_its_guard_when_switching_windows() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let editor = fake.add_app_window("Editor", None, "editor", "Document");
+    fake.with(|s| {
+        let notes = s.add_node(Some(editor), "text field", Some("Notes"));
+        s.nodes[notes].value = Some("observed document".into());
+    });
+    let e = engine(fake, "read-guard-rebind");
+    let _other_input = e.lock.acquire(Duration::ZERO, || false).unwrap();
+    let report = run(&e, json!({"app":"Calculator", "items":[{"steps":[
+        {"op":"wait","ms":0},
+        {"op":"window","app":"Editor","timeoutMs":0},
+        {"op":"read","target":{"name":"Notes"},"as":"document"},
+    ]}]}));
+    assert_eq!(report.reads["document"], "observed document");
+    assert!(report.stopped.is_none(), "{report:?}");
+    e.backend.with(|s| {
+        assert!(s.guarded_apps.is_empty(), "a read must not take over the delivery watcher");
+        assert_eq!(s.read_guarded_apps, [Some("Calculator".into()), Some("Editor".into())]);
+    });
+}
+
+#[test]
 fn a_window_step_ends_the_old_sessions_and_later_items_use_the_new_app() {
     let fake = FakeBackend::new();
     calc_with_frames(&fake);

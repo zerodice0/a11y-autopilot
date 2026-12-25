@@ -30,12 +30,13 @@ pub use guard::{input_guard, input_watch_support};
 pub(super) fn control_guard() -> Box<dyn crate::backend::InputGuard> {
     guard::control_guard()
 }
-pub(super) use guard::idle_check;
+pub(super) use guard::{idle_check, read_input_guard};
 pub(crate) use guard::release_guard_event;
 pub use input::begin;
+pub(crate) use input::DEFAULT_DRAG_DURATION;
 pub(super) use transport::connect;
 pub(super) use wayland::XWaylandText;
-pub(super) use windows::screen_window_owner;
+pub(super) use windows::{screen_window_owner, watch_windows};
 pub use windows::{
     bring_here, displays, menu_properties, native_frame, native_windows, window_states,
 };

@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use x11rb::protocol::xproto::{self, Window};
+use x11rb::protocol::xproto::{self, ConnectionExt as _, Window};
 
 use super::super::{native, password::PasswordCheck};
 use super::{guard, keymap, scan_password_fields, windows::Xserver, AtspiRef, Bus, PasswordScan};
 use crate::backend::takeover::{
-    Button, ClickOpts, DragOpts, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
+    Button, ClickOpts, DragOpts, GestureKey, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
     TakeoverErrorKind as Kind, TextTransaction,
 };
 use crate::backend::x11_logic::{
@@ -61,6 +61,9 @@ pub struct X11Takeover {
     password_scan: Option<FocusScan>,
     text: Option<keymap::Prepared>,
     notes: Vec<String>,
+    gesture: Held,
+    gesture_keys: Vec<(GestureKey, Vec<u8>)>,
+    gesture_tracking: bool,
 }
 
 /// Start a banner-backed XTest session. Screen sessions leave focus alone.
@@ -119,10 +122,15 @@ pub fn begin(
         .map(|d| d.bounds)
         .collect();
     let banner = Banner::start().map_err(|message| TakeoverError::new(Kind::Banner, message))?;
+    let server = Arc::new(server);
+    let feed = guard::current();
     let takeover = X11Takeover {
-        server: Arc::new(server),
+        gesture: Held::new(&server, &feed),
+        gesture_keys: Vec::new(),
+        gesture_tracking: false,
+        server,
         bus,
-        feed: guard::current(),
+        feed,
         target,
         monitors,
         banner: Some(banner),
@@ -470,19 +478,24 @@ fn wait_stop(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), Takeove
 }
 
 /// Releases everything in reverse order on every exit, including a panic.
-struct Held<'a> {
-    server: &'a Xserver,
-    feed: &'a Feed,
-    releases: Vec<(u8, u8)>,
+struct Held {
+    server: Arc<Xserver>,
+    feed: Feed,
+    releases: Vec<(u8, u8, Option<u64>)>,
 }
 
-impl<'a> Held<'a> {
-    fn new(server: &'a Xserver, feed: &'a Feed) -> Self {
+impl Held {
+    fn new(server: &Arc<Xserver>, feed: &Feed) -> Self {
         Self {
-            server,
-            feed,
+            server: Arc::clone(server),
+            feed: feed.clone(),
             releases: Vec::new(),
         }
+    }
+
+    fn arm(kind: u8, detail: u8) -> Result<Option<u64>, TakeoverError> {
+        crate::release_guard::record(|| Ok(serde_json::json!({"kind": kind, "detail": detail})))
+            .map_err(|err| TakeoverError::failed(format!("cannot guard the X11 release: {err}")))
     }
 
     fn down(&mut self, kind: u8, code: u8) -> Result<(), TakeoverError> {
@@ -491,9 +504,9 @@ impl<'a> Held<'a> {
         } else {
             BUTTON_RELEASE
         };
-        if !self.releases.contains(&(release, code)) {
-            self.releases.push((release, code));
-            guard::fake(self.server, self.feed, kind, code, (0, 0))
+        if !self.releases.iter().any(|&(k, c, _)| k == release && c == code) {
+            self.releases.push((release, code, Self::arm(release, code)?));
+            guard::fake(&self.server, &self.feed, kind, code, (0, 0))
                 .map_err(TakeoverError::failed)?;
         }
         Ok(())
@@ -505,34 +518,59 @@ impl<'a> Held<'a> {
         point: Point,
         button: u8,
     ) -> Result<(), TakeoverError> {
-        guard::fake_checked(
-            self.server,
-            self.feed,
-            BUTTON_PRESS,
-            button,
-            (0, 0),
-            |server| {
-                check_pointer_target(server, target, point)?;
-                if server.pointer() != Some(point) {
-                    return Err(TakeoverError::failed(
-                        "the pointer moved away from the checked point; no button was pressed",
-                    ));
-                }
-                self.releases.push((BUTTON_RELEASE, button));
-                Ok(())
-            },
-        )
+        self.down_checked(BUTTON_PRESS, BUTTON_RELEASE, button, |server| {
+            check_pointer_target(server, target, point)?;
+            if server.pointer() != Some(point) {
+                return Err(TakeoverError::failed(
+                    "the pointer moved away from the checked point; no button was pressed",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn down_checked(
+        &mut self,
+        press: u8,
+        release: u8,
+        code: u8,
+        check: impl FnOnce(&Xserver) -> Result<(), TakeoverError>,
+    ) -> Result<(), TakeoverError> {
+        if self.releases.iter().any(|&(kind, key, _)| kind == release && key == code) {
+            return Ok(());
+        }
+        guard::fake_checked(&self.server, &self.feed, press, code, (0, 0), |server| {
+            check(server)?;
+            self.releases.push((release, code, Self::arm(release, code)?));
+            Ok(())
+        })
     }
 
     fn down_keys(&mut self, keys: &[u8]) -> Result<(), TakeoverError> {
         keys.iter().try_for_each(|&key| self.down(KEY_PRESS, key))
     }
 
+    fn send_release(&mut self, i: usize) -> Result<(), TakeoverError> {
+        let (kind, code, armed) = self.releases[i];
+        guard::fake(&self.server, &self.feed, kind, code, (0, 0))
+            .map_err(TakeoverError::failed)?;
+        self.releases.remove(i);
+        if let Some(id) = armed {
+            crate::release_guard::forget(id);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, kind: u8, code: u8) -> Result<(), TakeoverError> {
+        if let Some(i) = self.releases.iter().rposition(|&(k, c, _)| k == kind && c == code) {
+            self.send_release(i)?;
+        }
+        Ok(())
+    }
+
     fn release_last(&mut self) -> Result<(), TakeoverError> {
-        if let Some(&(kind, code)) = self.releases.last() {
-            guard::fake(self.server, self.feed, kind, code, (0, 0))
-                .map_err(TakeoverError::failed)?;
-            self.releases.pop();
+        if let Some(i) = self.releases.len().checked_sub(1) {
+            self.send_release(i)?;
         }
         Ok(())
     }
@@ -540,21 +578,15 @@ impl<'a> Held<'a> {
     fn release_all(&mut self) -> Result<(), TakeoverError> {
         let mut error = None;
         for i in (0..self.releases.len()).rev() {
-            let (kind, code) = self.releases[i];
-            match guard::fake(self.server, self.feed, kind, code, (0, 0)) {
-                Ok(()) => {
-                    self.releases.remove(i);
-                }
-                Err(reason) => {
-                    error.get_or_insert_with(|| TakeoverError::failed(reason));
-                }
+            if let Err(reason) = self.send_release(i) {
+                error.get_or_insert(reason);
             }
         }
         error.map_or(Ok(()), Err)
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for Held {
     fn drop(&mut self) {
         let _ = self.release_all();
     }
@@ -755,6 +787,104 @@ impl InputSession for X11Takeover {
         held.release_all()
     }
 
+    fn hold_keys(
+        &mut self,
+        combos: &[KeyCombo],
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.ready(true)?;
+        let map = self.server.keymap().map_err(TakeoverError::failed)?;
+        let mut keys = Vec::new();
+        for combo in combos {
+            keys.extend(held_keys(&map, combo.modifiers, &[combo.key])?);
+        }
+        wait_stop(Duration::ZERO, stop)?;
+        let mut held = Held::new(&self.server, &self.feed);
+        held.down_keys(&keys)?;
+        wait_stop(hold.max(KEY_HOLD), stop)?;
+        held.release_all()
+    }
+
+    fn gesture_check(&mut self) -> Result<(), TakeoverError> {
+        if !self.gesture_tracking {
+            guard::track_held(&self.feed, true)?;
+            self.gesture_tracking = true;
+        }
+        self.ready(true)?;
+        if let Some(last) = self.last_pointer.or(self.previous_pointer) {
+            if self.server.pointer() != Some(last) {
+                return Err(TakeoverError::new(Kind::Stopped, "the user moved the pointer"));
+            }
+        }
+        Ok(())
+    }
+
+    fn gesture_button(
+        &mut self,
+        button: Button,
+        down: bool,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        let code = button_code(button);
+        if !down {
+            return self.gesture.release(BUTTON_RELEASE, code);
+        }
+        wait_stop(Duration::ZERO, stop)?;
+        self.gesture_check()?;
+        let point = self
+            .server
+            .pointer()
+            .ok_or_else(|| TakeoverError::failed("cannot read the current X11 pointer"))?;
+        self.gesture.down_pointer(self.target.as_ref(), point, code)
+    }
+
+    fn gesture_key(&mut self, key: GestureKey, down: bool) -> Result<(), TakeoverError> {
+        if down {
+            self.gesture_check()?;
+            let (modifiers, keycode) = key.parts();
+            let codes = pointer_keys(&self.server, modifiers, keycode.as_slice())?;
+            let target = self.target.as_ref().map(|target| target.window);
+            for &code in &codes {
+                self.gesture.down_checked(KEY_PRESS, KEY_RELEASE, code, |server| {
+                    if let Some(target) = target {
+                        let active = server.active_window();
+                        let focus = server.keyboard_window().map_err(TakeoverError::failed)?;
+                        if active != Some(target) || focus != Some(target) {
+                            return Err(TakeoverError::new(Kind::FocusLost, "the X11 gesture window lost keyboard focus"));
+                        }
+                    }
+                    let failed = |err| TakeoverError::failed(format!("cannot verify the X11 key state: {err}"));
+                    let keys = server.conn.query_keymap().map_err(|err| failed(err.to_string()))?
+                        .reply().map_err(|err| failed(err.to_string()))?.keys;
+                    if keys[usize::from(code / 8)] & (1 << (code % 8)) != 0 {
+                        return Err(TakeoverError::failed("the user is already holding that X11 key"));
+                    }
+                    Ok(())
+                })?;
+            }
+            self.gesture_keys.push((key, codes));
+        } else if let Some(i) = self.gesture_keys.iter().position(|(held, _)| *held == key) {
+            let (_, codes) = self.gesture_keys.remove(i);
+            for code in codes.into_iter().rev() {
+                if !self.gesture_keys.iter().any(|(_, keys)| keys.contains(&code)) {
+                    self.gesture.release(KEY_RELEASE, code)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gesture_release(&mut self) -> Result<(), TakeoverError> {
+        self.gesture_keys.clear();
+        let result = self.gesture.release_all();
+        if std::mem::take(&mut self.gesture_tracking) {
+            result.and(guard::track_held(&self.feed, false))
+        } else {
+            result
+        }
+    }
+
     fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         self.text = None;
         if !text.is_empty() {
@@ -805,6 +935,9 @@ impl InputSession for X11Takeover {
         let Some(mut banner) = self.banner.take() else {
             return Vec::new();
         };
+        if let Err(error) = self.gesture_release() {
+            self.notes.push(error.message);
+        }
         banner.stop();
         if let Some(previous) = self.previous_active.take() {
             if self

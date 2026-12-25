@@ -3,6 +3,7 @@
 mod process;
 mod rpc;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -169,7 +170,7 @@ fn add_warning(data: &mut Value, warning: String) {
 
 pub(crate) fn route<B: Backend>(
     desktop: &Desktop,
-    engine: &Engine<B>,
+    engine: &Arc<Engine<B>>,
     name: &str,
     args: &Value,
     cancel: &CancelToken,
@@ -236,7 +237,7 @@ pub(crate) fn route<B: Backend>(
     }
     if name != "desktop_clipboard" {
         if let (Some(app), Some(generation)) = (args["app"].as_str(), desktop.generation()) {
-            let local = tools::call(engine, name, args, cancel).unwrap();
+            let local = tools::call_session(engine, name, args, cancel).unwrap();
             let error = local.structured.as_ref().and_then(|v| v["error"].as_str());
             // Some tools parse refs and frames before looking for the app. A
             // host validation error still permits fallback if no host app

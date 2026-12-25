@@ -83,9 +83,8 @@ fn main() -> ExitCode {
         Some(banner::SUBCOMMAND) => {
             return banner::run_child(args.next().as_deref() == Some("--worker"));
         }
-        #[cfg(target_os = "macos")]
-        Some(a11y_autopilot::backend::macos::release_guard::SUBCOMMAND) => {
-            return a11y_autopilot::backend::macos::release_guard::run_child();
+        Some(a11y_autopilot::release_guard::SUBCOMMAND) => {
+            return a11y_autopilot::release_guard::run_child();
         }
         Some(a11y_autopilot::overlay::SUBCOMMAND) => return a11y_autopilot::overlay::run_child(),
         #[cfg(target_os = "linux")]

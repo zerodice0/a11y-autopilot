@@ -24,6 +24,8 @@ pub mod overlay;
 #[doc(hidden)]
 pub mod private;
 mod policy;
+#[doc(hidden)]
+pub mod release_guard;
 pub mod roles;
 pub mod safety;
 pub mod setup;

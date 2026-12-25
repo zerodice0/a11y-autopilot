@@ -69,13 +69,16 @@ const LISTEN_ONLY: u32 = 1;
 const LEFT_MOUSE_DOWN: u32 = 1;
 const LEFT_MOUSE_UP: u32 = 2;
 const RIGHT_MOUSE_DOWN: u32 = 3;
+const RIGHT_MOUSE_UP: u32 = 4;
 const MOUSE_MOVED: u32 = 5;
 const LEFT_MOUSE_DRAGGED: u32 = 6;
 const RIGHT_MOUSE_DRAGGED: u32 = 7;
 const KEY_DOWN: u32 = 10;
+const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
 const SCROLL_WHEEL: u32 = 22;
 const OTHER_MOUSE_DOWN: u32 = 25;
+const OTHER_MOUSE_UP: u32 = 26;
 const OTHER_MOUSE_DRAGGED: u32 = 27;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
@@ -126,6 +129,8 @@ struct Shared {
     tap: AtomicPtr<c_void>,
     /// Nanoseconds since `started` of the last re-enable (+1; 0 = never).
     last_reenable: AtomicU64,
+    /// Includes motions and releases anywhere while buttons or keys may stay down.
+    held: AtomicBool,
     /// Asks the tap thread to shut down.
     stop: AtomicBool,
     last_key_or_click: AtomicU64,
@@ -142,6 +147,7 @@ impl Shared {
             last_esc: AtomicU64::new(0),
             tap: AtomicPtr::new(std::ptr::null_mut()),
             last_reenable: AtomicU64::new(0),
+            held: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             last_key_or_click: AtomicU64::new(0),
         }
@@ -173,7 +179,7 @@ impl Shared {
     }
 
     fn human_event(&self, front: Option<u32>) {
-        if self.target_pid.is_none() || front == self.target_pid {
+        if self.held.load(Ordering::Relaxed) || self.target_pid.is_none() || front == self.target_pid {
             self.events.fetch_add(1, Ordering::SeqCst);
         } else if front.is_none() {
             self.unclassified.fetch_add(1, Ordering::SeqCst);
@@ -264,6 +270,15 @@ extern "C" fn tap_callback(
             if ours {
                 // SAFETY: the event is still borrowed by the tap.
                 SYNTHETIC_RELEASE.store(unsafe { CGEventGetTimestamp(event) }, Ordering::Release);
+            } else if shared.held.load(Ordering::Relaxed)
+                && !unsafe { posted_by_this_server(event) }
+            {
+                shared.human_event(None);
+            }
+        }
+        KEY_UP | RIGHT_MOUSE_UP | OTHER_MOUSE_UP => {
+            if shared.held.load(Ordering::Relaxed) && !unsafe { posted_by_this_server(event) } {
+                shared.human_event(None);
             }
         }
         FLAGS_CHANGED => {
@@ -271,6 +286,9 @@ extern "C" fn tap_callback(
             if !unsafe { posted_by_this_server(event) } {
                 shared.mark_activity();
                 USER_CHOICES.fetch_add(1, Ordering::Release);
+                if shared.held.load(Ordering::Relaxed) {
+                    shared.human_event(None);
+                }
             }
         }
         MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED
@@ -364,11 +382,14 @@ impl Drop for TapSession {
 /// then take everything down again.
 fn run_tap_thread(shared: Arc<Shared>, ready: mpsc::Sender<Result<usize, String>>) {
     let mask: u64 = (1 << KEY_DOWN)
+        | (1 << KEY_UP)
         | (1 << FLAGS_CHANGED)
         | (1 << LEFT_MOUSE_DOWN)
         | (1 << LEFT_MOUSE_UP)
         | (1 << RIGHT_MOUSE_DOWN)
+        | (1 << RIGHT_MOUSE_UP)
         | (1 << OTHER_MOUSE_DOWN)
+        | (1 << OTHER_MOUSE_UP)
         | (1 << MOUSE_MOVED)
         | (1 << LEFT_MOUSE_DRAGGED)
         | (1 << RIGHT_MOUSE_DRAGGED)
@@ -489,6 +510,14 @@ impl EventTapGuard {
 }
 
 impl InputGuard for EventTapGuard {
+    fn can_watch_held(&self) -> bool {
+        self.warnings.is_empty() && !synth::secure_input_enabled()
+    }
+
+    fn set_held(&mut self, held: bool) {
+        self.session.shared.held.store(held, Ordering::Relaxed);
+    }
+
     fn poll(&mut self) -> Option<Interruption> {
         let shared = &self.session.shared;
         if shared.aborts.load(Ordering::SeqCst) != self.seen_aborts {

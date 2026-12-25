@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::banner::KeyboardLayout;
 use super::remote_screen::RemoteScreen;
 use crate::backend::takeover::{
-    Button, ClickOpts, DragOpts, StopCheck, TakeoverError, TakeoverErrorKind,
+    Button, ClickOpts, DragOpts, GestureKey, StopCheck, TakeoverError, TakeoverErrorKind,
 };
 
 use core_foundation_sys::base::CFRelease;
@@ -85,6 +85,7 @@ extern "C" {
     fn CGEventSetLocation(event: CgEventRef, location: CgPoint);
     fn CGEventGetLocation(event: CgEventRef) -> CgPoint;
     fn CGEventGetType(event: CgEventRef) -> u32;
+    fn CGEventGetFlags(event: CgEventRef) -> u64;
     fn CGEventGetIntegerValueField(event: CgEventRef, field: u32) -> i64;
     fn CGEventCreateData(allocator: *const c_void, event: CgEventRef) -> *const c_void;
     fn CGEventCreateFromData(allocator: *const c_void, data: *const c_void) -> CgEventRef;
@@ -441,15 +442,32 @@ impl Event {
         // SAFETY: immutable CFData stays alive until the Create call returns.
         let raw = unsafe { CGEventCreateFromData(std::ptr::null(), data.as_CFTypeRef().cast()) };
         let event = Self::new(raw, "release").ok()?;
-        // SAFETY: `event` owns a valid CGEvent. Only up events are accepted from the pipe.
-        matches!(unsafe { CGEventGetType(event.0) }, 2 | 4 | 11 | 26).then_some(event)
+        // SAFETY: `event` owns a valid CGEvent. Accept only button/key releases,
+        // including a known modifier's flagsChanged with its flag cleared.
+        let release = unsafe {
+            match CGEventGetType(event.0) {
+                2 | 4 | 11 | 26 => true,
+                12 => {
+                    let mask = match CGEventGetIntegerValueField(event.0, 9) {
+                        55 => FLAG_COMMAND,
+                        56 => FLAG_SHIFT,
+                        58 => FLAG_ALTERNATE,
+                        59 => FLAG_CONTROL,
+                        _ => return None,
+                    };
+                    CGEventGetFlags(event.0) & mask == 0
+                }
+                _ => false,
+            }
+        };
+        release.then_some(event)
     }
 
     pub(super) fn physical_input_held(&self) -> bool {
         // SAFETY: 1 is the hardware HID source state. Field 9 holds the virtual key code.
         unsafe {
             match CGEventGetType(self.0) {
-                11 => CGEventSourceKeyState(1, CGEventGetIntegerValueField(self.0, 9) as u16),
+                11 | 12 => CGEventSourceKeyState(1, CGEventGetIntegerValueField(self.0, 9) as u16),
                 2 | 4 | 26 => CGEventSourceButtonState(
                     1,
                     CGEventGetIntegerValueField(self.0, FIELD_BUTTON) as u32,
@@ -719,8 +737,15 @@ impl Drop for Source {
     }
 }
 
+enum GestureHeld {
+    Key(GestureKey, u64, Held),
+    Button(Mouse, Held),
+}
+
 /// Posts synthetic events from a private source.
 pub struct Synth {
+    gesture: Vec<GestureHeld>,
+    gesture_source: Option<Source>,
     source: Source,
     pub(super) remote: RemoteScreen,
 }
@@ -732,6 +757,8 @@ unsafe impl Send for Synth {}
 impl Synth {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
+            gesture: Vec::new(),
+            gesture_source: None,
             source: Source::new(SOURCE_STATE_PRIVATE)?,
             remote: RemoteScreen::None,
         })
@@ -1117,6 +1144,163 @@ impl Synth {
             held.0.push(Held::press(down, up, route, None, before)?);
         }
         Ok(held)
+    }
+
+    pub(super) fn press_many(
+        &self,
+        route: Route,
+        combos: &[KeyCombo],
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        let layout = read_layout(combos.iter().map(|combo| combo.key))?;
+        let mut events = Vec::with_capacity(combos.len());
+        for combo in combos {
+            let (code, flags) = self.remote_key(combo.key, combo.modifiers, layout.as_ref())?;
+            self.screen_sharing_modifiers(route, flags)?;
+            if !events.iter().any(|&(known, _, _)| known == code) {
+                events.push((code, flags, self.key_pair(code, flags)?));
+            }
+        }
+        let mut held = HeldKeys(Vec::with_capacity(events.len()));
+        for (_, flags, (down, up)) in events {
+            check_stop(stop)?;
+            self.screen_sharing_modifiers(route, flags)?;
+            held.0.push(Held::press(down, up, route, None, before)?);
+        }
+        pace(hold.max(KEY_HOLD), stop)?;
+        drop(held);
+        pace(TYPE_PACE, stop)
+    }
+
+    fn gesture_flags(&self) -> u64 {
+        self.gesture.iter().fold(0, |flags, event| match event {
+            GestureHeld::Key(_, mask, _) => flags | mask,
+            GestureHeld::Button(_, _) => flags,
+        })
+    }
+
+    pub(super) fn gesture_key(
+        &mut self,
+        key: GestureKey,
+        down: bool,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        if !down {
+            if let Some(index) = self.gesture.iter().position(|held| matches!(held, GestureHeld::Key(name, _, _) if *name == key)) {
+                self.gesture_lift(index);
+            }
+            return Ok(());
+        }
+        let (modifier, ordinary) = key.parts();
+        let mask = modifier_flags(modifier);
+        let flags = self.gesture_flags() | mask;
+        let (press, release) = if let Some(key) = ordinary {
+            let layout = read_layout(std::iter::once(key))?;
+            let (code, mapped) = self.remote_key(key, Modifiers::default(), layout.as_ref())?;
+            self.key_pair(code, mapped | flags)?
+        } else {
+            let code = if modifier.shift { 56 } else if modifier.ctrl { 59 } else if modifier.alt { 58 } else { 55 };
+            let press = self.key_event(code, true, flags)?;
+            let release = self.key_event(code, false, flags & !mask)?;
+            // SAFETY: flagsChanged is the Quartz key event for modifier transitions.
+            unsafe {
+                CGEventSetType(press.0, 12);
+                CGEventSetType(release.0, 12);
+            }
+            (press, release)
+        };
+        if release.physical_input_held() {
+            return Err(TakeoverError::failed("the user is already holding that key"));
+        }
+        let held = Held::press(press, release, Route::Hid, None, before)?;
+        self.gesture.push(GestureHeld::Key(key, mask, held));
+        Ok(())
+    }
+
+    pub(super) fn gesture_button(
+        &mut self,
+        button: Button,
+        down: bool,
+        at: Option<CgPoint>,
+        before: &mut Before<'_>,
+    ) -> Result<(), TakeoverError> {
+        if !down {
+            if let Some(index) = self.gesture.iter().position(|held| matches!(held, GestureHeld::Button(mouse, _) if mouse.button == button)) {
+                self.gesture_lift(index);
+            }
+            return Ok(());
+        }
+        let at = at.ok_or_else(|| TakeoverError::failed("the pointer position could not be verified"))?;
+        // SAFETY: 1 queries the hardware HID state; these are Quartz button numbers.
+        let code = match button { Button::Left => 0, Button::Right => 1, Button::Middle => 2 };
+        if unsafe { CGEventSourceButtonState(1, code) } {
+            return Err(TakeoverError::failed("the user is already holding that button"));
+        }
+        if self.gesture_source.is_none() {
+            self.gesture_source = Some(Source::new(0).map_err(TakeoverError::failed)?);
+        }
+        let source = self.gesture_source.as_ref().expect("gesture source").0;
+        let mouse = Mouse { button, flags: self.gesture_flags(), state: 1, number: i64::from(match button {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => 3,
+        }) };
+        let held = self.button_press(Route::Hid, at, mouse, source, before)?;
+        self.gesture.push(GestureHeld::Button(mouse, held));
+        Ok(())
+    }
+
+    pub(super) fn gesture_move(
+        &mut self,
+        at: CgPoint,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        check_stop(stop)?;
+        let flags = self.gesture_flags();
+        let mut dragged = false;
+        for index in 0..self.gesture.len() {
+            let GestureHeld::Button(mut mouse, ref held) = self.gesture[index] else { continue; };
+            let previous = held.at.unwrap_or(at);
+            mouse.flags = flags;
+            let source = self.gesture_source.as_ref().expect("gesture source").0;
+            let event = self.mouse(mouse.kinds().3, at, mouse, source)?;
+            event.field(FIELD_DELTA_X, (at.x - previous.x).round() as i64);
+            event.field(FIELD_DELTA_Y, (at.y - previous.y).round() as i64);
+            if let GestureHeld::Button(_, held) = &mut self.gesture[index] {
+                if let Some(id) = held.registration {
+                    super::release_guard::move_release(id, at).map_err(|err| {
+                        TakeoverError::failed(format!("could not guard the new gesture point: {err}"))
+                    })?;
+                }
+                held.at = Some(at);
+            }
+            event.post(Route::Hid, Some(at));
+            dragged = true;
+        }
+        if !dragged {
+            let mouse = Mouse { button: Button::Left, flags, state: 0, number: 0 };
+            self.mouse(MOUSE_MOVED, at, mouse, self.source.0)?.post(Route::Hid, Some(at));
+        }
+        wait_for_pointer(at, stop)
+    }
+
+    fn gesture_lift(&mut self, index: usize) {
+        let mut held = match self.gesture.remove(index) {
+            GestureHeld::Button(_, held) | GestureHeld::Key(_, _, held) => held,
+        };
+        if let Some(event) = &held.release {
+            event.flags(self.gesture_flags());
+        }
+        held.release();
+    }
+
+    pub(super) fn gesture_release(&mut self) {
+        while let Some(index) = self.gesture.len().checked_sub(1) {
+            self.gesture_lift(index);
+        }
+        self.gesture_source = None;
     }
 
     pub(super) fn press(

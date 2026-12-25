@@ -241,6 +241,12 @@ impl Watch {
 }
 
 impl InputGuard for Activity {
+    fn can_watch_held(&self) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|watch| {
+            watch.idle.is_some() && watch.observer.is_some()
+        })
+    }
+
     fn poll(&mut self) -> Option<Interruption> {
         self.interruption()
     }

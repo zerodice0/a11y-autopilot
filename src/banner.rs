@@ -84,11 +84,41 @@ pub struct Banner {
 }
 
 enum Active {
+    Borrowed(std::sync::Arc<Mutex<Banner>>),
     Worker(Worker),
     Legacy {
         child: Child,
         stdin: Option<ChildStdin>,
     },
+}
+
+pub(crate) struct BannerLease(std::sync::Arc<Mutex<Banner>>);
+
+thread_local! {
+    static LEASE: std::cell::RefCell<Option<std::sync::Arc<Mutex<Banner>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl BannerLease {
+    pub(crate) fn new(banner: Banner) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(banner)))
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.0.lock().unwrap().is_running()
+    }
+
+    pub(crate) fn with<T>(&self, action: impl FnOnce() -> T) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                LEASE.with_borrow_mut(|lease| *lease = None);
+            }
+        }
+        let _clear = Clear;
+        LEASE.with_borrow_mut(|lease| *lease = Some(self.0.clone()));
+        action()
+    }
 }
 
 struct Worker {
@@ -219,6 +249,7 @@ impl Banner {
     /// The child PID identifies this banner's overlay among other windows.
     pub(crate) fn pid(&self) -> Option<u32> {
         Some(match self.active.as_ref()? {
+            Active::Borrowed(banner) => return banner.lock().unwrap().pid(),
             Active::Worker(worker) => worker.child.id(),
             Active::Legacy { child, .. } => child.id(),
         })
@@ -226,6 +257,12 @@ impl Banner {
 
     /// Starts the banner process of this executable and waits until it shows.
     pub fn start() -> Result<Banner, String> {
+        if let Some(lease) = LEASE.with_borrow(Clone::clone) {
+            if !lease.lock().unwrap().is_running() {
+                return Err("the input control banner is no longer visible".into());
+            }
+            return Ok(Self { active: Some(Active::Borrowed(lease)) });
+        }
         let idle = IDLE.lock().unwrap().take();
         Self::start_with(idle, READY_TIMEOUT, || {
             let exe = std::env::current_exe()
@@ -320,6 +357,7 @@ impl Banner {
     /// Whether the banner process is still alive.
     pub fn is_running(&mut self) -> bool {
         let child = match self.active.as_mut() {
+            Some(Active::Borrowed(banner)) => return banner.lock().unwrap().is_running(),
             Some(Active::Worker(worker)) => &mut worker.child,
             Some(Active::Legacy { child, .. }) => child,
             None => return false,
@@ -349,7 +387,7 @@ impl Banner {
                 drop(stdin);
                 stop_child(&mut child);
             }
-            None => {}
+            Some(Active::Borrowed(_)) | None => {}
         }
     }
 }

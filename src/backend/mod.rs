@@ -442,6 +442,12 @@ pub enum Interruption {
 
 /// Watches for human input while a plan runs. Created per run, dropped at the end.
 pub trait InputGuard: Send {
+    fn set_held(&mut self, _held: bool) {}
+
+    fn can_watch_held(&self) -> bool {
+        self.warnings().is_empty()
+    }
+
     /// Called between steps; returns the reason to stop, if any.
     fn poll(&mut self) -> Option<Interruption>;
     /// Conditions that weaken the guard (e.g. missing permission).
@@ -470,6 +476,10 @@ pub enum SecureWrite<'a> {
 pub struct NoGuard;
 
 impl InputGuard for NoGuard {
+    fn can_watch_held(&self) -> bool {
+        false
+    }
+
     fn poll(&mut self) -> Option<Interruption> {
         None
     }
@@ -971,6 +981,20 @@ pub trait Backend: Send + Sync + 'static {
     /// Starts watching for human input while a plan runs against `app`, or
     /// against the whole screen (`None`: input anywhere is an intervention).
     fn input_guard(&self, app: Option<&AppInfo>) -> Box<dyn InputGuard>;
+
+    fn control_banner(&self) -> Result<Option<crate::banner::Banner>, TakeoverError> {
+        crate::banner::Banner::start()
+            .map(Some)
+            .map_err(|err| TakeoverError::new(takeover::TakeoverErrorKind::Banner, err))
+    }
+
+    fn control_guard(&self) -> Result<Box<dyn InputGuard>, TakeoverError> {
+        let guard = self.input_guard(None);
+        if !guard.can_watch_held() {
+            return Err(TakeoverError::unavailable("cannot monitor Escape during control"));
+        }
+        Ok(guard)
+    }
 
     /// Whether synthetic keyboard and pointer input can be sent in this desktop
     /// session. Checked before a plan with takeover steps runs, so that nothing

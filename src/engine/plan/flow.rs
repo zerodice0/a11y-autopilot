@@ -285,6 +285,16 @@ impl Slots<'_> {
             "setvalue" => self.fields(v, "", &["value"]),
             "set" => self.fields(v, "", &["value", "pattern"]),
             "key" => self.fields(v, "", &["key"]),
+            "gesture" => {
+                if let Some(steps) = v.get("steps").and_then(Value::as_array) {
+                    for (i, step) in steps.iter().enumerate() {
+                        let at = format!("/steps/{i}");
+                        self.fields(step, &at, &["key", "as"])?;
+                        self.selector(step, &at)?;
+                    }
+                }
+                Ok(())
+            }
             "paste" => self.fields(v, "", &["content"]),
             "window" => self.fields(v, "", &["title", "titlePattern"]),
             "wait" => v.get("until").map_or(Ok(()), |cond| self.expect(cond, "/until")),
@@ -333,7 +343,7 @@ fn with_template<T>(
         if slot.parts.iter().any(|part| matches!(part, Part::Var(..))) {
             // A variable may supply only the modifier part of a key chord, or
             // a regex literal in a context that rejects a dummy substitution.
-            let placeholder = if slot.pointer == "/key" { Some("a") }
+            let placeholder = if slot.pointer.ends_with("/key") { Some("a") }
                 else if slot.regex { Some("()") }
                 else { None };
             if let Some(s) = placeholder {

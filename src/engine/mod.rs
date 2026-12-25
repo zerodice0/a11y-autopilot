@@ -18,6 +18,7 @@ pub(crate) mod capture;
 pub(crate) mod find;
 pub(crate) mod frames;
 pub(crate) mod handles;
+pub(crate) mod held;
 pub(crate) mod menu;
 pub mod plan;
 pub(crate) mod record;
@@ -29,6 +30,7 @@ mod tracked;
 mod tree;
 
 pub use run::{Failure, RunReport, StopReason, Stopped};
+pub(crate) use run::GestureScreenshot;
 
 pub use find::WindowFilter;
 use frames::FrameTable;
@@ -60,6 +62,7 @@ pub struct Screenshot {
 pub struct ToolError {
     pub code: &'static str,
     pub message: String,
+    reason: Option<&'static str>,
 }
 
 impl ToolError {
@@ -67,11 +70,21 @@ impl ToolError {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
     }
 
+    pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
     pub fn to_json(&self) -> Value {
-        json!({ "error": self.code, "message": self.message })
+        let mut value = json!({ "error": self.code, "message": self.message });
+        if let Some(reason) = self.reason {
+            value["reason"] = json!(reason);
+        }
+        value
     }
 }
 
@@ -242,7 +255,7 @@ struct Observed {
 
 pub struct Engine<B: Backend> {
     pub(crate) backend: Arc<B>,
-    pub(crate) overlay: crate::overlay::Overlay<B>,
+    pub(crate) overlay: Arc<crate::overlay::Overlay<B>>,
     pub(crate) cfg: EngineConfig,
     pub(crate) policy: crate::policy::Policy,
     pub(crate) refs: Mutex<RefTable<B::Element>>,
@@ -252,6 +265,7 @@ pub struct Engine<B: Backend> {
     pub(crate) frames: Mutex<FrameTable>,
     pending_read: Mutex<Option<settle::Pending<B::Element>>>,
     pub(crate) lock: InputLock,
+    pub(crate) held: held::Held<B>,
 }
 
 fn parse_window_id(s: &str) -> Option<u32> {
@@ -262,7 +276,7 @@ impl<B: Backend> Engine<B> {
     pub fn new(backend: B, cfg: EngineConfig) -> Self {
         let lock = InputLock::new(cfg.lock_path.clone());
         let backend = Arc::new(backend);
-        let overlay = crate::overlay::Overlay::new(backend.clone());
+        let overlay = Arc::new(crate::overlay::Overlay::new(backend.clone()));
         Self {
             backend,
             overlay,
@@ -275,6 +289,7 @@ impl<B: Backend> Engine<B> {
             frames: Mutex::new(FrameTable::default()),
             pending_read: Mutex::new(None),
             lock,
+            held: held::Held::default(),
         }
     }
 

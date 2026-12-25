@@ -57,6 +57,8 @@ pub(super) struct Watch {
     xtest_keys: Vec<u16>,
     xtest_buttons: Vec<u16>,
     own_held_keys: HashSet<u8>,
+    strict: bool,
+    control: bool,
     escape: Option<u8>,
     last_escape: Option<u32>,
     interrupted: Option<Interruption>,
@@ -65,25 +67,28 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    fn start(app: Option<&AppInfo>) -> Result<Self, String> {
-        let server = Xserver::connect()?;
-        let minor = require_xi2(&server.conn)?;
-        let mask = EventMask {
-            deviceid: Device::ALL_MASTER.into(),
-            mask: vec![XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS],
-        };
+    fn select(server: &Xserver, strict: bool) -> Result<(), String> {
+        let mut events = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS;
+        if strict {
+            events |= XIEventMask::RAW_KEY_RELEASE | XIEventMask::RAW_BUTTON_RELEASE | XIEventMask::RAW_MOTION;
+        }
+        let mask = EventMask { deviceid: Device::ALL_MASTER.into(), mask: vec![events] };
         for root in &server.conn.setup().roots {
             x(
                 x(
-                    server
-                        .conn
-                        .xinput_xi_select_events(root.root, std::slice::from_ref(&mask)),
+                    server.conn.xinput_xi_select_events(root.root, std::slice::from_ref(&mask)),
                     "selecting XInput 2 raw events",
-                )?
-                .check(),
+                )?.check(),
                 "selecting XInput 2 raw events",
             )?;
         }
+        Ok(())
+    }
+
+    fn start(app: Option<&AppInfo>, control: bool) -> Result<Self, String> {
+        let server = Xserver::connect()?;
+        let minor = require_xi2(&server.conn)?;
+        Self::select(&server, false)?;
         let devices = x(
             x(
                 server.conn.xinput_xi_query_device(Device::ALL),
@@ -146,6 +151,8 @@ impl Watch {
             interrupted: None,
             warning,
             own_held_keys: HashSet::new(),
+            strict: false,
+            control,
             last_keyboard_or_click: None,
         })
     }
@@ -170,6 +177,15 @@ impl Watch {
                     false,
                     e.time,
                 ),
+                Event::XinputRawKeyRelease(e) if self.strict => (
+                    xproto::KEY_RELEASE_EVENT, e.sourceid, e.detail, false, e.time,
+                ),
+                Event::XinputRawButtonRelease(e) if self.strict => (
+                    xproto::BUTTON_RELEASE_EVENT, e.sourceid, e.detail, false, e.time,
+                ),
+                Event::XinputRawMotion(e) if self.strict => (
+                    xproto::MOTION_NOTIFY_EVENT, e.sourceid, 0, false, e.time,
+                ),
                 Event::PropertyNotify(e)
                     if e.window == self.server.root
                         && Some(e.atom) == self.server.active_property() =>
@@ -193,8 +209,8 @@ impl Watch {
             let Ok(detail) = u8::try_from(detail) else {
                 continue;
             };
-            let is_key = kind == xproto::KEY_PRESS_EVENT;
-            let xtest = if is_key {
+            let key_press = kind == xproto::KEY_PRESS_EVENT;
+            let xtest = if key_press || kind == xproto::KEY_RELEASE_EVENT {
                 &self.xtest_keys
             } else {
                 &self.xtest_buttons
@@ -204,13 +220,19 @@ impl Watch {
                 own_press = None;
                 continue;
             }
-            if xtest && is_key && repeat && self.own_held_keys.contains(&detail) {
+            if xtest && key_press && repeat && self.own_held_keys.contains(&detail) {
+                continue;
+            }
+            // A control watcher remains open across plans. Their XTEST presses
+            // use a different watching connection; never treat those as the
+            // user's physical Escape shortcut.
+            if self.control && xtest {
                 continue;
             }
             if let Some(last) = &mut self.last_keyboard_or_click {
                 *last = Instant::now();
             }
-            if is_key && !repeat && Some(detail) == self.escape {
+            if key_press && !repeat && Some(detail) == self.escape {
                 if self
                     .last_escape
                     .is_some_and(|last| time.wrapping_sub(last) <= ESC_WINDOW_MS)
@@ -221,11 +243,11 @@ impl Watch {
                     self.last_escape = Some(time);
                 }
             }
-            if self.interrupted.is_none()
-                && self.app.as_ref().is_none_or(|app| {
+            if !self.control && self.interrupted.is_none()
+                && (self.strict || self.app.as_ref().is_none_or(|app| {
                     self.target_active
                         .unwrap_or_else(|| target_is_active(&self.server, app))
-                })
+                }))
             {
                 self.interrupted = Some(Interruption::UserIntervened);
             }
@@ -241,7 +263,7 @@ impl Watch {
         check: Option<impl FnOnce(&Xserver) -> Result<(), TakeoverError>>,
     ) -> Result<(), TakeoverError> {
         let press = matches!(kind, xproto::KEY_PRESS_EVENT | xproto::BUTTON_PRESS_EVENT);
-        if !press && check.is_none() {
+        if !press && check.is_none() && !self.strict {
             let sent = send(&self.server, kind, detail, at);
             if kind == xproto::KEY_RELEASE_EVENT {
                 self.own_held_keys.remove(&detail);
@@ -261,12 +283,14 @@ impl Watch {
                 check(&self.server)?;
             }
             send(&self.server, kind, detail, at).map_err(TakeoverError::failed)?;
-            if press {
+            if press || self.strict {
                 self.drain(Some((kind, detail)))
                     .map_err(TakeoverError::failed)?;
             }
             if kind == xproto::KEY_PRESS_EVENT {
                 self.own_held_keys.insert(detail);
+            } else if kind == xproto::KEY_RELEASE_EVENT {
+                self.own_held_keys.remove(&detail);
             }
             Ok(())
         })();
@@ -308,6 +332,16 @@ pub(super) fn with_sender<T>(
 
 pub(super) fn current() -> Weak<Mutex<Watch>> {
     CURRENT.lock().unwrap().clone()
+}
+
+pub(super) fn track_held(feed: &Feed, enable: bool) -> Result<(), TakeoverError> {
+    let watch = feed.upgrade().ok_or_else(|| TakeoverError::unavailable("cannot monitor the held X11 input"))?;
+    let mut watch = watch.lock().unwrap();
+    if watch.strict != enable {
+        Watch::select(&watch.server, enable).map_err(TakeoverError::failed)?;
+        watch.strict = enable;
+    }
+    Ok(())
 }
 
 pub(super) fn interrupted(feed: &Weak<Mutex<Watch>>) -> bool {
@@ -372,6 +406,20 @@ fn ungrab(server: &Xserver) -> Result<(), TakeoverError> {
         .map_err(TakeoverError::failed)
 }
 
+pub(crate) fn release_guard_event(value: serde_json::Value) {
+    let Some(kind) = value["kind"].as_u64().and_then(|v| u8::try_from(v).ok()) else {
+        return;
+    };
+    let Some(detail) = value["detail"].as_u64().and_then(|v| u8::try_from(v).ok()) else {
+        return;
+    };
+    if matches!(kind, xproto::KEY_RELEASE_EVENT | xproto::BUTTON_RELEASE_EVENT) {
+        if let Ok(server) = Xserver::connect() {
+            let _ = send(&server, kind, detail, (0, 0));
+        }
+    }
+}
+
 fn send(server: &Xserver, kind: u8, detail: u8, at: (i16, i16)) -> Result<(), String> {
     let sent = x(
         server
@@ -424,7 +472,7 @@ impl InputGuard for Guard {
 }
 
 pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::backend::IdleCheck, String> {
-    let mut watch = Watch::start(None)?;
+    let mut watch = Watch::start(None, false)?;
     if require_xi2(&watch.server.conn)? == 0 {
         return Err("XInput 2.0 cannot observe input during another client's device grab".into());
     }
@@ -458,13 +506,21 @@ pub(in crate::backend::linux) fn idle_check(quiet: Duration) -> Result<crate::ba
 }
 
 pub fn input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {
+    create_guard(app, false)
+}
+
+pub(super) fn control_guard() -> Box<dyn InputGuard> {
+    create_guard(None, true)
+}
+
+fn create_guard(app: Option<&AppInfo>, control: bool) -> Box<dyn InputGuard> {
     let mut guard = Guard {
         watch: None,
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         warning: None,
     };
-    let started = Watch::start(app).and_then(|watch| {
+    let started = Watch::start(app, control).and_then(|watch| {
         let watch = Arc::new(Mutex::new(watch));
         let stop = Arc::clone(&guard.stop);
         let reader = Arc::clone(&watch);
@@ -484,7 +540,9 @@ pub fn input_guard(app: Option<&AppInfo>) -> Box<dyn InputGuard> {
                 }
             })
             .map_err(|e| format!("cannot start the XInput 2 monitor: {e}"))?;
-        *CURRENT.lock().unwrap() = Arc::downgrade(&watch);
+        if !control {
+            *CURRENT.lock().unwrap() = Arc::downgrade(&watch);
+        }
         Ok((watch, worker))
     });
     match started {

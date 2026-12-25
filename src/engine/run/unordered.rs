@@ -94,8 +94,11 @@ impl<B: Backend> Engine<B> {
             reads: BTreeMap::new(),
             flow: PlanFlow::default(),
             warnings: Vec::new(),
+            screenshots: Vec::new(),
             idle: IdleWait::default(),
             lease: None,
+            shared_lease: false,
+            recover_input: false,
         };
         let worker = || {
             let mut completed = Vec::new();

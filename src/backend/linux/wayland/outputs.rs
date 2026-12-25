@@ -93,8 +93,8 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
             wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. }
                 if flags.contains(wl_output::Mode::Current) && width > 0 && height > 0 => output.mode = Some((width, height)),
             wl_output::Event::Geometry { transform: WEnum::Value(transform), .. } => {
-                use wl_output::Transform::*;
-                output.rotated = matches!(transform, _90 | _270 | Flipped90 | Flipped270);
+                use wl_output::Transform as T;
+                output.rotated = matches!(transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270);
             }
             _ => (),
         }

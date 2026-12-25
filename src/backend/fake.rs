@@ -14,6 +14,7 @@ use super::{
     ReadOpts, Rect, Reports, ScreenHit, SecureWrite, SessionTarget, States, StopCheck, TakeoverError,
     TakeoverErrorKind, TextUnit, Tree, TreeNode, ValueArg, ValueRead, WindowInfo, WindowState,
 };
+use super::takeover::{Button, GestureKey};
 use crate::image::Pixels;
 use crate::keys::{KeyCombo, Modifiers};
 use crate::lock::InputLock;
@@ -436,6 +437,7 @@ struct FakeSession {
     background: bool,
     ended: bool,
     keep_front: bool,
+    gesture: Vec<String>,
 }
 
 impl FakeSession {
@@ -507,6 +509,16 @@ impl FakeSession {
                 TakeoverErrorKind::Offscreen,
                 "the point is not on any screen",
             ))
+        }
+    }
+
+    fn gesture_input(&mut self, input: String, down: bool) {
+        if down {
+            self.record(format!("down:{input}"));
+            self.gesture.push(input);
+        } else if let Some(index) = self.gesture.iter().position(|held| *held == input) {
+            self.gesture.remove(index);
+            self.record(format!("up:{input}"));
         }
     }
 
@@ -629,6 +641,32 @@ impl InputSession for FakeSession {
         Ok(())
     }
 
+    fn gesture_check(&mut self) -> Result<(), TakeoverError> {
+        self.check(true)
+    }
+
+    fn gesture_button(
+        &mut self,
+        button: Button,
+        down: bool,
+        _stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.gesture_input(format!("{button:?}"), down);
+        Ok(())
+    }
+
+    fn gesture_key(&mut self, key: GestureKey, down: bool) -> Result<(), TakeoverError> {
+        self.gesture_input(format!("{key:?}"), down);
+        Ok(())
+    }
+
+    fn gesture_release(&mut self) -> Result<(), TakeoverError> {
+        while let Some(input) = self.gesture.pop() {
+            self.record(format!("up:{input}"));
+        }
+        Ok(())
+    }
+
     fn hold_keys(
         &mut self,
         keys: &[KeyCombo],
@@ -714,6 +752,7 @@ impl InputSession for FakeSession {
             return Vec::new();
         }
         self.ended = true;
+        let _ = self.gesture_release();
         let mut s = self.state.lock().unwrap();
         if self.background {
             s.takeover.events.push("background:stop".into());
@@ -1265,6 +1304,10 @@ impl Backend for FakeBackend {
         Ok(node.frame)
     }
 
+    fn control_banner(&self) -> Result<Option<crate::banner::Banner>, TakeoverError> {
+        Ok(None)
+    }
+
     fn begin_takeover(
         &self,
         target: SessionTarget<'_, FakeEl>,
@@ -1303,6 +1346,7 @@ impl Backend for FakeBackend {
             background: false,
             ended: false,
             keep_front: false,
+            gesture: Vec::new(),
         }))
     }
 
@@ -1335,6 +1379,7 @@ impl Backend for FakeBackend {
             background: true,
             ended: false,
             keep_front: false,
+            gesture: Vec::new(),
         }))
     }
 }

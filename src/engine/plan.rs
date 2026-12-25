@@ -12,14 +12,16 @@ use crate::backend::{Button, ClickOpts, DragOpts, InsertAt, ValueArg};
 use crate::keys::{Key, KeyCombo, Modifiers};
 
 mod flow;
+mod gesture;
 
-pub use flow::{Assignment, FlowOp, Keys, Predicate, Repeat, Source, Template};
 pub(crate) use flow::{MAX_STEPS, parse_find};
+pub use flow::{Assignment, FlowOp, Keys, Predicate, Repeat, Source, Template};
+pub use gesture::{parse_gesture_steps, GestureMove, GestureStep};
 
 pub const MAX_WAIT_MS: u64 = 60_000;
 pub const MAX_TYPE_CHARS: usize = 10_000;
 const MAX_HOLD_MS: u64 = 100_000;
-const OPS: &str = "activate, bringHere, click, drag, focus, forEach, if, insertText, key, menu, move, paste, perform, press, read, repeat, scroll, selectText, set, setValue, type, wait, window";
+const OPS: &str = "activate, bringHere, click, drag, focus, forEach, gesture, if, insertText, key, menu, move, paste, perform, press, read, repeat, scroll, selectText, set, setValue, type, wait, window";
 const STATES: &str =
     "checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused, exists, gone";
 
@@ -222,6 +224,7 @@ pub enum Op {
         opts: ClickOpts,
     },
     Move(Point),
+    Gesture(Vec<GestureStep>),
     Drag {
         path: Vec<Point>,
         opts: DragOpts,
@@ -284,6 +287,7 @@ impl Step {
             Op::Sleep(_) | Op::Until { .. } => "wait",
             Op::Click { .. } => "click",
             Op::Move(_) => "move",
+            Op::Gesture(_) => "gesture",
             Op::Drag { .. } => "drag",
             Op::Scroll { .. } => "scroll",
             Op::Key { .. } => "key",
@@ -312,6 +316,7 @@ impl Step {
                     point.needs_window()
                 }
                 Op::Drag { path, .. } => path.iter().any(Point::needs_window),
+                Op::Gesture(_) => true,
                 Op::Until { expect, .. } => matches!(expect, Expect::Element { .. }),
                 Op::Key { .. } | Op::Type(_) | Op::Paste { .. } | Op::Sleep(_) | Op::Window { .. } => false,
                 Op::Flow(flow) if matches!(flow.as_ref(), FlowOp::Set { source: Assignment::Literal(_), .. }) => false,
@@ -387,6 +392,13 @@ impl RunArgs {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn reads_only(&self) -> bool {
+        self.items.iter().flat_map(|i| &i.steps).all(|step| {
+            !step.any(&|step| !matches!(step.op,
+                Op::Read(_) | Op::Sleep(_) | Op::Until { .. } | Op::Window { .. } | Op::Flow(_)))
+        })
     }
 
     /// Whether a mandatory step requires takeover, rather than permitting it as a fallback.
@@ -824,6 +836,13 @@ pub(super) fn parse_step(v: &Value, p: &str, automatic_delivery: bool) -> Result
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{p}.op: required ({OPS})"))?;
     let lower = name.to_ascii_lowercase();
+    if lower == "gesture" {
+        if let Some(field) = o.keys().find(|field| !matches!(field.as_str(), "op" | "steps" | "takeover" | "optional")) {
+            return Err(format!("{p}.{field}: not allowed on gesture"));
+        }
+    } else if o.contains_key("steps") {
+        return Err(format!("{p}.steps: only gesture takes nested steps"));
+    }
     let delivery = Delivery {
         background: bool_field(o, "background", p)?,
         takeover: bool_field(o, "takeover", p)?,
@@ -845,7 +864,7 @@ pub(super) fn parse_step(v: &Value, p: &str, automatic_delivery: bool) -> Result
         if delivery.background {
             return Err(format!("{p}.background: not allowed on {name}"));
         }
-        if matches!(lower.as_str(), "activate" | "bringhere") {
+        if matches!(lower.as_str(), "activate" | "bringhere" | "gesture") {
             if !(delivery.takeover || automatic_delivery && lower == "activate") {
                 return Err(format!("{p}.takeover: {name} needs \"takeover\": true"));
             }
@@ -890,6 +909,13 @@ pub(super) fn parse_step(v: &Value, p: &str, automatic_delivery: bool) -> Result
             }
         }
         "move" => Op::Move(point(o, target.take(), p)?),
+        "gesture" => {
+            let steps = parse_gesture_steps(field(o, "steps", p)?, &format!("{p}.steps"))?;
+            if steps.is_empty() {
+                return Err(format!("{p}.steps: an inline gesture needs at least one step"));
+            }
+            Op::Gesture(steps)
+        }
         "drag" => Op::Drag {
             path: drag_path(o, p)?,
             opts: DragOpts {

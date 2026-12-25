@@ -18,6 +18,9 @@ Scenarios (all run a whole plan with one desktop_run call):
                long text, stale/disabled controls, and menu shortcuts.
   mac-release  macOS only. Kills its own server mid-hold and checks that the
                fixture receives the pending key and mouse releases.
+  gesture      macOS and isolated Linux X11, opt-in. Captures the fixture during
+               a held drag and then changes its path and releases it. X11 also
+               kills a second server and verifies recovery in the fixture.
   guard        macOS only, not part of the default run. Checks the user input
                guard with synthetic key presses: input in another app does not
                stop a run, input in the target app does (user_intervened), Esc
@@ -402,8 +405,9 @@ def build_macos_fixture():
 class Fixture:
     """The checkbox test app, started in the background and stopped on exit."""
 
-    def __init__(self, client):
+    def __init__(self, client, parity=False):
         self.client = client
+        self.parity = parity
         base = os.path.join(ROOT, "target")
         os.makedirs(base, exist_ok=True)
         self.state_path = os.path.join(tempfile.mkdtemp(prefix="dax-fixture-", dir=base), "state.json")
@@ -418,7 +422,9 @@ class Fixture:
         else:
             script = os.path.join(ROOT, "tests", "fixtures", "gtk_checkboxes.py")
             python = os.environ.get("FIXTURE_PYTHON", "/usr/bin/python3")
-            self.proc = subprocess.Popen([python, script, self.state_path], stderr=subprocess.PIPE, text=True)
+            options = ["--parity"] if self.parity else []
+            self.proc = subprocess.Popen([python, script, self.state_path, *options],
+                                         stderr=subprocess.PIPE, text=True)
         try:
             row = find_window(self.client, lambda r: r["title"] == FIXTURE_TITLE and self.owns(r["pid"]))
         except RuntimeError:
@@ -826,6 +832,85 @@ def scenario_mac_release(client, report):
     for problem in problems:
         log(f"  - {problem}")
     report.results.append({"name": "mac-release", "ok": not problems, "problems": problems})
+
+
+def scenario_gesture(client, report):
+    """Read the app's actual mouse events, not only the server's submission receipt."""
+    if not IS_MAC and not (
+        os.environ.get("XDG_SESSION_TYPE") == "x11"
+        and os.path.basename(os.environ.get("XDG_RUNTIME_DIR", "")).startswith("a11y-x11.")
+    ):
+        raise RuntimeError("run the gesture scenario with scripts/isolated_x11.sh on Linux")
+
+    def call(server, action, **args):
+        response, _ = server.call("desktop_gesture", {"action": action, **args})
+        result = response["structuredContent"]
+        if response.get("isError"):
+            raise RuntimeError(f"{action} failed: {result}")
+        return result, response["content"]
+
+    def observed(fx, predicate, description):
+        state = fx.wait_state(predicate, timeout=3)
+        if not state or not predicate(state):
+            raise RuntimeError(f"{description}: {state}")
+        return state
+
+    def start(server, window, target):
+        reply, _ = call(server, "start", window=window, steps=[{"op": "down", "target": target}])
+        return reply["gesture"]
+
+    with Fixture(client, parity=True) as fx:
+        target = {"name": "Release Test Pad" if IS_MAC else "Input Surface"}
+        gesture = start(client, fx.window, target)
+        try:
+            before = observed(
+                fx,
+                lambda s: s["releasePadDowns"] > 0 and s["releasePadUps"] == 0 if IS_MAC else
+                          any(event["kind"] == "press" for event in s["inputEvents"]),
+                "the fixture did not receive the first press",
+            )
+            reply, images = call(client, "advance", gesture=gesture, screenshot=True, steps=[
+                {"op": "move", "dx": 30, "dy": 3, "durationMs": 100},
+            ])
+            if not reply.get("frame") or not any(item["type"] == "image" for item in images):
+                raise RuntimeError("advance did not return an image frame")
+            if IS_MAC:
+                observed(fx, lambda s: s["event"].startswith("drag") and s["releasePadUps"] == 0,
+                         "the fixture did not receive a drag while held")
+            else:
+                during = observed(fx, lambda s: any(e["kind"] == "drag" for e in s["inputEvents"])
+                                  and not any(e["kind"] == "release" for e in s["inputEvents"]),
+                                  "the fixture did not receive a drag while held")
+                first_leg = during["inputEvents"][-1]
+                call(client, "advance", gesture=gesture, steps=[
+                    {"op": "move", "dx": -12, "dy": 15, "durationMs": 100},
+                ])
+                observed(fx, lambda s: (last := s["inputEvents"][-1])["kind"] == "drag"
+                         and last["x"] < first_leg["x"] - 5 and last["y"] > first_leg["y"] + 8,
+                         "the held pointer did not change direction after capture")
+        finally:
+            call(client, "finish", gesture=gesture)
+        observed(fx, lambda s: s["releasePadUps"] > before["releasePadUps"] if IS_MAC else
+                 s["inputEvents"][-1]["kind"] == "release", "the first gesture did not release")
+
+        if not IS_MAC:
+            child = McpClient(binary=client.proc.args[0], stderr=sys.stderr)
+            try:
+                child.initialize()
+                row = find_window(child, lambda r: r["pid"] == fx.pid and r["title"] == FIXTURE_TITLE)
+                start(child, row["id"], target)
+                pressed = observed(fx, lambda s: s["inputEvents"][-1]["kind"] == "press",
+                                   "no button was held before SIGKILL")
+                child.proc.kill()
+                child.proc.wait(timeout=5)
+                observed(fx, lambda s: len(s["inputEvents"]) > len(pressed["inputEvents"])
+                         and s["inputEvents"][-1]["kind"] == "release",
+                         "the crash guard did not release the pressed button")
+            finally:
+                child.close()
+
+    report.results.append({"name": "gesture", "ok": True})
+    log("[PASS] gesture: held movement, captured frame and release observed by the fixture")
 
 
 def build_post_key():
@@ -1300,7 +1385,7 @@ def main():
         "--scenario",
         action="append",
         choices=["calculator", "calculator-background", "checkboxes", "extras", "mac-parity",
-                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard", "virtual-tools"],
+                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard", "gesture", "virtual-tools"],
     )
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")
@@ -1334,6 +1419,7 @@ def main():
         "virtual-tools": scenario_virtual_tools,
         "mac-parity": scenario_mac_parity,
         "mac-release": scenario_mac_release,
+        "gesture": scenario_gesture,
         "mac-occlusion": scenario_mac_occlusion,
         "guard": scenario_guard,
         "takeover": scenario_takeover,

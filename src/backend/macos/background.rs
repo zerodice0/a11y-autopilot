@@ -1647,6 +1647,47 @@ impl InputSession for MacBackground {
         )
     }
 
+    fn hold_keys(
+        &mut self,
+        combos: &[KeyCombo],
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.hold_keys_transaction(combos, hold, &mut |send| send(stop))
+    }
+
+    fn hold_keys_transaction(
+        &mut self,
+        combos: &[KeyCombo],
+        hold: Duration,
+        run: &mut crate::backend::takeover::KeyTransaction<'_>,
+    ) -> Result<(), TakeoverError> {
+        if let [combo] = combos {
+            return self.key_transaction(combo, hold, run);
+        }
+        if combos.iter().any(|combo| matches!(combo.key, Key::Space | Key::Up | Key::Down))
+            && self.app.element_attribute("AXFocusedUIElement").ok().flatten().is_some_and(|el| {
+                matches!(text(&el.attribute("AXRole").ok().flatten()).as_deref(),
+                    Some("AXPopUpButton" | "AXMenuButton"))
+            })
+        {
+            return Err(unavailable("holding those keys may keep a popup open; use a menu path or takeover"));
+        }
+        self.run(&[], true, true, Menu::CancelUnexpected, |delivery| {
+            let route = self.key_receiver(delivery.route)?;
+            run(&mut |stop| {
+                self.synth.press_many(Route::Window(route), combos, hold, stop, &mut |at| {
+                    delivery.before(at)?;
+                    let receiver = self.key_receiver(delivery.route)?;
+                    if receiver.pid != route.pid || receiver.number != route.number {
+                        return Err(unavailable("the key receiver changed while sending input"));
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+
     fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         if self.chromium && text.chars().any(|c| c.len_utf16() > 1) {
             return Err(unavailable(

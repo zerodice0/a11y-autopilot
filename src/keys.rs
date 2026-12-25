@@ -20,6 +20,13 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
+    pub(crate) fn parse_one(text: &str) -> Result<Self, ()> {
+        let mut modifiers = Self::default();
+        parse_modifier(&text.trim().to_ascii_lowercase(), &mut modifiers)
+            .then_some(modifiers)
+            .ok_or(())
+    }
+
     pub fn is_empty(self) -> bool {
         !(self.shift || self.ctrl || self.alt || self.meta)
     }

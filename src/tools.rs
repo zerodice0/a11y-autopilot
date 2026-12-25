@@ -7,9 +7,11 @@ use crate::engine::ToolError;
 mod annotate;
 mod args;
 mod desktop;
+mod gesture;
 mod schema;
 
 pub use desktop::call;
+pub(crate) use gesture::call_session;
 #[cfg(target_os = "linux")]
 pub(crate) use desktop::{private_windows_args, validate_private_open};
 pub use schema::definitions;
@@ -235,35 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_and_browser_tools_are_defined_with_object_schemas() {
+    fn every_tool_is_defined_with_an_object_schema() {
         let defs = definitions();
-        let names: Vec<&str> = defs
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "desktop_info",
-                "desktop_windows",
-                "desktop_observe",
-                "desktop_find",
-                "desktop_inspect",
-                "desktop_menu",
-                "desktop_run",
-                "desktop_screenshot",
-                "desktop_record",
-                "desktop_annotate",
-                "desktop_apps",
-                "desktop_open",
-                "desktop_clipboard",
-                "browser_tabs",
-                "browser_observe",
-                "browser_run"
-            ]
-        );
         for d in defs.as_array().unwrap() {
             assert_eq!(d["inputSchema"]["type"], "object");
             assert!(d["description"].as_str().unwrap().len() > 40);

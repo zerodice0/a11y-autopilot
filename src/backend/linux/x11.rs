@@ -28,7 +28,11 @@ use crate::backend::takeover::TakeoverError;
 pub use capture::capture;
 pub(super) use capture::stream;
 pub use guard::{input_guard, input_watch_support};
+pub(super) fn control_guard() -> Box<dyn crate::backend::InputGuard> {
+    guard::control_guard()
+}
 pub(super) use guard::idle_check;
+pub(crate) use guard::release_guard_event;
 pub use input::begin;
 pub(super) use transport::connect;
 pub(super) use wayland::XWaylandText;

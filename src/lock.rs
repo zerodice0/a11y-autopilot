@@ -43,7 +43,6 @@ pub struct LockGuard {
     _file: File,
 }
 
-#[cfg(target_os = "macos")]
 impl LockGuard {
     pub(crate) fn raw_fd(&self) -> i32 {
         self._file.as_raw_fd()

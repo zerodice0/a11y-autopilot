@@ -128,8 +128,12 @@ impl Failure {
     }
 }
 
+mod gesture;
+pub(crate) use gesture::{ActiveGesture, GestureScreenshot};
+
 #[derive(Debug, Clone)]
 pub struct RunReport {
+    pub(crate) screenshots: Vec<gesture::GestureScreenshot>,
     /// The window the plan ended in, or a display when it never entered a window.
     pub window: Option<String>,
     pub display: Option<String>,
@@ -164,6 +168,7 @@ impl RunReport {
             stopped: None,
             warnings: Vec::new(),
             observation: None,
+            screenshots: Vec::new(),
         }
     }
 
@@ -473,16 +478,14 @@ impl<E> Current<E> {
 }
 
 struct RunLease {
-    #[cfg(target_os = "macos")]
-    _releases: crate::backend::macos::release_guard::Guard,
+    _releases: Option<crate::release_guard::Guard>,
     _lock: LockGuard,
 }
 
-impl From<LockGuard> for RunLease {
-    fn from(lock: LockGuard) -> Self {
+impl RunLease {
+    fn new(lock: LockGuard, recover_input: bool) -> Self {
         Self {
-            #[cfg(target_os = "macos")]
-            _releases: crate::backend::macos::release_guard::install(lock.raw_fd()),
+            _releases: recover_input.then(|| crate::release_guard::install(lock.raw_fd())),
             _lock: lock,
         }
     }
@@ -509,11 +512,48 @@ struct RunCtx<'a, E> {
     reads: BTreeMap<String, String>,
     flow: PlanFlow<E>,
     warnings: Vec<String>,
+    screenshots: Vec<gesture::GestureScreenshot>,
     idle: IdleWait,
     lease: Option<RunLease>,
+    shared_lease: bool,
+    recover_input: bool,
 }
 
-impl<E> RunCtx<'_, E> {
+impl<'a, E> RunCtx<'a, E> {
+    fn new(
+        current: Current<E>,
+        cancel: &'a CancelToken,
+        guard: Box<dyn InputGuard>,
+        settle: Duration,
+    ) -> Self {
+        let warnings = guard.warnings();
+        Self {
+            current,
+            tracked: None,
+            live: None,
+            read_live: false,
+            last_input: None,
+            show_cursor: false,
+            cancel,
+            guard,
+            settle,
+            step: None,
+            takeover: SessionSlot::NotStarted,
+            background: SessionSlot::NotStarted,
+            pending_focus: None,
+            window_focus: BTreeMap::new(),
+            watch_focus: false,
+            used_fallback: false,
+            reads: BTreeMap::new(),
+            flow: PlanFlow::default(),
+            warnings,
+            screenshots: Vec::new(),
+            idle: IdleWait::default(),
+            lease: None,
+            shared_lease: false,
+            recover_input: false,
+        }
+    }
     fn input_slot(&mut self, route: Route) -> &mut SessionSlot {
         match route {
             Route::Background => &mut self.background,
@@ -594,6 +634,15 @@ impl<B: Backend> Engine<B> {
     /// Executes a plan against a window. The returned report lists only the
     /// items that failed.
     pub fn run(&self, args: &RunArgs, cancel: &CancelToken) -> Result<RunReport, ToolError> {
+        self.run_with_lock(args, cancel, None)
+    }
+
+    pub(crate) fn run_with_lock(
+        &self,
+        args: &RunArgs,
+        cancel: &CancelToken,
+        lease: Option<&crate::lock::LockGuard>,
+    ) -> Result<RunReport, ToolError> {
         args.validate_unordered()
             .map_err(|e| ToolError::new("invalid_arguments", e))?;
         let started = Instant::now();
@@ -620,10 +669,12 @@ impl<B: Backend> Engine<B> {
                 .map_err(|e| ToolError::new(e.kind.reason(), e.message))?;
         }
 
-        let lock = match self
-            .lock
-            .acquire(self.cfg.lock_timeout, || cancel.is_cancelled())
-        {
+        let reads_only = args.reads_only();
+        let lock = match if lease.is_some() || reads_only {
+            Ok(None)
+        } else {
+            self.lock.acquire(self.cfg.lock_timeout, || cancel.is_cancelled()).map(Some)
+        } {
             Ok(l) => l,
             Err(e @ (LockError::Busy | LockError::Cancelled)) => {
                 let reason = if matches!(e, LockError::Busy) {
@@ -651,52 +702,46 @@ impl<B: Backend> Engine<B> {
             }
         };
 
+        let recover_input = !reads_only && (cfg!(target_os = "macos")
+            || args.items.iter().flat_map(|item| &item.steps)
+                .any(|step| step.any(&|step| matches!(step.op, Op::Gesture(_)))));
+        let shared_releases = lease.filter(|_| recover_input)
+            .map(|lock| crate::release_guard::install(lock.raw_fd()));
         let _power_hold = self.backend.operation_power_hold();
         let app = current.window().ok().map(|(_, window)| &window.app);
         if let Some(app) = app {
             self.backend.prepare_app(app);
         }
-        let guard = self.backend.input_guard(app);
-        let warnings = guard.warnings();
+        let guard = if reads_only {
+            Box::new(crate::backend::NoGuard) as Box<dyn InputGuard>
+        } else {
+            self.backend.input_guard(app)
+        };
         let settle = args
             .settle_ms
             .map(Duration::from_millis)
             .unwrap_or(self.cfg.default_settle);
-        let mut ctx = RunCtx {
-            current,
-            tracked: None,
-            live: None,
-            read_live: false,
-            last_input: None,
-            show_cursor: self.overlay.cursor_requested(args.show_cursor),
-            cancel,
-            guard,
-            settle,
-            step: None,
-            takeover: SessionSlot::NotStarted,
-            background: SessionSlot::NotStarted,
-            pending_focus: None,
-            window_focus: BTreeMap::new(),
-            watch_focus: args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
-                match &step.op {
-                    Op::Key { .. } | Op::Type(_) | Op::Paste { .. } => true,
-                    Op::Click { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
-                    Op::Drag { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
-                    Op::Scroll { modifiers, .. } => !modifiers.is_empty(),
-                    _ => false,
-                }
-            })),
-            used_fallback: false,
-            reads: BTreeMap::new(),
-            flow: PlanFlow::default(),
-            warnings,
-            idle: args.idle,
-            lease: Some(lock.into()),
-        };
+        let mut ctx = RunCtx::new(current, cancel, guard, settle);
+        ctx.show_cursor = self.overlay.cursor_requested(args.show_cursor);
+        ctx.watch_focus = args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
+            match &step.op {
+                Op::Key { .. } | Op::Type(_) | Op::Paste { .. } => true,
+                Op::Gesture(steps) => steps.iter().any(|step| matches!(step, crate::engine::plan::GestureStep::Key(..))),
+                Op::Click { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
+                Op::Drag { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
+                Op::Scroll { modifiers, .. } => !modifiers.is_empty(),
+                _ => false,
+            }
+        }));
+        ctx.idle = args.idle;
+        ctx.lease = lock.map(|lock| RunLease::new(lock, recover_input));
+        ctx.shared_lease = lease.is_some();
+        ctx.recover_input = recover_input;
 
         if args.unordered && args.items.len() > 1 {
             let window = ctx.current.window().ok().map(|(_, w)| w.clone());
             self.run_unordered(args, ctx, &mut report);
+            drop(shared_releases);
             *self.pending_read.lock().unwrap() = Some(super::settle::Pending {
                 since: Instant::now(), window,
             });
@@ -710,7 +755,8 @@ impl<B: Backend> Engine<B> {
             let limit = matches!(&result, Err(Flow::Fail(f)) if f.reason == "step_limit");
             if record_item(&mut report, item, ctx.step, result) {
                 ctx.flow.locate_failure(&mut report, ctx.step);
-                if limit || args.stop_on_mismatch || report.stopped.is_some() || ctx.lease.is_none() {
+                if limit || args.stop_on_mismatch || report.stopped.is_some()
+                    || (!reads_only && !ctx.shared_lease && ctx.lease.is_none()) {
                     break;
                 }
             }
@@ -732,7 +778,9 @@ impl<B: Backend> Engine<B> {
         report.reads = std::mem::take(&mut ctx.reads);
         report.skipped = std::mem::take(&mut ctx.flow.skipped);
         report.warnings = std::mem::take(&mut ctx.warnings);
+        report.screenshots = std::mem::take(&mut ctx.screenshots);
         drop(ctx);
+        drop(shared_releases);
         self.finish_run_report(&mut report, args.observe, started, cancel);
         Ok(report)
     }
@@ -816,12 +864,16 @@ impl<B: Backend> Engine<B> {
             }
             if idle().map_err(unavailable)? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let lock = match self.lock.acquire(remaining.min(self.cfg.lock_timeout), || ctx.cancel.is_cancelled()) {
-                    Ok(lock) => lock,
-                    Err(LockError::Busy) if Instant::now() >= deadline => break Err(timeout()),
-                    Err(LockError::Busy) => return Err(Flow::Stop(StopReason::InputBusy)),
-                    Err(LockError::Cancelled) => return Err(Flow::Stop(StopReason::Cancelled)),
-                    Err(LockError::Io(e)) => return Err(fail("lock_error", e.to_string())),
+                let lock = if ctx.shared_lease {
+                    None
+                } else {
+                    match self.lock.acquire(remaining.min(self.cfg.lock_timeout), || ctx.cancel.is_cancelled()) {
+                        Ok(lock) => Some(lock),
+                        Err(LockError::Busy) if Instant::now() >= deadline => break Err(timeout()),
+                        Err(LockError::Busy) => return Err(Flow::Stop(StopReason::InputBusy)),
+                        Err(LockError::Cancelled) => return Err(Flow::Stop(StopReason::Cancelled)),
+                        Err(LockError::Io(e)) => return Err(fail("lock_error", e.to_string())),
+                    }
                 };
                 if idle().map_err(unavailable)? {
                     let app = ctx.current.window().ok().map(|(_, w)| &w.app);
@@ -830,7 +882,7 @@ impl<B: Backend> Engine<B> {
                         return Err(Flow::Stop(StopReason::Cancelled));
                     }
                     if idle().map_err(unavailable)? && Instant::now() <= deadline {
-                        ctx.lease = Some(lock.into());
+                        ctx.lease = lock.map(|lock| RunLease::new(lock, ctx.recover_input));
                         ctx.guard = guard;
                         ctx.warnings.extend(ctx.guard.warnings());
                         return self.check_stop(ctx);
@@ -905,6 +957,7 @@ impl<B: Backend> Engine<B> {
         item_id: &Value,
     ) -> Result<(), Flow> {
         match &step.op {
+            Op::Gesture(steps) => self.inline_gesture(ctx, steps),
             Op::Sleep(ms) => self.sleep_checked(ctx, Duration::from_millis(*ms)),
             Op::Until { expect, timeout_ms } => {
                 let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(ctx.settle);

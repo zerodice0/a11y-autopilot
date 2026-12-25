@@ -26,7 +26,7 @@ use super::background::{banner_visible, current_window, pointer_window_at};
 use super::input::{frontmost_pid, register_process};
 use super::synth::{self, CgPoint, Route, Synth};
 use crate::backend::takeover::{
-    ClickOpts, DragOpts, InputSession, SessionTarget, StopCheck, TakeoverError,
+    Button, ClickOpts, DragOpts, GestureKey, InputSession, SessionTarget, StopCheck, TakeoverError,
     TakeoverErrorKind as Kind,
 };
 use crate::banner::Banner;
@@ -779,6 +779,54 @@ impl InputSession for MacTakeover {
         })
     }
 
+    fn hold_keys(
+        &mut self,
+        combos: &[KeyCombo],
+        hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        let front = self.guard.ready(None, true)?;
+        self.synth.press_many(Route::Hid, combos, hold, stop, &mut |at| {
+            self.guard.before(at, &[], Some(front), false)
+        })
+    }
+
+    fn gesture_check(&mut self) -> Result<(), TakeoverError> {
+        self.guard.ready(None, true)?;
+        if let (Some(expected), Some(now)) = (self.guard.last_cursor.or(self.previous_cursor), synth::cursor_position()) {
+            if (expected.x - now.x).abs() > CURSOR_TOLERANCE || (expected.y - now.y).abs() > CURSOR_TOLERANCE {
+                return Err(TakeoverError::new(Kind::Stopped, "the user moved the pointer"));
+            }
+        }
+        Ok(())
+    }
+
+    fn gesture_move(&mut self, x: f64, y: f64, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+        let at = CgPoint { x, y };
+        let displays = synth::display_bounds();
+        on_screen(&displays, at)?;
+        self.guard.wait_for_pointer_window(at, stop)?;
+        self.guard.before(Some(at), &displays, None, true)?;
+        self.synth.gesture_move(at, stop)
+    }
+
+    fn gesture_button(&mut self, button: Button, down: bool, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+        synth::check_stop(stop)?;
+        let displays = synth::display_bounds();
+        self.synth.gesture_button(button, down, synth::cursor_position(), &mut |at| {
+            self.guard.before(at, &displays, None, true)
+        })
+    }
+
+    fn gesture_key(&mut self, key: GestureKey, down: bool) -> Result<(), TakeoverError> {
+        self.synth.gesture_key(key, down, &mut |at| self.guard.before(at, &[], None, true))
+    }
+
+    fn gesture_release(&mut self) -> Result<(), TakeoverError> {
+        self.synth.gesture_release();
+        Ok(())
+    }
+
     fn type_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         let front = self.guard.ready(None, true)?;
         self.synth.type_text(Route::Hid, text, &mut |at| {
@@ -795,6 +843,7 @@ impl InputSession for MacTakeover {
             return Vec::new();
         }
         self.ended = true;
+        self.synth.gesture_release();
         let mut problems = std::mem::take(&mut self.guard.notes);
         if let Some(mut banner) = self.guard.banner.take() {
             banner.stop();

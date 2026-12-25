@@ -365,7 +365,7 @@ fn menu<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -
     #[cfg(target_os = "macos")]
     let lock = input_lock(engine, cancel)?;
     #[cfg(target_os = "macos")]
-    let _releases = crate::backend::macos::release_guard::install(lock.raw_fd());
+    let _releases = crate::release_guard::install(lock.raw_fd());
     #[cfg(not(target_os = "macos"))]
     let _ = cancel;
     engine.backend().with_menu_window(&win, || {
@@ -398,7 +398,7 @@ fn menu<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -
 fn run<B: Backend>(engine: &Engine<B>, args: &Value, cancel: &CancelToken) -> ToolResult {
     let plan = parse_run_args(args).map_err(invalid)?;
     let report = engine.run(&plan, cancel)?;
-    Ok(ToolOutput::json(report.to_json(), report.stopped.is_some()))
+    Ok(super::gesture::run_output(report))
 }
 
 fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {

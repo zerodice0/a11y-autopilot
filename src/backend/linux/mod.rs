@@ -20,6 +20,8 @@ mod test_peer;
 mod wake;
 mod wayland;
 mod x11;
+
+pub(crate) use x11::release_guard_event;
 #[doc(hidden)]
 pub use x11::keymap::{run_child as run_x11_keymap_guard, SUBCOMMAND as X11_KEYMAP_GUARD};
 
@@ -1232,6 +1234,19 @@ impl Backend for LinuxBackend {
             SessionKind::X11 => x11::input_guard(app),
             SessionKind::Headless => Box::new(NoGuard),
         }
+    }
+
+    fn control_guard(&self) -> Result<Box<dyn InputGuard>, TakeoverError> {
+        if session_kind() != SessionKind::X11 {
+            return Err(TakeoverError::unavailable(
+                "persistent control needs a global Escape-key monitor; this Wayland compositor does not expose one",
+            ));
+        }
+        let guard = x11::control_guard();
+        if !guard.can_watch_held() {
+            return Err(TakeoverError::unavailable("cannot monitor physical Escape on this X11 desktop"));
+        }
+        Ok(guard)
     }
 
     fn idle_check(&self, quiet: Duration) -> Result<crate::backend::IdleCheck, String> {

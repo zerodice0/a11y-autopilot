@@ -28,7 +28,7 @@ use super::atspi::{self, AtspiRef, Bus};
 use super::native::{self, NativeWindow};
 use super::x11::XWaylandText;
 use super::{portal, SCREENSHOT_WAIT};
-use crate::backend::takeover::{KeyTransaction, TextTransaction};
+use crate::backend::takeover::{GestureKey, KeyTransaction, TextTransaction};
 use crate::backend::{
     AppInfo, BackendError, BackendResult, Button, Capture, CaptureRequest, ClickOpts, DisplayInfo,
     DragOpts, InputGuard, InputSession, Rect, SessionTarget, StopCheck, TakeoverError,
@@ -622,6 +622,7 @@ pub fn begin(
         typed_keys: 0,
         last_ime_key: None,
         keep_front: false,
+        gesture: Vec::new(),
     };
     if let Some(target) = &session.target {
         if matches!(session.desktop, Desktop::Umbriel)
@@ -675,6 +676,7 @@ struct Takeover {
     typed_keys: u8,
     last_ime_key: Option<Instant>,
     keep_front: bool,
+    gesture: Vec<(HeldGesture, Hold)>,
 }
 
 fn same_point(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -1155,36 +1157,65 @@ impl Takeover {
 
     fn send(&mut self, event: Hold, down: bool) -> Outcome {
         self.track_key_replay(matches!(event, Hold::Key(_)), |session| {
-            if let Input::Direct(Some(sender)) = &mut session.input {
-                return match event {
-                    Hold::Key(code) => sender.key(code, down),
-                    Hold::Button(code) => sender.button(code, down),
-                }.map_err(TakeoverError::failed);
-            }
-            session.input.deliver(
-                |portal| match event {
-                    Hold::Key(key) => portal.keycode(key, down),
-                    Hold::Button(button) => portal.button(button, down),
-                },
-                |input| match event {
-                    Hold::Key(key) => input.keycode(key, down),
-                    Hold::Button(button) => input.button(button, down),
-                },
-            )
+            session.send_raw(event, down)
         })
     }
 
-    /// Always attempts release, including a timed-out press that may have reached the portal.
-    fn held(&mut self, event: Hold, f: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
+    fn send_raw(&mut self, event: Hold, down: bool) -> Outcome {
+        if let Input::Direct(Some(sender)) = &mut self.input {
+            return match event {
+                Hold::Key(code) => sender.key(code, down),
+                Hold::Button(code) => sender.button(code, down),
+            }.map_err(TakeoverError::failed);
+        }
+        self.input.deliver(
+            |portal| match event {
+                Hold::Key(key) => portal.keycode(key, down),
+                Hold::Button(button) => portal.button(button, down),
+            },
+            |input| match event {
+                Hold::Key(key) => input.keycode(key, down),
+                Hold::Button(button) => input.button(button, down),
+            },
+        )
+    }
+
+    fn gesture_hold(&mut self, name: HeldGesture, event: Hold) -> Outcome {
         self.quiet_input(|session| {
-            let outcome = session.send(event, true).and_then(|()| f(session));
-            let released = session.send(event, false);
-            if released.is_err() {
-                // Closing the portal session drops all emulated devices and their keys.
-                session.input.close();
-            }
-            outcome.and(released)
+            session.gesture.push((name, event));
+            session.send(event, true)
         })
+    }
+
+    fn gesture_lift(&mut self, index: usize) -> Outcome {
+        let (_, event) = self.gesture[index];
+        // A cancellation or an external click may prevent a normal send. Only
+        // the release travels on the unguarded route; nothing else may follow it.
+        let sent = self.quiet_input(|session| session.send(event, false));
+        if sent.is_err() {
+            self.send_raw(event, false)?;
+        }
+        self.gesture.remove(index);
+        sent
+    }
+
+    /// Keep the activity monitor armed during the hold, pausing it only for
+    /// individual synthesized events rather than for the whole held duration.
+    fn held(&mut self, event: Hold, f: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
+        let mut armed = false;
+        let outcome = self.quiet_input(|session| {
+            armed = true; // A timed-out press might have reached the compositor.
+            session.send(event, true)
+        }).and_then(|()| f(self));
+        if !armed {
+            return outcome;
+        }
+        let release = self.quiet_input(|session| session.send(event, false));
+        if release.is_err() && self.send_raw(event, false).is_err() {
+            // Closing the portal session drops all emulated devices and keys.
+            self.input.close();
+        }
+        outcome.and(release)
     }
 
     fn with_keys(&mut self, keys: &[i32], action: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
@@ -1194,6 +1225,12 @@ impl Takeover {
             action(self)
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldGesture {
+    Key(GestureKey),
+    Button(Button),
 }
 
 #[derive(Clone, Copy)]
@@ -1440,6 +1477,75 @@ impl InputSession for Takeover {
         self.with_keys(&keys, |session| {
             session.held(Hold::Key(key), |_| pause(hold.max(POLL), stop))
         })
+    }
+
+    fn hold_keys(&mut self, combos: &[KeyCombo], hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
+        let mut keys = Vec::new();
+        for combo in combos {
+            for code in keys_for(combo.modifiers, &[combo.key])? {
+                if !keys.contains(&code) { keys.push(code); }
+            }
+        }
+        stopped(stop)?;
+        self.ready(None, true)?;
+        self.with_keys(&keys, |_| pause(hold.max(POLL), stop))
+    }
+
+    fn gesture_check(&mut self) -> Outcome {
+        if self.activity.interruption().is_some() {
+            return Err(TakeoverError::new(Kind::Stopped, "seat activity interrupted the held gesture"));
+        }
+        self.ready(None, true)
+    }
+
+    fn gesture_button(&mut self, button: Button, down: bool, stop: &mut StopCheck<'_>) -> Outcome {
+        let name = HeldGesture::Button(button);
+        if down {
+            self.gesture_check()?;
+            stopped(stop)?;
+            let point = self.last_pointer.or_else(|| self.activity.position())
+                .ok_or_else(|| TakeoverError::failed("cannot verify the Wayland pointer position"))?;
+            self.ready_to_press(point, false, None)?;
+            self.gesture_hold(name, Hold::Button(button_code(button)))
+        } else if let Some(index) = self.gesture.iter().position(|&(held, _)| held == name) {
+            self.gesture_lift(index)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn gesture_key(&mut self, key: GestureKey, down: bool) -> Outcome {
+        let name = HeldGesture::Key(key);
+        if down {
+            self.gesture_check()?;
+            let (modifiers, key) = key.parts();
+            let codes = keys_for(modifiers, key.as_slice())?;
+            for code in codes {
+                self.gesture_hold(name, Hold::Key(code))?;
+            }
+            Ok(())
+        } else if let Some(index) = self.gesture.iter().position(|&(held, _)| held == name) {
+            self.gesture_lift(index)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn gesture_release(&mut self) -> Outcome {
+        let mut failure = None;
+        for (_, event) in std::mem::take(&mut self.gesture).into_iter().rev() {
+            if self.quiet_input(|session| session.send(event, false)).is_err() {
+                if let Err(err) = self.send_raw(event, false) {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            self.input.close(); // Closing the emulated seat releases all remaining inputs.
+            Err(error)
+        } else {
+            Ok(())
+        }
     }
 
     fn key_transaction(
@@ -1691,6 +1797,9 @@ impl InputSession for Takeover {
         }
         self.ended = true;
         let mut warnings = self.activity.warnings();
+        if let Err(error) = self.gesture_release() {
+            warnings.push(error.message);
+        }
         warnings.extend(self.banner_warning.take());
         if matches!(self.desktop, Desktop::Generic) && self.last_pointer.is_some() {
             warnings.push("The Wayland compositor did not expose what was under the pointer; its target and password-field hit test could not be verified.".into());

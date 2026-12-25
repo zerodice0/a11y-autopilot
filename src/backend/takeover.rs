@@ -217,12 +217,39 @@ pub enum SessionTarget<'a, E> {
     Screen,
 }
 
-/// One use of synthetic input, from the first step of a run that needs it until
-/// the run ends. Dropping it ends it. Points are screen points (see [`Rect`]).
+/// One physical key or modifier held by a gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKey {
+    Key(Key),
+    Modifier(Modifiers),
+}
+
+impl GestureKey {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        Modifiers::parse_one(value).map(Self::Modifier).or_else(|_| {
+            let combo = KeyCombo::parse(value)?;
+            if combo.modifiers.is_empty() {
+                Ok(Self::Key(combo.key))
+            } else {
+                Err("hold each key or modifier in its own gesture step".into())
+            }
+        })
+    }
+
+    pub fn parts(self) -> (Modifiers, Option<Key>) {
+        match self {
+            Self::Key(key) => (Modifiers::default(), Some(key)),
+            Self::Modifier(modifiers) => (modifiers, None),
+        }
+    }
+}
+
+/// Synthetic input for one target. Dropping the session ends it.
+/// Points are screen points (see [`Rect`]).
 ///
-/// Every method checks first that nothing makes the input unsafe and sends
-/// nothing when a check fails. No key or button stays down when a method
-/// returns, whatever it returns.
+/// Each delivery checks that the recipient is safe. Ordinary operations release
+/// their input before returning; gesture operations keep it only until
+/// `gesture_release`, `end`, or session drop.
 pub trait InputSession: Send {
     fn click(
         &mut self,
@@ -286,6 +313,38 @@ pub trait InputSession: Send {
         run: &mut KeyTransaction<'_>,
     ) -> Result<(), TakeoverError> {
         run(&mut |stop| self.hold_keys(keys, hold, stop))
+    }
+
+    /// Checks that a held gesture may continue without sending any input.
+    fn gesture_check(&mut self) -> Result<(), TakeoverError> {
+        Err(TakeoverError::unavailable("this route cannot maintain held gestures"))
+    }
+
+    fn gesture_move(
+        &mut self,
+        x: f64,
+        y: f64,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.move_to(x, y, stop)
+    }
+
+    fn gesture_button(
+        &mut self,
+        _button: Button,
+        _down: bool,
+        _stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        Err(TakeoverError::unavailable("this route cannot hold buttons"))
+    }
+
+    fn gesture_key(&mut self, _key: GestureKey, _down: bool) -> Result<(), TakeoverError> {
+        Err(TakeoverError::unavailable("this route cannot hold keys"))
+    }
+
+    /// Releases held inputs even when the target or its focus is no longer safe.
+    fn gesture_release(&mut self) -> Result<(), TakeoverError> {
+        Ok(())
     }
 
     /// Defers sending a key until the plan checks the prepared delivery's focus.

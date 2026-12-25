@@ -128,8 +128,15 @@ where
         private: crate::private::Desktop::default(),
     });
 
+    let mut read_error = None;
     for line in input.lines() {
-        let line = line?;
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                read_error = Some(err);
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -141,12 +148,15 @@ where
 
     // End of input: let running calls answer (a piped script still gets its
     // replies), then stop stragglers.
-    shared.wait_idle(SHUTDOWN_GRACE);
+    if read_error.is_none() {
+        shared.wait_idle(SHUTDOWN_GRACE);
+    }
     for token in shared.inflight.lock().unwrap().values() {
         token.cancel();
     }
     shared.wait_idle(SHUTDOWN_CANCEL_WAIT);
-    Ok(())
+    engine.held.shutdown();
+    read_error.map_or(Ok(()), Err)
 }
 
 fn handle<B, W>(engine: &Arc<Engine<B>>, shared: &Arc<Shared<W>>, message: Value)
@@ -235,7 +245,7 @@ fn spawn_tool_call<B, W>(
                 ) {
                     return (None, Some(result));
                 }
-                (tools::call(&engine, &name, &arguments, &token), None)
+                (tools::call_session(&engine, &name, &arguments, &token), None)
             }));
             // A cancelled request gets no response. The request stays registered
             // until its response is written, so that end of input waits for it.
@@ -414,13 +424,7 @@ mod tests {
             SERVER_NAME
         );
         assert_eq!(by_id(&m, 2).unwrap()["result"], json!({}));
-        assert_eq!(
-            by_id(&m, 3).unwrap()["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .len(),
-            16
-        );
+        assert_eq!(by_id(&m, 3).unwrap()["result"]["tools"], crate::tools::definitions());
         assert_eq!(by_id(&m, 4).unwrap()["error"]["code"], -32601);
         assert_eq!(m.len(), 4, "the initialized notification gets no reply");
     }

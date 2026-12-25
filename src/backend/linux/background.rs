@@ -475,6 +475,13 @@ impl InputSession for Background {
         self.accessible_scroll(x, y, dx, dy, modifiers)
     }
 
+    fn hold_keys(&mut self, combos: &[KeyCombo], hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
+        match combos {
+            [combo] => self.key(combo, hold, stop),
+            _ => Err(not_sent("the accessibility route cannot hold multiple physical keys")),
+        }
+    }
+
     fn key(&mut self, combo: &KeyCombo, hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
         self.identity()?;
         if crate::policy::has_secure_recipient::<AtspiRef>() {

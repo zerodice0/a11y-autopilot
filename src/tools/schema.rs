@@ -95,6 +95,7 @@ fn step(op: &str, description: &str, required: &[&str], rules: &[Value]) -> Valu
             ],
         ),
         "move" => (true, &["at", "background", "takeover"]),
+        "gesture" => (false, &["steps", "takeover"]),
         "drag" => (
             false,
             &[
@@ -140,6 +141,70 @@ fn step(op: &str, description: &str, required: &[&str], rules: &[Value]) -> Valu
         schema["allOf"] = json!(rules);
     }
     schema
+}
+
+fn gesture_steps_schema() -> Value {
+    let op = |name: &str, mut props: Value, required: &[&str], rule: Value| {
+        props["op"] = json!({"const":name});
+        let mut out = object(props);
+        let mut fields = vec!["op"];
+        fields.extend_from_slice(required);
+        out["required"] = json!(fields);
+        if !rule.is_null() { out["allOf"] = json!([rule]); }
+        out
+    };
+    let at = ref_("point");
+    let target = ref_("target");
+    let button = json!({"enum":["left","right","middle"]});
+    let by_point = json!({"oneOf":[key("at"), key("target")], "not":required_any(&["dx","dy"])});
+    let point = json!({"oneOf":[key("at"), key("target")]});
+    json!({"type":"array","maxItems":128,"items":{"oneOf":[
+        op("down", json!({"at":at,"target":target,"button":button}), &[], point.clone()),
+        op("move", json!({"at":at,"target":target,"dx":{"type":"number"},"dy":{"type":"number"},"durationMs":range(0,MAX_WAIT_MS,0)}), &[],
+           json!({"oneOf":[by_point,{"required":["dx","dy"],"not":required_any(&["at","target"])}]})),
+        op("keyDown", json!({"key":property("string", "One key or modifier (e.g. space, shift, ctrl).")}), &["key"], Value::Null),
+        op("keyUp", json!({"key":{"type":"string"}}), &["key"], Value::Null),
+        op("buttonDown",json!({"button":button}), &["button"], Value::Null),
+        op("buttonUp",json!({"button":button}), &["button"], Value::Null),
+        op("scroll",json!({"at":at,"target":target,"dx":{"type":"number"},"dy":{"type":"number"},"pages":property("number","Vertical pages, using the target height.")}), &[],
+           json!({"allOf":[point,{"oneOf":[{"required":["pages"],"not":required_any(&["dx","dy"])},{"not":key("pages"),"allOf":[required_any(&["dx","dy"])]}]}]})),
+        op("wait",json!({"ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS}}), &["ms"], Value::Null),
+        op("screenshot",json!({"as":property("string","Optional name for the returned image frame.")}), &[], Value::Null),
+        op("up",json!({}), &[], Value::Null)
+    ]}})
+}
+
+fn gesture_schema(definitions: Value) -> Value {
+    let mut start = select_window(json!({
+        "action":{"const":"start"},
+        "steps":ref_("gestureSteps"),
+        "screenshot":{"type":"boolean"},
+        "idleMs":range(1,60000,10000),
+        "takeover":{"const":true},
+        "showCursor":property("boolean","Show the visual cursor while the gesture moves and holds buttons."),
+    }), false);
+    start["required"] = json!(["action"]);
+    let needs_steps = json!({"anyOf":[
+        {"required":["steps"],"properties":{"steps":{"minItems":1}}},
+        {"required":["screenshot"],"properties":{"screenshot":{"const":true}}}
+    ]});
+    start["allOf"] = json!([needs_steps]);
+    let mut advance = object(json!({"action":{"const":"advance"},
+        "gesture":{"type":"string"}, "steps":ref_("gestureSteps"), "screenshot":{"type":"boolean"}}));
+    advance["required"] = json!(["action","gesture"]);
+    advance["allOf"] = json!([needs_steps]);
+    let mut finish = object(json!({"action":{"const":"finish"},"gesture":{"type":"string"}}));
+    finish["required"] = json!(["action","gesture"]);
+    json!({"type":"object","oneOf":[start,advance,finish],"$defs":definitions})
+}
+
+fn control_schema() -> Value {
+    let mut acquire = object(json!({"action":{"const":"acquire"},
+        "reason":{"type":"string","minLength":1}, "durationMs":range(1,600000,60000)}));
+    acquire["required"] = json!(["action"]);
+    let mut status = object(json!({"action":{"enum":["state","release"]}}));
+    status["required"] = json!(["action"]);
+    json!({"type":"object","oneOf":[acquire,status]})
 }
 
 fn run_schema() -> Value {
@@ -249,7 +314,7 @@ fn run_schema() -> Value {
         "as":property("string", "Variable name. Read also records it in reads; an unnamed read uses the item id or <id>.<step>."),
         "pattern":{"type":"string"},
         "when":ref_("condition"),"then":ref_("steps"),"else":ref_("steps"),
-        "steps":{"allOf":[ref_("steps"),{"minItems":1}]},
+        "steps":{"type":"array","minItems":1},
         "times":loop_count,"maxTimes":range(1,1000,100),"whilst":ref_("condition"),
         "in":{"oneOf":[
             {"type":"array","items":entry},
@@ -281,6 +346,7 @@ fn run_schema() -> Value {
             step("wait", "Pause for ms, or poll until the condition holds, with timeoutMs (defaults to settleMs).", &[], &[required_any(&["ms","until"])]),
             step("click", "Click an element center or screenshot pixel. Hold requires count 1. With menu, choose from the opened menu (2 s to appear).", &[], &[point_or_target.clone(), at_point.clone(), pointer_or_keyboard.clone(), json!({"if":{"required":["holdMs"],"properties":{"holdMs":{"minimum":1}}},"then":{"properties":{"count":{"const":1}}}})]),
             step("move", "Move or hover at an element center or screenshot pixel.", &[], &[point_or_target.clone(), at_point.clone(), pointer_or_keyboard.clone()]),
+            step("gesture", "Hold input across steps on one window; always release at the end. Screenshot steps return images.", &["steps"], &[activate.clone(), json!({"properties":{"steps":ref_("gestureSteps")}})]),
             step("drag", "Drag from/to or along a path of at least two screenshot points or element targets.", &[], &[pointer_or_keyboard.clone(), json!({"oneOf":[{"required":["from","to"],"not":key("path")},{"required":["path"],"not":required_any(&["from","to"]),"properties":{"path":{"type":"array","minItems":2,"items":endpoint}}}]})]),
             step("scroll", "Scroll at an element or screenshot pixel; at least one nonzero delta.", &[], &[point_or_target, at_point, pointer_or_keyboard.clone(), json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
             step("key", "Press one chord or hold keys together and release them in reverse. A target is focused and verified before input.", &[], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
@@ -290,7 +356,7 @@ fn run_schema() -> Value {
             step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
             step("window", "Wait for one matching window. titlePattern is an unanchored regex, mutually exclusive with title.", &[], &[required_any(&["title","titlePattern","app"]), json!({"not":{"required":["title","titlePattern"]}})]),
-            step("read", "Read an element's value into reads; as also binds a variable. Secure fields are refused.", &[], &[selector.clone()]),
+            step("read", "Read an element's value into reads; as also binds a variable. Secure fields are refused.", &[], std::slice::from_ref(&selector)),
         ],
     });
     steps["oneOf"].as_array_mut().unwrap().extend([
@@ -299,8 +365,8 @@ fn run_schema() -> Value {
                 {"required":["times"],"not":required_any(&["maxTimes","until","whilst"])},
                 {"required":["until"],"not":required_any(&["times","whilst"])},
                 {"required":["whilst"],"not":required_any(&["times","until"])},
-            ]})]),
-            step("forEach", "Run over a list or one snapshot of matching elements. Use target: {var: name} for an element.", &["in","as","steps"], std::slice::from_ref(&binding)),
+            ]}), json!({"properties":{"steps":ref_("steps")}})]),
+            step("forEach", "Run over a list or one snapshot of matching elements. Use target: {var: name} for an element.", &["in","as","steps"], &[binding.clone(), json!({"properties":{"steps":ref_("steps")}})]),
             step("set", "Bind a literal or the first regex capture from an element value. Without pattern, bind the entire element value.", &["as"], &[binding, json!({"oneOf":[
                 {"required":["value"],"not":required_any(&["target","ref","role","name","contains","nth","pattern"])},
                 {"allOf":[selector,{"not":key("value")}]},
@@ -348,7 +414,7 @@ fn run_schema() -> Value {
     schema["$defs"] = json!({
         "target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition,
         "steps":{"type":"array","items":ref_("step")},
-        "step":steps,
+        "step":steps,"gestureSteps":gesture_steps_schema(),
     });
     schema
 }
@@ -462,6 +528,8 @@ pub fn definitions() -> Value {
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
         tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
         tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, both, or a server-owner delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
+        tool("desktop_gesture", "Hold input across calls", "Start a takeover on one window, advance it, or finish it. Capture an image with screenshot:true while input remains held. Idle, 120 s total, or intervention releases input. Always finish in cleanup.", gesture_schema(run_schema()["$defs"].clone()), false, true, false),
+        tool("desktop_control", "Reserve desktop input", "Acquire, release or inspect the input lock. Desktop runs on this connection reuse it. The visible banner and lock expire automatically; double Escape cancels control.", control_schema(), false, true, false),
         tool("desktop_screenshot", "Capture a window or display", "Returns a PNG and a frame id for coordinate input. Use display: all for the virtual desktop. Region takes pixels of an earlier frame without replacing the default frame. saveTo writes a new PNG; image: false returns metadata only.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896),"saveTo":property("string","Absolute path to a new .png file."),"image":{"type":"boolean","default":true}}),true), false, false, false),
         tool("desktop_record", "Record frames or system audio", "Sample a window or display on an interval. Returns frame ids and either a contact sheet of changed frames or individual saved PNGs. Audio records system playback only to a new WAV and requires operator opt-in.", record, false, false, false),
         tool("desktop_annotate", "Annotate a window or display", "Present or edit click-through marks, inspect their IDs, or render only the transparent PNG.", super::annotate::schema(), false, false, false),

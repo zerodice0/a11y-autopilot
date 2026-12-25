@@ -235,7 +235,7 @@ fn frame_path(directory: &Path, number: u32) -> PathBuf {
     directory.join(format!("frame-{number:03}.png"))
 }
 
-fn require_new(path: &Path) -> Result<(), ToolError> {
+pub(crate) fn require_new(path: &Path) -> Result<(), ToolError> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(file_error(path, e)),
@@ -244,6 +244,12 @@ fn require_new(path: &Path) -> Result<(), ToolError> {
             format!("{} already exists", path.display()),
         )),
     }
+}
+
+pub(crate) fn save_png(path: &Path, png: &[u8], cancel: &CancelToken) -> Result<(), ToolError> {
+    let mut output = Output::open(path)?;
+    output.file.write_all(png).map_err(|e| file_error(path, e))?;
+    output.publish(path, cancel)
 }
 
 fn file_error(path: &Path, error: io::Error) -> ToolError {

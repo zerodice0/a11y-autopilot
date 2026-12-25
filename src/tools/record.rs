@@ -80,7 +80,7 @@ pub(super) fn call<B: Backend>(
     }
 }
 
-fn absolute(path: &str) -> Result<&Path, crate::engine::ToolError> {
+pub(super) fn absolute(path: &str) -> Result<&Path, crate::engine::ToolError> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(invalid("saveTo must be an absolute path"));

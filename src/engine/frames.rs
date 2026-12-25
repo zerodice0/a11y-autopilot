@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::backend::Rect;
+use crate::backend::{DisplayInfo, Rect};
 
 /// Keep at least two complete recordings (each up to 120 frames).
 const MAX_FRAMES: usize = 256;
@@ -39,6 +39,7 @@ pub(crate) struct FrameTable {
     next: u32,
     order: VecDeque<u32>,
     entries: HashMap<u32, Frame>,
+    layouts: HashMap<u32, Vec<DisplayInfo>>,
     /// The last screenshot of a whole target; a zoomed part does not count.
     latest: HashMap<FrameTarget, u32>,
 }
@@ -66,16 +67,27 @@ impl FrameTable {
         if self.order.len() > MAX_FRAMES {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
+                self.layouts.remove(&old);
                 self.latest.retain(|_, &mut latest| latest != old);
             }
         }
         id
     }
 
+    pub(crate) fn remember_layout(&mut self, id: u32, displays: Vec<DisplayInfo>) {
+        self.layouts.insert(id, displays);
+    }
+
+    pub(crate) fn layout(&self, id: Option<u32>, target: &FrameTarget) -> Option<&[DisplayInfo]> {
+        let id = id.or_else(|| self.latest.get(target).copied())?;
+        self.layouts.get(&id).map(Vec::as_slice)
+    }
+
     pub fn invalidate(&mut self, target: &FrameTarget) {
         self.latest.remove(target);
         self.entries.retain(|_, frame| &frame.target != target);
         self.order.retain(|id| self.entries.contains_key(id));
+        self.layouts.retain(|id, _| self.entries.contains_key(id));
     }
 
     /// The screenshot `at` refers to: `id`, or the last one of `target`.

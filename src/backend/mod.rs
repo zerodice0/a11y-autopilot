@@ -459,6 +459,23 @@ impl InputGuard for NoGuard {
     }
 }
 
+/// The element and owning window returned by system-wide hit testing.
+pub type ScreenHit<E> = (WindowInfo<E>, E);
+
+#[derive(Debug, Clone, Copy)]
+pub struct PasteStatus {
+    pub requested: bool,
+    pub restored: bool,
+}
+
+pub trait PasteClipboard {
+    /// Ignore requests made before the shortcut (for example, by clipboard managers).
+    fn arm(&self) {}
+
+    /// Restore only while this transaction still owns the temporary selection.
+    fn finish(self: Box<Self>) -> BackendResult<PasteStatus>;
+}
+
 /// The platform specific half of the server.
 pub trait Backend: Send + Sync + 'static {
     /// Handle to one accessibility element. Equality and hashing must identify
@@ -720,6 +737,15 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    /// The accessible element and its owning window at a visible desktop point.
+    fn screen_element_at(
+        &self,
+        _x: f64,
+        _y: f64,
+    ) -> BackendResult<Option<ScreenHit<Self::Element>>> {
+        Err(BackendError::unsupported("system-wide position lookup is not supported"))
+    }
+
     /// A password field that could receive a click at a visible desktop point.
     fn secure_screen_element_at(&self, _x: f64, _y: f64) -> BackendResult<Option<Self::Element>> {
         Ok(None)
@@ -867,6 +893,15 @@ pub trait Backend: Send + Sync + 'static {
     fn open(&self, request: &OpenRequest) -> BackendResult<Opened> {
         let _ = request;
         Err(BackendError::unsupported("opening apps is not supported"))
+    }
+
+    /// Installs a temporary clipboard selection for a verified keyboard transaction.
+    fn begin_paste(
+        &self,
+        _text: Option<&str>,
+        _html: Option<&str>,
+    ) -> BackendResult<Box<dyn PasteClipboard>> {
+        Err(BackendError::unsupported("temporary paste is not supported"))
     }
 
     /// The clipboard's text; `None` when it holds no text.

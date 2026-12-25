@@ -41,7 +41,7 @@ use ax::{backend_error, events, scalar, text, AxElement, Scalar};
 use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession, InsertAt,
-    InstalledApp, NodeInfo, OpenRequest, Opened, ReadOpts, Rect, SessionTarget, States,
+    InstalledApp, NodeInfo, OpenRequest, Opened, ReadOpts, Rect, ScreenHit, SessionTarget, States,
     TakeoverError, TextUnit, ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::roles::{normalize_ax_role, role_carries_value, role_is_checkable};
@@ -977,6 +977,25 @@ impl Backend for MacBackend {
         checked_window_element(window, hit)
     }
 
+    fn screen_element_at(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> BackendResult<Option<ScreenHit<AxElement>>> {
+        let Some(hit) = AxElement::system_wide().element_at(x, y)
+            .map_err(|e| backend_error(e, "finding an element at the point"))?
+        else {
+            return Ok(None);
+        };
+        let app = hit.pid().and_then(|pid| apps::app_info(pid, String::new()))
+            .ok_or_else(|| BackendError::failed("cannot identify the app under the pointer"))?;
+        if let Some(reason) = crate::safety::forbidden_reason(&app) {
+            return Err(BackendError::new(ErrorKind::Permission, reason));
+        }
+        let window = self.windows(&app)?.into_iter().find(|window| contains_element(window, &hit));
+        Ok(window.map(|window| (window, hit)))
+    }
+
     fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<AxElement>> {
         let hit = AxElement::system_wide()
             .element_at(x, y)
@@ -1018,9 +1037,9 @@ impl Backend for MacBackend {
             .element_attribute("AXFocusedWindow")
             .map_err(|e| backend_error(e, "reading the focused window"))?;
         Ok(window.map(|element| WindowInfo {
+            title: text(&element.attribute("AXTitle").ok().flatten()).unwrap_or_default(),
             element,
             app,
-            title: String::new(),
         }))
     }
 
@@ -1314,6 +1333,10 @@ impl Backend for MacBackend {
             app: launch::open(request)?,
             notice: None,
         })
+    }
+
+    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
+        clipboard::begin(text, html)
     }
 
     fn clipboard_read(&self) -> BackendResult<Option<String>> {

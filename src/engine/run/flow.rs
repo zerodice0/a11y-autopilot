@@ -174,7 +174,14 @@ impl<B: Backend> Engine<B> {
             };
             match &step.op {
                 Op::Flow(flow) => self.run_flow(ctx, flow, step.target.as_ref(), id),
-                _ => self.run_step(ctx, step, id),
+                _ => {
+                    let result = self.run_step(ctx, step, id);
+                    if !matches!(step.op, Op::Sleep(_) | Op::Until { .. } | Op::Window { .. } | Op::Read(_)) {
+                        // A backend failure can still follow partial delivery.
+                        ctx.last_input = Some(Instant::now());
+                    }
+                    result
+                }
             }
         })();
         match result {

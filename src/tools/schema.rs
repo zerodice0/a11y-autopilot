@@ -115,9 +115,10 @@ fn step(op: &str, description: &str, required: &[&str], rules: &[Value]) -> Valu
         ),
         "key" => (true, &["key", "keys", "holdMs", "background", "takeover"]),
         "type" => (true, &["text", "background", "takeover"]),
+        "paste" => (true, &["content", "format", "background", "takeover"]),
         "activate" | "bringHere" => (false, &["takeover"]),
         "menu" => (false, &["path"]),
-        "window" => (false, &["title", "app", "timeoutMs"]),
+        "window" => (false, &["title", "titlePattern", "app", "timeoutMs"]),
         "read" => (true, &["as"]),
         "if" => (false, &["when", "then", "else", "timeoutMs"]),
         "repeat" => (false, &["steps", "times", "until", "whilst", "maxTimes"]),
@@ -182,8 +183,10 @@ fn run_schema() -> Value {
         "type":"object", "properties": {
             "app":property("string", "Exact app name, id or process before partial match."),
             "title":property("string", "Case-insensitive part of the window title."),
+            "titlePattern":property("string", "Unanchored regular expression matched against the title."),
         },
-        "anyOf":[{"required":["app"]},{"required":["title"]}],
+        "anyOf":[{"required":["app"]},{"required":["title"]},{"required":["titlePattern"]}],
+        "not":{"required":["title","titlePattern"]},
         "additionalProperties":false,
     });
 
@@ -228,11 +231,13 @@ fn run_schema() -> Value {
         "dx":property("number", "Horizontal scroll pixels; positive is right."),
         "dy":property("number", "Vertical scroll pixels; positive is down."),
         "text": {"type":"string"},
+        "content": {"type":"string", "minLength":1, "maxLength":MAX_TYPE_CHARS},
+        "format": {"enum":["text","html","markdown"]},
         "prefix": {"type":"string"}, "suffix": {"type":"string"},
         "start": {"type":"integer", "minimum":0}, "end": {"type":"integer", "minimum":0},
         "all": {"const":true}, "place": {"enum":["select","before","after"], "default":"select"},
         "ms":ms, "until":ref_("condition"),"timeoutMs":ms,
-        "app":{"type":"string"}, "title":{"type":"string"},
+        "app":{"type":"string"}, "title":{"type":"string"}, "titlePattern":{"type":"string"},
     });
     let flow_props = json!({
         "as":property("string", "Variable name. Read also records it in reads; an unnamed read uses the item id or <id>.<step>."),
@@ -273,11 +278,12 @@ fn run_schema() -> Value {
             step("drag", "Drag from/to or along a path of at least two screenshot points or element targets.", &[], &[pointer_or_keyboard.clone(), json!({"oneOf":[{"required":["from","to"],"not":key("path")},{"required":["path"],"not":required_any(&["from","to"]),"properties":{"path":{"type":"array","minItems":2,"items":endpoint}}}]})]),
             step("scroll", "Scroll at an element or screenshot pixel; at least one nonzero delta.", &[], &[point_or_target, at_point, pointer_or_keyboard.clone(), json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
             step("key", "Press one chord or hold keys together and release them in reverse. A target is focused and verified before input.", &[], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
-            step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard, optional_target, json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
+            step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
+            step("paste", "Verify keyboard focus, send Paste and restore the previous clipboard if unchanged. Markdown is rendered as HTML.", &["content","format"], &[pointer_or_keyboard, optional_target]),
             step("activate", "Bring the window to the front and leave it there; requires takeover.", &[], std::slice::from_ref(&activate)),
             step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
-            step("window", "Wait for exactly one matching window and continue in it, including later items.", &[], &[required_any(&["title","app"])]),
+            step("window", "Wait for one matching window. titlePattern is an unanchored regex, mutually exclusive with title.", &[], &[required_any(&["title","titlePattern","app"]), json!({"not":{"required":["title","titlePattern"]}})]),
             step("read", "Read an element's value into reads; as also binds a variable. Secure fields are refused.", &[], &[selector.clone()]),
         ],
     });
@@ -330,6 +336,7 @@ fn run_schema() -> Value {
                 "not":key("menu")
             }}}}}}}}
     ]);
+    schema["properties"]["display"]["description"] = json!("Display id, active, or all (the virtual desktop).");
     schema["$defs"] = json!({
         "target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition,
         "steps":{"type":"array","items":ref_("step")},
@@ -357,19 +364,23 @@ fn tool(
 
 /// The desktop and browser `tools/list` definitions.
 pub fn definitions() -> Value {
-    let mut find = select_window(
-        json!({
-            "role": {"type":"string"}, "name":{"type":"string"}, "value":{"type":"string"},
-            "limit":range(1,200,20), "at":frame_schema(false), "focused":{"const":true},
-        }),
-        false,
-    );
-    let filters = required_any(&["role", "name", "value", "limit"]);
-    find["allOf"] = json!([{"oneOf":[
-        {"not":required_any(&["at","focused"])},
-        {"required":["at"],"not":{"anyOf":[key("focused"),filters]}},
-        {"required":["focused"],"not":{"anyOf":[key("at"),filters]}},
-    ]}]);
+    let mut find = object(json!({
+        "window":{"type":"string"},"app":{"type":"string"},
+        "display":property("string", "Display id, active, or all; at uses native desktop coordinates unless frame is given."),
+        "role":{"type":"string"}, "name":{"type":"string"}, "value":{"type":"string"},
+        "limit":range(1,200,20), "at":frame_schema(false), "focused":{"const":true},
+    }));
+    find["properties"]["at"]["properties"]["frame"]["description"] =
+        json!("Screenshot frame id (fN). Omit for desktop coordinates with display or the latest screenshot with window/app.");
+    let window = json!({"oneOf":[key("window"),key("app")],"not":key("display")});
+    find["oneOf"] = json!([
+        {"allOf":[window,{"not":required_any(&["at","focused"])}]},
+        {"required":["at"],"anyOf":[window,key("display")],
+            "not":required_any(&["focused","role","name","value","limit"]),
+            "if":key("display"),"then":{"not":required_any(&["window","app"])}},
+        {"required":["focused"],"not":required_any(&["display","at","role","name","value","limit"]),
+            "if":required_any(&["window","app"]),"then":window},
+    ]);
     let mut observe = select_window(
         json!({
             "ref":property("string", "Restrict to this subtree; its root becomes depth 0."),
@@ -429,15 +440,21 @@ pub fn definitions() -> Value {
     audio["required"] = json!(["kind", "durationMs", "saveTo"]);
     let record = json!({"type":"object", "oneOf":[frames,audio]});
 
+    let mut windows = object(json!({
+        "app":{"type":"string"},"title":{"type":"string"},
+        "titlePattern":property("string", "Unanchored regular expression matched against the title."),
+        "waitMs":range(0,10000,0),
+    }));
+    windows["not"] = json!({"required":["title","titlePattern"]});
     let mut definitions = vec![
         tool("desktop_info", "Inspect the desktop session", "Check display ids and bounds, the focused window, and what this session allows. Capabilities are true or a reason; lock and secure-input status are included when known.", object(json!({})), true, false, true),
-        tool("desktop_windows", "List windows", "Find a window id, or wait for a window to appear. Supply a known app bundle id in app to avoid scanning unrelated apps on macOS. App name/id/process matches case-insensitively (exact before partial); title is a case-insensitive substring. Rows include bounds, focus and minimized state when known.", object(json!({"app":{"type":"string"},"title":{"type":"string"},"waitMs":range(0,10000,0)})), true, false, true),
+        tool("desktop_windows", "List windows", "Find a window id or wait for a window. App matches exact before partial; title matches a case-insensitive substring, or use titlePattern for regex. Rows include bounds, focus and minimized state when known.", windows, true, false, true),
         tool("desktop_observe", "Observe a window", "Read the accessibility hierarchy when discovering controls. Each line includes role, name, ref, and available value, state and actions. diff reports additions, removals and changes since the last whole-window observation; screenshot adds pixels and their frame id.", observe, true, false, true),
-        tool("desktop_find", "Find elements", "Find controls by case-insensitive parts of role, name or value (fields are ANDed), hit-test at a screenshot pixel, or read the focused element. Returns observe-style lines with refs; reports if the walk of up to 5000 nodes was incomplete.", find, true, false, true),
+        tool("desktop_find", "Find elements", "Find controls within a window or app. Use focused: true without a window for system focus, or display with at for hit testing; both return the associated window and element.", find, true, false, true),
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
         tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
         tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, or both. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
-        tool("desktop_screenshot", "Capture a window or display", "Use pixels when accessibility cannot see the control. Returns PNG and a frame id for coordinate input. Region takes pixels of an earlier frame and captures that area afresh; it has a new id but does not replace the default frame.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896)}),true), true, false, true),
+        tool("desktop_screenshot", "Capture a window or display", "Returns a PNG and a frame id for coordinate input. Use display: all for the virtual desktop. Region takes pixels of an earlier frame without replacing the default frame. saveTo writes a new PNG; image: false returns metadata only.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896),"saveTo":property("string","Absolute path to a new .png file."),"image":{"type":"boolean","default":true}}),true), false, false, false),
         tool("desktop_record", "Record frames or system audio", "Sample a window or display on an interval. Returns frame ids and either a contact sheet of changed frames or individual saved PNGs. Audio records system playback only to a new WAV and requires operator opt-in.", record, false, false, false),
         tool("desktop_annotate", "Annotate a window", "Show or replace click-through marks without taking focus. Use screenshot pixels or element refs. Render returns only transparent marks without presenting them; clear removes them.", select_window(super::annotate::schema(), false), false, false, false),
         tool("desktop_apps", "List installed apps", "Find launchable apps, including those without windows. Query matches a case-insensitive substring; runningOnly restricts the results to apps with running processes.", object(json!({"query":{"type":"string"},"runningOnly":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"default":50}})), true, false, true),

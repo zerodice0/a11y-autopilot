@@ -79,6 +79,7 @@ impl<B: Backend> Engine<B> {
             tracked: None,
             live: parent.live.clone(),
             read_live: false,
+            last_input: None,
             show_cursor: parent.show_cursor,
             cancel: parent.cancel,
             guard: Box::new(WorkerGuard(guard.clone())),

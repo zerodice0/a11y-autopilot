@@ -248,7 +248,7 @@ impl Slots<'_> {
     fn fields(&mut self, v: &Value, at: &str, keys: &[&str]) -> Result<(), String> {
         for &key in keys {
             if let Some(field) = v.get(key).filter(|v| v.as_str().is_some_and(|s| s.contains("${"))) {
-                self.text(field, &format!("{at}/{key}"), key == "pattern")?;
+                self.text(field, &format!("{at}/{key}"), matches!(key, "pattern" | "titlePattern"))?;
             }
         }
         Ok(())
@@ -273,7 +273,7 @@ impl Slots<'_> {
         self.selector(v, at)?;
         self.fields(v, at, &["equals", "value", "pattern"])?;
         if let Some(window) = v.get("window") {
-            self.fields(window, &format!("{at}/window"), &["title"])?;
+            self.fields(window, &format!("{at}/window"), &["title", "titlePattern"])?;
         }
         Ok(())
     }
@@ -285,7 +285,8 @@ impl Slots<'_> {
             "setvalue" => self.fields(v, "", &["value"]),
             "set" => self.fields(v, "", &["value", "pattern"]),
             "key" => self.fields(v, "", &["key"]),
-            "window" => self.fields(v, "", &["title"]),
+            "paste" => self.fields(v, "", &["content"]),
+            "window" => self.fields(v, "", &["title", "titlePattern"]),
             "wait" => v.get("until").map_or(Ok(()), |cond| self.expect(cond, "/until")),
             "menu" => {
                 if let Some(path) = v.get("path").and_then(Value::as_array) {

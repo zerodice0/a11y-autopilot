@@ -1,5 +1,6 @@
 //! Finding windows and elements.
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::capture::FramePoint;
@@ -14,19 +15,33 @@ use crate::safety;
 const FIND_MAX_NODES: usize = 5000;
 
 /// Selects windows by app and title. Both `None` selects every window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct WindowFilter {
     /// Same matching as the `app` argument of `desktop_windows`.
     pub app: Option<String>,
     /// Case-insensitive part of the title.
     pub title: Option<String>,
+    pub title_pattern: Option<Regex>,
 }
 
 impl WindowFilter {
+    pub(crate) fn parse_title_pattern(
+        title: Option<&str>,
+        pattern: Option<&str>,
+    ) -> Result<Option<Regex>, String> {
+        if title.is_some() && pattern.is_some() {
+            return Err("title and titlePattern cannot be combined".into());
+        }
+        pattern
+            .map(|p| Regex::new(p).map_err(|e| format!("invalid regular expression: {e}")))
+            .transpose()
+    }
+
     fn matches_title(&self, title: &str) -> bool {
         self.title
             .as_deref()
             .is_none_or(|part| title.to_lowercase().contains(&part.to_lowercase()))
+            && self.title_pattern.as_ref().is_none_or(|p| p.is_match(title))
     }
 }
 
@@ -85,7 +100,7 @@ impl<B: Backend> Engine<B> {
                 let pids: Vec<_> = apps.iter().map(|app| app.pid).collect();
                 let any_title = WindowFilter {
                     app: filter.app.clone(),
-                    title: None,
+                    ..WindowFilter::default()
                 };
                 let mut quick = WindowsReport::default();
                 let mut found = self.scan_apps(apps, &any_title, Some(&mut quick))?;
@@ -172,6 +187,43 @@ impl<B: Backend> Engine<B> {
         Ok(windows)
     }
 
+    pub(crate) fn find_on_screen(
+        &self,
+        at: Option<(&str, FramePoint)>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        self.settle_read(should_stop);
+        let hit = if let Some((display, point)) = at {
+            let (x, y) = self.resolve_display_point(display, point)?;
+            self.backend.screen_element_at(x, y)?
+        } else if let Some(window) = self.backend.keyboard_window()? {
+            if let Some(reason) = safety::forbidden_reason(&window.app) {
+                return Err(ToolError::new("forbidden_app", reason));
+            }
+            self.backend.prepare_app(&window.app);
+            self.backend.focused_element(&window)?.map(|el| (window, el))
+        } else {
+            None
+        };
+        let Some((window, element)) = hit else {
+            return Ok(json!({ "window": null, "element": null }));
+        };
+        if let Some(reason) = safety::forbidden_reason(&window.app) {
+            return Err(ToolError::new("forbidden_app", reason));
+        }
+        let id = self.windows.lock().unwrap().upsert(window.clone());
+        let info = self.read_node(&element, OBSERVE_READ)?;
+        let reference = self.refs.lock().unwrap().intern(
+            &element, &info.role, info.name.as_deref(), id,
+        );
+        let state = self.backend.window_states(&[&window]).into_iter().next().unwrap_or_default();
+        Ok(json!({
+            "window": super::WindowRow::from_info(id, &window, state).to_json(),
+            "element": node_line(&info, reference),
+            "ref": format_ref(reference),
+        }))
+    }
+
     pub(crate) fn find_elements(
         &self,
         wid: u32,
@@ -179,6 +231,7 @@ impl<B: Backend> Engine<B> {
         search: ElementSearch<'_>,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<String, ToolError> {
+        self.settle_read(should_stop);
         self.backend.prepare_app(&window.app);
         if let ElementSearch::Query {
             role,

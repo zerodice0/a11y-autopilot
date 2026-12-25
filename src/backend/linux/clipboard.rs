@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{atom_manager, COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
 
 use crate::backend::x11_logic::{session_kind, SessionKind};
-use crate::backend::{BackendError, BackendResult, ErrorKind};
+use crate::backend::{BackendError, BackendResult, ErrorKind, PasteClipboard, PasteStatus};
 
 const DEADLINE: Duration = Duration::from_secs(4);
 const NO_DISPLAY: &str = "the clipboard requires a Wayland or X11 display";
@@ -58,31 +60,102 @@ pub fn read(html: bool) -> BackendResult<Option<String>> {
 
 pub fn write(text: &str, html: Option<&str>) -> BackendResult<()> {
     match session_kind() {
-        SessionKind::Wayland => {
-            let options = copy::Options::new();
-            let text = copy::Source::Bytes(text.as_bytes().into());
-            let result = if let Some(html) = html {
-                options.copy_multi(vec![
-                    copy::MimeSource {
-                        source: text,
-                        mime_type: copy::MimeType::Text,
-                    },
-                    copy::MimeSource {
-                        source: copy::Source::Bytes(html.as_bytes().into()),
-                        mime_type: copy::MimeType::Specific("text/html".into()),
-                    },
-                ])
-            } else {
-                options.copy(text, copy::MimeType::Text)
-            };
-            result.map_err(|e| match e {
-                copy::Error::MissingProtocol { .. } | copy::Error::NoSeats => BackendError::unsupported(format!("Wayland clipboard is unavailable: {e}; the compositor must expose ext-data-control-v1 or wlr-data-control")),
-                _ => BackendError::failed(format!("cannot claim the Wayland clipboard: {e}")),
-            })
-        }
-        SessionKind::X11 => x11_write(text, html),
+        SessionKind::Wayland => wayland_write(Some(text), html, None),
+        SessionKind::X11 => x11_claim(Some(text), html, None, None).map(|_| ()),
         SessionKind::Headless => Err(BackendError::unsupported(NO_DISPLAY)),
     }
+}
+
+enum Ownership {
+    Wayland(String),
+    X11 { owner: Window, read: Arc<AtomicU8> },
+}
+
+struct Temporary {
+    text: Option<String>,
+    html: Option<String>,
+    ownership: Ownership,
+}
+
+impl PasteClipboard for Temporary {
+    fn arm(&self) {
+        if let Ownership::X11 { read, .. } = &self.ownership {
+            read.store(1, Ordering::Release);
+        }
+    }
+
+    fn finish(self: Box<Self>) -> BackendResult<PasteStatus> {
+        let text = self.text.as_deref();
+        let html = self.html.as_deref();
+        match &self.ownership {
+            Ownership::Wayland(marker) => {
+                let restored = match paste::get_mime_types(paste::ClipboardType::Regular, paste::Seat::Unspecified) {
+                    Ok(types) => types.contains(marker),
+                    Err(paste::Error::ClipboardEmpty) => false,
+                    Err(e) => return Err(wayland_paste_error(e)),
+                };
+                if restored {
+                    wayland_write(text, html, None)?;
+                }
+                // wl-clipboard-rs serves requests on its own thread without a
+                // per-transfer callback. Do not infer consumption from delivery.
+                Ok(PasteStatus { requested: false, restored })
+            }
+            Ownership::X11 { owner, read } => {
+                let restored = x11_claim(text, html, Some(*owner), None)?.is_some();
+                Ok(PasteStatus { requested: read.load(Ordering::Acquire) == 2, restored })
+            }
+        }
+    }
+}
+
+pub(super) fn begin(text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
+    let (text_before, html_before, ownership) = match session_kind() {
+        SessionKind::Wayland => {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let marker = format!("application/x-a11y-paste-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let text_before = wayland_read(false)?;
+            let html_before = wayland_read(true)?;
+            wayland_write(text, html, Some(&marker))?;
+            (text_before, html_before, Ownership::Wayland(marker))
+        }
+        SessionKind::X11 => {
+            let (conn, win, atoms) = x11_window()?;
+            let prior = selection_owner(&conn, &atoms)?;
+            let text_before = x11_read(false)?;
+            let html_before = x11_read(true)?;
+            // Keep the connection alive until after the conditional claim.
+            let read = Arc::new(AtomicU8::new(0));
+            let owner = x11_claim(text, html, Some(prior), Some(read.clone()))?
+                .ok_or_else(|| xerr("the clipboard changed while saving its contents"))?;
+            let _ = conn.destroy_window(win);
+            (text_before, html_before, Ownership::X11 { owner, read })
+        }
+        SessionKind::Headless => return Err(BackendError::unsupported(NO_DISPLAY)),
+    };
+    Ok(Box::new(Temporary { text: text_before, html: html_before, ownership }))
+}
+
+fn wayland_write(text: Option<&str>, html: Option<&str>, marker: Option<&str>) -> BackendResult<()> {
+    let mut formats = Vec::with_capacity(3);
+    if let Some(text) = text {
+        formats.push(copy::MimeSource { source: copy::Source::Bytes(text.as_bytes().into()), mime_type: copy::MimeType::Text });
+    }
+    if let Some(html) = html {
+        formats.push(copy::MimeSource { source: copy::Source::Bytes(html.as_bytes().into()), mime_type: copy::MimeType::Specific("text/html".into()) });
+    }
+    if let Some(marker) = marker {
+        formats.push(copy::MimeSource { source: copy::Source::Bytes(Box::new([])), mime_type: copy::MimeType::Specific(marker.into()) });
+    }
+    let result = if formats.is_empty() {
+        copy::clear(copy::ClipboardType::Regular, copy::Seat::All)
+    } else {
+        copy::Options::new().copy_multi(formats)
+    };
+    result.map_err(|e| match e {
+        copy::Error::MissingProtocol { .. } | copy::Error::NoSeats => BackendError::unsupported(format!("Wayland clipboard is unavailable: {e}; the compositor must expose ext-data-control-v1 or wlr-data-control")),
+        _ => BackendError::failed(format!("cannot claim the Wayland clipboard: {e}")),
+    })
 }
 
 fn wayland_paste_error(error: paste::Error) -> BackendError {
@@ -344,42 +417,58 @@ struct Transfer {
     until: Instant,
 }
 
-fn x11_write(text: &str, html: Option<&str>) -> BackendResult<()> {
+fn selection_owner(conn: &RustConnection, atoms: &Atoms) -> BackendResult<Window> {
+    Ok(conn.get_selection_owner(atoms.CLIPBOARD).map_err(xerr)?.reply().map_err(xerr)?.owner)
+}
+
+fn x11_claim(
+    text: Option<&str>,
+    html: Option<&str>,
+    expected: Option<Window>,
+    read: Option<Arc<AtomicU8>>,
+) -> BackendResult<Option<Window>> {
     let (conn, win, atoms) = x11_window()?;
-    u32::try_from(text.len().max(html.map_or(0, str::len)))
+    let claimed_window = if text.is_some() || html.is_some() { win } else { NONE };
+    u32::try_from(text.map_or(0, str::len).max(html.map_or(0, str::len)))
         .map_err(|_| xerr("a format exceeds the X11 clipboard size limit"))?;
     // Prepare the serving thread before claiming; failure to start changes no selection.
     let (ready, reply) = std::sync::mpsc::sync_channel(1);
-    let text = text.to_owned();
+    let text = text.map(str::to_owned);
     let html = html.map(str::to_owned);
     thread::Builder::new()
         .name("x11-clipboard".into())
         .spawn(move || {
             let claimed = (|| {
-                conn.set_selection_owner(win, atoms.CLIPBOARD, CURRENT_TIME)
-                    .map_err(xerr)?
-                    .check()
-                    .map_err(xerr)?;
-                if conn
-                    .get_selection_owner(atoms.CLIPBOARD)
-                    .map_err(xerr)?
-                    .reply()
-                    .map_err(xerr)?
-                    .owner
-                    != win
-                {
-                    return Err(xerr("another application took clipboard ownership"));
+                if expected.is_some() {
+                    conn.grab_server().map_err(xerr)?.check().map_err(xerr)?;
                 }
-                Ok(())
+                let result = (|| {
+                    if let Some(expected) = expected {
+                        if selection_owner(&conn, &atoms)? != expected {
+                            return Ok(None);
+                        }
+                    }
+                    conn.set_selection_owner(claimed_window, atoms.CLIPBOARD, CURRENT_TIME)
+                        .map_err(xerr)?.check().map_err(xerr)?;
+                    if selection_owner(&conn, &atoms)? != claimed_window {
+                        return Err(xerr("another application took clipboard ownership"));
+                    }
+                    Ok(Some(claimed_window))
+                })();
+                if expected.is_some() {
+                    conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)?;
+                }
+                result
             })();
-            let serving = claimed.is_ok();
+            let serving = matches!(&claimed, Ok(Some(owner)) if *owner == win);
             if ready.send(claimed).is_ok() && serving {
                 serve_x11(
                     &conn,
                     win,
                     &atoms,
-                    text.as_bytes(),
+                    text.as_deref().map(str::as_bytes),
                     html.as_deref().map(str::as_bytes),
+                    read.as_deref(),
                 );
             }
         })
@@ -387,24 +476,23 @@ fn x11_write(text: &str, html: Option<&str>) -> BackendResult<()> {
     reply.recv().map_err(xerr)?
 }
 
-fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], html: Option<&[u8]>) {
+fn serve_x11(
+    conn: &RustConnection, win: Window, atoms: &Atoms,
+    text: Option<&[u8]>, html: Option<&[u8]>, read: Option<&AtomicU8>,
+) {
     // Keep individual requests comfortably below the negotiated server limit.
     let chunk_size = conn
         .maximum_request_bytes()
         .saturating_sub(64)
         .clamp(1, 64 * 1024);
     let mut transfers = HashMap::<(Window, Atom), Transfer>::new();
-    let is_ascii = text.is_ascii();
     let legacy = u32::from(AtomEnum::STRING);
-    let mut targets = vec![
-        atoms.TARGETS,
-        atoms.UTF8_STRING,
-        atoms.UTF8_PLAIN,
-        atoms.PLAIN,
-        atoms.TEXT,
-    ];
-    if is_ascii {
-        targets.push(legacy);
+    let mut targets = vec![atoms.TARGETS];
+    if let Some(text) = text {
+        targets.extend([atoms.UTF8_STRING, atoms.UTF8_PLAIN, atoms.PLAIN, atoms.TEXT]);
+        if text.is_ascii() {
+            targets.push(legacy);
+        }
     }
     if html.is_some() {
         targets.push(atoms.HTML);
@@ -413,7 +501,7 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], htm
         if target == atoms.HTML {
             html.unwrap_or_default()
         } else {
-            text
+            text.unwrap_or_default()
         }
     };
     while let Ok(event) = conn.wait_for_event() {
@@ -486,6 +574,11 @@ fn serve_x11(conn: &RustConnection, win: Window, atoms: &Atoms, text: &[u8], htm
                 };
                 if result.is_err() || reject_x11(conn, event, prop).is_err() {
                     break;
+                }
+                if target != atoms.TARGETS {
+                    if let Some(read) = read {
+                        let _ = read.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed);
+                    }
                 }
             }
             Event::PropertyNotify(event) if event.state == Property::DELETE => {

@@ -38,7 +38,7 @@ use crate::backend::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, Change, Check, Children, DisplayInfo, ErrorKind, InputGuard, InputSession,
     InsertAt, InstalledApp, NoGuard, NodeInfo, OpenRequest, Opened, Position, ReadOpts, Rect,
-    Reports, SessionTarget, States, TakeoverError, TextUnit, Tree, ValueArg, ValueRead, WindowInfo,
+    Reports, ScreenHit, SessionTarget, States, TakeoverError, TextUnit, Tree, ValueArg, ValueRead, WindowInfo,
     WindowState,
 };
 use crate::roles::role_carries_value;
@@ -815,6 +815,53 @@ impl Backend for LinuxBackend {
         bus.hit_test(&window.element, x.floor() as i32, y.floor() as i32, coords)
     }
 
+    fn screen_element_at(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> BackendResult<Option<ScreenHit<AtspiRef>>> {
+        let owners = match session_kind() {
+            SessionKind::Wayland => wayland::screen_window_owners(x, y)?,
+            SessionKind::X11 => x11::screen_window_owner(x, y)?.into_iter().collect(),
+            SessionKind::Headless => return Err(BackendError::unsupported(NO_DISPLAY)),
+        };
+        let [(pid, caption)] = owners.as_slice() else {
+            return if owners.is_empty() {
+                Ok(None)
+            } else {
+                Err(BackendError::unsupported("the compositor does not identify the topmost window at this point"))
+            };
+        };
+        let context = "identifying the accessible window at the point";
+        let bus = self.bus()?;
+        let roots = bus.app_roots(|p| p == *pid).map_err(|e| backend_error(&e, context))?;
+        let mut matching = None;
+        let mut only = None;
+        let mut count = 0;
+        for (root, pid) in roots {
+            let name = bus.name(&root).map_err(|e| backend_error(&e, context))?;
+            let app = accessible_app(&root, pid, name.unwrap_or_default());
+            if let Some(reason) = crate::safety::forbidden_reason(&app) {
+                return Err(BackendError::new(ErrorKind::Permission, reason));
+            }
+            for (element, title) in bus.top_levels(&root).map_err(|e| backend_error(&e, context))? {
+                count += 1;
+                let window = WindowInfo { app: app.clone(), element, title: title.unwrap_or_default() };
+                if window.title == *caption {
+                    if matching.replace(window).is_some() {
+                        return Ok(None);
+                    }
+                } else if count == 1 {
+                    only = Some(window);
+                }
+            }
+        }
+        let Some(window) = matching.or_else(|| only.filter(|_| count == 1)) else {
+            return Ok(None);
+        };
+        Ok(self.element_at(&window, x, y)?.map(|element| (window, element)))
+    }
+
     fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<AtspiRef>> {
         let owners: Vec<_> = match session_kind() {
             SessionKind::Wayland => wayland::screen_window_owners(x, y)?,
@@ -1065,6 +1112,10 @@ impl Backend for LinuxBackend {
 
     fn open(&self, request: &OpenRequest) -> BackendResult<Opened> {
         desktop_apps::open(request)
+    }
+
+    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn crate::backend::PasteClipboard>> {
+        clipboard::begin(text, html)
     }
 
     fn clipboard_read(&self) -> BackendResult<Option<String>> {

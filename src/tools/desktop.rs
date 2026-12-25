@@ -53,7 +53,7 @@ pub fn call<B: Backend>(
         "desktop_inspect" => |engine, args, _| inspect(engine, args),
         "desktop_menu" => |engine, args, cancel| menu(engine, args, cancel),
         "desktop_run" => return Some(finish(run(engine, args, cancel))),
-        "desktop_screenshot" => |engine, args, _| screenshot(engine, args),
+        "desktop_screenshot" => screenshot,
         "desktop_record" => record::call,
         "desktop_annotate" => |engine, args, _| super::annotate::annotate(engine, args),
         "desktop_apps" => |engine, args, _| apps::apps(engine, args),
@@ -237,10 +237,14 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
 }
 
 fn windows_args(args: &Args<'_>) -> Result<(WindowFilter, Duration), ToolError> {
-    args.only(&["app", "title", "waitMs"])?;
+    args.only(&["app", "title", "titlePattern", "waitMs"])?;
+    let title = args.text("title")?;
+    let title_pattern = WindowFilter::parse_title_pattern(title, args.text("titlePattern")?)
+        .map_err(|e| invalid(format!("titlePattern: {e}")))?;
     let filter = WindowFilter {
         app: args.nonempty("app")?.map(str::to_owned),
-        title: args.text("title")?.map(str::to_owned),
+        title: title.map(str::to_owned),
+        title_pattern,
     };
     let wait = Duration::from_millis(args.uint("waitMs", 0, 10_000)?.unwrap_or(0));
     Ok((filter, wait))
@@ -285,7 +289,7 @@ fn observe<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken
     let mut output = ToolOutput::text(text);
     if screenshot {
         check_cancelled(cancel)?;
-        match engine.capture_window(wid, &win, None, DEFAULT_IMAGE_SIZE) {
+        match engine.capture_window(wid, &win, None, DEFAULT_IMAGE_SIZE, true) {
             Ok(shot) => add_screenshot(&mut output.content, shot),
             Err(error) => {
                 let mut failure = ToolOutput::error(&error);
@@ -299,9 +303,10 @@ fn observe<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken
 
 fn find<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
     args.only(&[
-        "window", "app", "role", "name", "value", "limit", "at", "focused",
+        "window", "app", "display", "role", "name", "value", "limit", "at", "focused",
     ])?;
-    let target = Target::parse(args, false)?;
+    let display = args.nonempty("display")?;
+    let window_selected = args.nonempty("window")?.is_some() || args.nonempty("app")?.is_some();
     let at = args.get("at").map(Args::point).transpose()?;
     let focused = args.boolean("focused")?;
     let role = args.text("role")?;
@@ -315,7 +320,19 @@ fn find<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -
         (None, None, _) => ElementSearch::Query { role, name, value, limit: limit.unwrap_or(20) as usize },
         _ => return Err(invalid("use at, focused: true, or role/name/value filters with an optional limit, not a combination")),
     };
-    let (wid, win) = target.resolve_window(engine)?;
+    let stopped = || cancel.is_cancelled();
+    if !window_selected {
+        let point = match (display, &search) {
+            (Some(display), ElementSearch::At(point)) => Some((display, *point)),
+            (None, ElementSearch::Focused) => None,
+            _ => return Err(invalid("give window or app, display with at, or focused: true")),
+        };
+        return Ok(ToolOutput::json(engine.find_on_screen(point, &stopped)?, false));
+    }
+    if display.is_some() {
+        return Err(invalid("display cannot be combined with window or app"));
+    }
+    let (wid, win) = Target::parse(args, false)?.resolve_window(engine)?;
     Ok(ToolOutput::text(engine.find_elements(
         wid,
         &win,
@@ -378,7 +395,7 @@ fn run<B: Backend>(engine: &Engine<B>, args: &Value, cancel: &CancelToken) -> To
     Ok(ToolOutput::json(report.to_json(), report.stopped.is_some()))
 }
 
-fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
+fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {
     args.only(&[
         "window",
         "app",
@@ -386,8 +403,18 @@ fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
         "region",
         "maxWidth",
         "maxHeight",
+        "saveTo",
+        "image",
     ])?;
     let target = Target::parse(args, true)?;
+    let image = args.boolean("image")?.unwrap_or(true);
+    let save = args.nonempty("saveTo")?.map(record::absolute).transpose()?;
+    if let Some(path) = save {
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            return Err(invalid("saveTo must name a new .png file"));
+        }
+        crate::engine::record::require_new(path)?;
+    }
     let region = args.get("region").map(Args::region).transpose()?;
     let max_size = (
         args.uint("maxWidth", 1, 3840)?
@@ -395,18 +422,36 @@ fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
         args.uint("maxHeight", 1, 2400)?
             .unwrap_or(u64::from(DEFAULT_IMAGE_SIZE.1)) as u32,
     );
+    engine.settle_read(&|| cancel.is_cancelled());
+    check_cancelled(cancel)?;
+    let encode = image || save.is_some();
     let shot = match target {
-        Target::Display(display) => engine.capture_display(display, region, max_size)?,
+        Target::Display(display) => engine.capture_display(display, region, max_size, encode)?,
         target => {
             let (wid, win) = target.resolve_window(engine)?;
-            engine.capture_window(wid, &win, region, max_size)?
+            engine.capture_window(wid, &win, region, max_size, encode)?
         }
     };
+    let structured = if !image || save.is_some() {
+        Some(json!({
+            "frame": shot.frame, "width": shot.width, "height": shot.height,
+            "target": shot.target, "note": shot.note, "path": save,
+        }))
+    } else {
+        None
+    };
+    if let Some(path) = save {
+        crate::engine::record::save_png(path, &shot.png, cancel)?;
+    }
     let mut content = Vec::with_capacity(3);
-    add_screenshot(&mut content, shot);
+    if image {
+        add_screenshot(&mut content, shot);
+    } else if let Some(value) = &structured {
+        content.push(Content::Text(value.to_string()));
+    }
     Ok(ToolOutput {
         content,
-        structured: None,
+        structured,
         is_error: false,
     })
 }
@@ -478,10 +523,105 @@ mod tests {
     use crate::engine::EngineConfig;
 
     #[test]
+    fn tools_parity_selects_screens_and_windows_and_restores_clipboard() {
+        use crate::backend::{DisplayInfo, Rect, WindowState};
+        use crate::image::Pixels;
+
+        let fake = FakeBackend::new();
+        let window = fake.add_app_window("Editor", None, "editor", "Draft 12 — Editor");
+        let left = Rect::new(-6., -4., 4., 4.);
+        let right = Rect::new(0., 0., 4., 4.);
+        let editor = Rect::new(-5., -3., 2., 2.);
+        fake.with(|s| {
+            let entry = s.add_node(Some(window), "textfield", Some("Notes"));
+            s.nodes[entry].frame = Some(editor);
+            s.nodes[entry].focused = true;
+            s.window_states.insert(window, WindowState { frame: Some(left), focused: true, minimized: false });
+            for (id, bounds, scale, size, color) in [
+                ("left", left, 1., 4, [255, 0, 0, 255]),
+                ("right", right, 2., 8, [0, 0, 255, 255]),
+            ] {
+                s.displays.push(DisplayInfo { id: id.into(), name: id.into(), bounds, scale, primary: id == "right" });
+                s.display_pixels.insert(id.into(), Pixels::new(size, size, color.repeat((size * size) as usize)).unwrap());
+            }
+            s.takeover.screens = vec![left, right];
+            s.clipboard = (Some("before".into()), Some("<b>before</b>".into()));
+        });
+        let directory = std::env::temp_dir().join(format!("a11y-parity-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let e = Engine::new(fake, EngineConfig {
+            lock_path: directory.join("input.lock"), ..EngineConfig::default()
+        });
+        let cancel = CancelToken::new();
+        let call = |name, args| super::call(&e, name, &args, &cancel).unwrap();
+        let windows = call("desktop_windows", json!({"titlePattern":r"Draft \d+"}));
+        let windows = windows.structured.unwrap();
+        let w = windows["windows"][0]["id"].as_str().unwrap();
+        let hit = call("desktop_find", json!({"focused":true})).structured.unwrap();
+        assert_eq!(hit["window"]["id"], w);
+        assert!(hit["element"].as_str().unwrap().contains("Notes"));
+
+        let path = directory.join("new.png");
+        let args = json!({"display":"all", "image":false, "saveTo":path});
+        let shot = call("desktop_screenshot", args.clone());
+        assert!(!shot.is_error);
+        assert!(shot.content.iter().all(|c| !matches!(c, Content::Image { .. })));
+        let frame = shot.structured.unwrap()["frame"].as_str().unwrap().to_owned();
+        let png = std::fs::read(&path).unwrap();
+        let pixels = Pixels::from_png(&png).unwrap();
+        assert_eq!((pixels.width, pixels.height), (20, 16));
+        let pixel = |x: usize, y: usize| &pixels.rgba[(y * 20 + x) * 4..(y * 20 + x + 1) * 4];
+        assert_eq!(pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(19, 15), [0, 0, 255, 255]);
+        assert_eq!(pixel(10, 5), [0, 0, 0, 0]);
+        assert_eq!(call("desktop_screenshot", args).structured.unwrap()["error"], "file_exists");
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        let lookup = call("desktop_find", json!({"display":"all","at":{"x":3,"y":3,"frame":frame}}))
+            .structured.unwrap();
+        assert_eq!(lookup["window"]["id"], w);
+        assert_eq!(lookup["ref"], hit["ref"]);
+        let native_hit = call("desktop_find", json!({"display":"all","at":{"x":-4,"y":-2}}))
+            .structured.unwrap();
+        assert_eq!(native_hit["ref"], hit["ref"]);
+        let clicks = call("desktop_run", json!({"display":"all","items":[
+            {"steps":[{"op":"click","at":{"x":10,"y":5},"takeover":true}]},
+            {"steps":[{"op":"click","at":{"x":17,"y":11},"takeover":true}]},
+        ]})).structured.unwrap();
+        assert_eq!(clicks["failures"][0]["reason"], "offscreen");
+        assert_eq!(clicks["done"], 1);
+        assert!(e.backend().inputs()[0].starts_with("click:2.75,1.75"));
+
+        let paste = |content, format| call("desktop_run", json!({"window":w,"items":[
+            {"steps":[{"op":"window","titlePattern":r"Draft \d+"},
+                {"op":"paste","target":{"name":"Notes"},"format":format,"content":content,"takeover":true}],
+             "expect":{"window":{"titlePattern":"Editor$"},"state":"exists"}}
+        ]})).structured.unwrap();
+        assert_eq!(paste("a **bold** word", "markdown")["done"], 1);
+        e.backend().with(|s| {
+            assert_eq!(s.pasted[0].1.as_deref(), Some("<p>a <strong>bold</strong> word</p>\n"));
+            assert_eq!(s.clipboard.0.as_deref(), Some("before"));
+            assert_eq!(s.clipboard.1.as_deref(), Some("<b>before</b>"));
+            s.clipboard_during_paste = Some((Some("user's own copy".into()), None));
+        });
+        let changed = paste("other", "text");
+        assert_eq!(changed["done"], 1);
+        assert!(changed["warnings"][0].as_str().unwrap().contains("newer selection"));
+        e.backend().with(|s| {
+            assert_eq!(s.pasted[1].0.as_deref(), Some("other"));
+            assert_eq!(s.clipboard.0.as_deref(), Some("user's own copy"));
+        });
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn invalid_arguments_fail_before_resolving_the_target_or_touching_the_desktop() {
         let engine = Engine::new(FakeBackend::new(), EngineConfig::default());
         for (name, arguments, message) in [
             ("desktop_windows", json!({"waitMs": 10_001}), "waitMs"),
+            ("desktop_windows", json!({"titlePattern": "["}), "titlePattern"),
+            ("desktop_windows", json!({"title":"Notes", "titlePattern":"."}), "cannot be combined"),
+            ("desktop_screenshot", json!({"display":"all", "saveTo":"relative.png"}), "absolute"),
             (
                 "desktop_observe",
                 json!({"window":"w1", "app":"Calc"}),

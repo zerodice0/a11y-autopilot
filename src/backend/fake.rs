@@ -10,9 +10,9 @@ use std::time::Duration;
 use super::{
     ActionKind, AppInfo, Backend, BackendError, BackendResult, Capabilities, Capture,
     CaptureRequest, CaptureTarget, Change, Check, Children, ClickOpts, DisplayInfo, DragOpts,
-    InputGuard, InputSession, InsertAt, Interruption, NodeInfo, Position, ReadOpts, Rect, Reports,
-    SessionTarget, States, StopCheck, TakeoverError, TakeoverErrorKind, TextUnit, Tree, TreeNode,
-    ValueArg, ValueRead, WindowInfo, WindowState,
+    InputGuard, InputSession, InsertAt, Interruption, NodeInfo, PasteClipboard, PasteStatus, Position,
+    ReadOpts, Rect, Reports, ScreenHit, SessionTarget, States, StopCheck, TakeoverError,
+    TakeoverErrorKind, TextUnit, Tree, TreeNode, ValueArg, ValueRead, WindowInfo, WindowState,
 };
 use crate::image::Pixels;
 use crate::keys::{KeyCombo, Modifiers};
@@ -153,7 +153,12 @@ pub struct FakeState {
     pub takeover: FakeTakeover,
     pub background: FakeBackground,
     pub displays: Vec<DisplayInfo>,
+    pub display_pixels: HashMap<String, Pixels>,
     pub window_states: HashMap<usize, WindowState>,
+    pub clipboard: (Option<String>, Option<String>),
+    pub pasted: Vec<(Option<String>, Option<String>)>,
+    pub clipboard_during_paste: Option<(Option<String>, Option<String>)>,
+    clipboard_generation: u64,
     pub pointer_lookup_error: Option<super::ErrorKind>,
     pub next_focus: VecDeque<Result<Option<usize>, super::ErrorKind>>,
     pub text_unit: TextUnit,
@@ -403,6 +408,25 @@ impl FakeBackend {
     }
 }
 
+struct FakePaste {
+    state: Arc<Mutex<FakeState>>,
+    generation: u64,
+    before: (Option<String>, Option<String>),
+    requests_before: usize,
+}
+
+impl PasteClipboard for FakePaste {
+    fn finish(self: Box<Self>) -> BackendResult<PasteStatus> {
+        let mut state = self.state.lock().unwrap();
+        let restored = state.clipboard_generation == self.generation;
+        if restored {
+            state.clipboard = self.before;
+            state.clipboard_generation += 1;
+        }
+        Ok(PasteStatus { requested: state.pasted.len() > self.requests_before, restored })
+    }
+}
+
 struct FakeSession {
     state: Arc<Mutex<FakeState>>,
     window: Option<usize>,
@@ -582,6 +606,15 @@ impl InputSession for FakeSession {
         } else {
             format!("key:{combo}:{}ms", hold.as_millis())
         };
+        if matches!(combo.to_string().as_str(), "ctrl+v" | "cmd+v") {
+            let mut state = self.state.lock().unwrap();
+            let clipboard = state.clipboard.clone();
+            state.pasted.push(clipboard);
+            if let Some(replacement) = state.clipboard_during_paste.take() {
+                state.clipboard = replacement;
+                state.clipboard_generation += 1;
+            }
+        }
         self.record(input);
         if !hold.is_zero() {
             self.hold("key", stop)?;
@@ -1041,8 +1074,12 @@ impl Backend for FakeBackend {
             CaptureTarget::Window(win) => self.window_states(&[win])[0].frame,
             CaptureTarget::Display(display) => Some(display.bounds),
         };
+        let pixels = match request.target {
+            CaptureTarget::Display(display) => self.with(|s| s.display_pixels.get(&display.id).cloned()),
+            _ => None,
+        };
         Ok(Capture {
-            pixels: Pixels::new(2, 2, vec![0; 16]).expect("the buffer fits"),
+            pixels: pixels.unwrap_or_else(|| Pixels::new(2, 2, vec![0; 16]).expect("the buffer fits")),
             area: request
                 .region
                 .or(area)
@@ -1075,6 +1112,34 @@ impl Backend for FakeBackend {
             }
             Ok(hit)
         })
+    }
+
+    fn screen_element_at(
+        &self, x: f64, y: f64,
+    ) -> BackendResult<Option<ScreenHit<FakeEl>>> {
+        for app in self.apps()?.into_iter().rev() {
+            for window in self.windows(&app)?.into_iter().rev() {
+                if self.window_states(&[&window])[0].frame.is_some_and(|r| r.contains(x, y)) {
+                    return Ok(self.element_at(&window, x, y)?.map(|el| (window, el)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn begin_paste(&self, text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
+        Ok(self.with(|state| {
+            let before = std::mem::replace(
+                &mut state.clipboard, (text.map(str::to_owned), html.map(str::to_owned)),
+            );
+            state.clipboard_generation += 1;
+            Box::new(FakePaste {
+                state: self.state.clone(),
+                generation: state.clipboard_generation,
+                before,
+                requests_before: state.pasted.len(),
+            }) as Box<dyn PasteClipboard>
+        }))
     }
 
     fn secure_screen_element_at(&self, x: f64, y: f64) -> BackendResult<Option<FakeEl>> {

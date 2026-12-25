@@ -4,7 +4,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 
-use crate::backend::{BackendError, BackendResult};
+use crate::backend::{BackendError, BackendResult, PasteClipboard, PasteStatus};
 
 pub fn read() -> BackendResult<Option<String>> {
     autoreleasepool(|_| Ok(read_from(&NSPasteboard::generalPasteboard())))
@@ -20,6 +20,62 @@ pub fn read_html() -> BackendResult<Option<String>> {
 
 pub fn write_rich(text: &str, html: &str) -> BackendResult<()> {
     autoreleasepool(|_| write_rich_to(&NSPasteboard::generalPasteboard(), text, html))
+}
+
+struct Temporary {
+    generation: isize,
+    text: Option<String>,
+    html: Option<String>,
+}
+
+impl PasteClipboard for Temporary {
+    fn finish(self: Box<Self>) -> BackendResult<PasteStatus> {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::generalPasteboard();
+            let restored = board.changeCount() == self.generation;
+            if restored {
+                replace(&board, self.text.as_deref(), self.html.as_deref())?;
+            }
+            // AppKit does not report which process read an eager pasteboard item.
+            Ok(PasteStatus { requested: false, restored })
+        })
+    }
+}
+
+pub(super) fn begin(text: Option<&str>, html: Option<&str>) -> BackendResult<Box<dyn PasteClipboard>> {
+    autoreleasepool(|_| {
+        let board = NSPasteboard::generalPasteboard();
+        let before = board.changeCount();
+        let mut original = Temporary {
+            generation: before,
+            text: read_from(&board),
+            html: read_html_from(&board),
+        };
+        if board.changeCount() != before {
+            return Err(BackendError::failed("the clipboard changed while saving its contents"));
+        }
+        original.generation = board.clearContents();
+        if let Err(e) = put_formats(&board, text, html) {
+            Box::new(original).finish()?;
+            return Err(e);
+        }
+        Ok(Box::new(original) as Box<dyn PasteClipboard>)
+    })
+}
+
+fn replace(board: &NSPasteboard, text: Option<&str>, html: Option<&str>) -> BackendResult<()> {
+    board.clearContents();
+    put_formats(board, text, html)
+}
+
+fn put_formats(board: &NSPasteboard, text: Option<&str>, html: Option<&str>) -> BackendResult<()> {
+    // SAFETY: AppKit exports these initialized pasteboard type constants.
+    if text.is_some_and(|s| !board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeString }))
+        || html.is_some_and(|s| !board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeHTML }))
+    {
+        return Err(BackendError::failed("could not write the requested pasteboard formats"));
+    }
+    Ok(())
 }
 
 fn read_html_from(board: &NSPasteboard) -> Option<String> {

@@ -24,6 +24,7 @@ pub(crate) mod record;
 
 pub(crate) mod refs;
 mod run;
+mod settle;
 mod tracked;
 mod tree;
 
@@ -248,6 +249,7 @@ pub struct Engine<B: Backend> {
     observed: Mutex<HashMap<u32, Observed>>,
     tracked: Mutex<HashMap<u32, Tracked<B::Element>>>,
     pub(crate) frames: Mutex<FrameTable>,
+    pending_read: Mutex<Option<settle::Pending<B::Element>>>,
     pub(crate) lock: InputLock,
 }
 
@@ -269,6 +271,7 @@ impl<B: Backend> Engine<B> {
             observed: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
             frames: Mutex::new(FrameTable::default()),
+            pending_read: Mutex::new(None),
             lock,
         }
     }
@@ -287,7 +290,7 @@ impl<B: Backend> Engine<B> {
     pub fn windows(&self, app: Option<&str>) -> Result<WindowsReport, ToolError> {
         self.windows_filtered(&WindowFilter {
             app: app.map(str::to_owned),
-            title: None,
+            ..WindowFilter::default()
         })
     }
 
@@ -358,7 +361,7 @@ impl<B: Backend> Engine<B> {
     ) -> Result<(u32, WindowInfo<B::Element>), ToolError> {
         let filter = WindowFilter {
             app: Some(app.to_owned()),
-            title: None,
+            ..WindowFilter::default()
         };
         let mut report = WindowsReport::default();
         match self.scan_windows(&filter, Some(&mut report))?.as_slice() {
@@ -455,6 +458,7 @@ impl<B: Backend> Engine<B> {
         opts: &ObserveOptions<'_>,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<String, ToolError> {
+        self.settle_read(should_stop);
         self.backend.prepare_app(&win.app);
         let root = opts
             .subtree

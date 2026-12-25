@@ -20,7 +20,7 @@ use super::super::{
 };
 use super::x;
 use crate::backend::takeover::Rect;
-use crate::backend::x11_logic::{pick_window, KeyMap, WindowCandidate};
+use crate::backend::x11_logic::{capture_area, pick_window, KeyMap, WindowCandidate};
 use crate::backend::{AppInfo, BackendError, BackendResult, DisplayInfo, WindowInfo, WindowState};
 
 const ACTIVATE_WAIT: Duration = Duration::from_millis(1500);
@@ -481,6 +481,7 @@ impl Xserver {
     }
 
     pub(super) fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        let root = self.root_rect()?;
         let mut displays: Vec<_> = self
             .conn
             .randr_get_monitors(self.root, true)
@@ -488,8 +489,13 @@ impl Xserver {
             .and_then(|cookie| cookie.reply().ok())
             .into_iter()
             .flat_map(|r| r.monitors)
-            .filter(|m| m.width != 0 && m.height != 0)
-            .map(|m| {
+            .filter_map(|m| {
+                // RandR can advertise a monitor larger than the drawable root
+                // (for example on Xvfb). Only drawable pixels are addressable.
+                let bounds = capture_area(Rect::new(
+                    f64::from(m.x), f64::from(m.y),
+                    f64::from(m.width), f64::from(m.height),
+                ), None, root)?;
                 let name = self
                     .conn
                     .get_atom_name(m.name)
@@ -497,26 +503,20 @@ impl Xserver {
                     .and_then(|c| c.reply().ok())
                     .map(|r| String::from_utf8_lossy(&r.name).into_owned())
                     .unwrap_or_else(|| format!("monitor-{}", m.name));
-                let bounds = Rect::new(
-                    f64::from(m.x),
-                    f64::from(m.y),
-                    f64::from(m.width),
-                    f64::from(m.height),
-                );
-                DisplayInfo {
+                Some(DisplayInfo {
                     id: name.clone(),
                     name,
                     bounds,
                     scale: 1.0,
                     primary: m.primary,
-                }
+                })
             })
             .collect();
         if displays.is_empty() {
             displays.push(DisplayInfo {
                 id: format!("screen-{}", self.screen),
                 name: "X11 screen".into(),
-                bounds: self.root_rect()?,
+                bounds: root,
                 scale: 1.0,
                 primary: true,
             });

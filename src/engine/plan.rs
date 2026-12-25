@@ -19,7 +19,7 @@ pub(crate) use flow::{MAX_STEPS, parse_find};
 pub const MAX_WAIT_MS: u64 = 60_000;
 pub const MAX_TYPE_CHARS: usize = 10_000;
 const MAX_HOLD_MS: u64 = 100_000;
-const OPS: &str = "activate, bringHere, click, drag, focus, forEach, if, insertText, key, menu, move, perform, press, read, repeat, scroll, selectText, set, setValue, type, wait, window";
+const OPS: &str = "activate, bringHere, click, drag, focus, forEach, if, insertText, key, menu, move, paste, perform, press, read, repeat, scroll, selectText, set, setValue, type, wait, window";
 const STATES: &str =
     "checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused, exists, gone";
 
@@ -238,6 +238,10 @@ pub enum Op {
     },
     Flow(Box<FlowOp>),
     Type(String),
+    Paste {
+        content: String,
+        format: PasteFormat,
+    },
     Activate,
     BringHere,
     SelectText {
@@ -250,6 +254,13 @@ pub enum Op {
         timeout_ms: Option<u64>,
     },
     Read(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteFormat {
+    Text,
+    Html,
+    Markdown,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +288,7 @@ impl Step {
             Op::Scroll { .. } => "scroll",
             Op::Key { .. } => "key",
             Op::Type(_) => "type",
+            Op::Paste { .. } => "paste",
             Op::Activate => "activate",
             Op::BringHere => "bringHere",
             Op::SelectText { .. } => "selectText",
@@ -301,7 +313,7 @@ impl Step {
                 }
                 Op::Drag { path, .. } => path.iter().any(Point::needs_window),
                 Op::Until { expect, .. } => matches!(expect, Expect::Element { .. }),
-                Op::Key { .. } | Op::Type(_) | Op::Sleep(_) | Op::Window { .. } => false,
+                Op::Key { .. } | Op::Type(_) | Op::Paste { .. } | Op::Sleep(_) | Op::Window { .. } => false,
                 Op::Flow(flow) if matches!(flow.as_ref(), FlowOp::Set { source: Assignment::Literal(_), .. }) => false,
                 _ => true,
             }
@@ -531,12 +543,14 @@ fn window_filter(obj: &Obj, path: &str) -> Result<WindowFilter, String> {
             nonempty(v, &format!("{path}.{key}")).map(str::to_owned)
         })
     };
-    let filter = WindowFilter {
-        title: get("title")?,
-        app: get("app")?,
-    };
-    if filter.title.is_none() && filter.app.is_none() {
-        return Err(format!("{path}: give at least one of title and app"));
+    let title = get("title")?;
+    let source = obj.get("titlePattern").filter(|v| !v.is_null())
+        .map(|v| text(v, &format!("{path}.titlePattern"))).transpose()?;
+    let title_pattern = WindowFilter::parse_title_pattern(title.as_deref(), source)
+        .map_err(|e| format!("{path}.titlePattern: {e}"))?;
+    let filter = WindowFilter { title, title_pattern, app: get("app")? };
+    if filter.title.is_none() && filter.title_pattern.is_none() && filter.app.is_none() {
+        return Err(format!("{path}: give at least one of title, titlePattern or app"));
     }
     Ok(filter)
 }
@@ -819,7 +833,7 @@ pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
     }
     let needs_delivery = matches!(
         lower.as_str(),
-        "click" | "move" | "drag" | "scroll" | "key" | "type"
+        "click" | "move" | "drag" | "scroll" | "key" | "type" | "paste"
     );
     if needs_delivery && delivery == Delivery::default() {
         return Err(format!(
@@ -905,6 +919,19 @@ pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
             hold: hold()?,
         },
         "set" => Op::Flow(Box::new(flow::assignment(o, p, target.as_ref())?)),
+        "paste" => {
+            let content = get_text("content")?;
+            if content.is_empty() || content.chars().count() > MAX_TYPE_CHARS {
+                return Err(format!("{p}.content: expected 1 to {MAX_TYPE_CHARS} characters"));
+            }
+            let format = match get_text("format")? {
+                "text" => PasteFormat::Text,
+                "html" => PasteFormat::Html,
+                "markdown" => PasteFormat::Markdown,
+                _ => return Err(format!("{p}.format: expected text, html or markdown")),
+            };
+            Op::Paste { content: content.into(), format }
+        }
         "type" => {
             let s = get_text("text")?;
             if s.is_empty() {
@@ -993,7 +1020,7 @@ pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
         | Op::Read(_) => {
             target = Some(required_target(target, p)?);
         }
-        Op::Key { .. } | Op::Type(_) | Op::Flow(_) => {}
+        Op::Key { .. } | Op::Type(_) | Op::Paste { .. } | Op::Flow(_) => {}
         _ if target.is_some() => {
             return Err(format!("{p}.target: {name} does not take a target here"))
         }

@@ -34,6 +34,9 @@ Scenarios (all run a whole plan with one desktop_run call):
                front and the pointer position are given back, and a password
                field is refused. Linux needs xdotool for the banner and pointer
                checks; without it those checks are skipped.
+  virtual-tools
+               Linux, isolated X11 or KWin only. Click through a virtual-desktop
+               screenshot frame, paste into the fixture and restore text and HTML.
   takeover-guard
                macOS only, not part of the default run. During a takeover, a key
                pressed by the "user" (another process) stops the run
@@ -456,6 +459,57 @@ class Fixture:
         if self.proc:
             self.proc.wait(timeout=10)
         shutil.rmtree(os.path.dirname(self.state_path), ignore_errors=True)
+
+
+def scenario_virtual_tools(client, report):
+    """Use only the owned fixture and isolated desktop and clipboard."""
+    with Fixture(client) as fx:
+        info, _, error = client.call_json("desktop_info")
+        assert not error, info
+        displays = info["displays"]
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            assert len(displays) == 2, displays
+        (ref,) = [ref for _, role, name, ref, _ in parse_tree(observe(client, fx.window))
+                  if role == "checkbox" and name == "Item 3"]
+        details, _, error = client.call_json("desktop_inspect", {"ref": ref})
+        assert not error, details
+        bounds = details["frame"]
+        left = min(d["x"] for d in displays)
+        top = min(d["y"] for d in displays)
+        right = max(d["x"] + d["width"] for d in displays)
+        bottom = max(d["y"] + d["height"] for d in displays)
+        shot, _, error = client.call_json("desktop_screenshot", {"display": "all", "image": False})
+        assert not error, shot
+        point = {
+            "x": int((bounds["x"] + bounds["width"] / 2 - left) * shot["width"] / (right - left)),
+            "y": int((bounds["y"] + bounds["height"] / 2 - top) * shot["height"] / (bottom - top)),
+            "frame": shot["frame"],
+        }
+        hit, _, error = client.call_json("desktop_find", {"display": "all", "at": point})
+        assert not error and hit["window"]["id"] == fx.window and "Item 3" in hit["element"], hit
+
+        original = {"text": "a11y original", "html": "<b>a11y original</b>"}
+        result, _, error = client.call_json("desktop_clipboard", {"action": "write", **original})
+        assert not error, result
+        target = {"name": "Notes", "role": "textfield"}
+        pasted = "clipboard paste 한글"
+        items = [
+            {"id": "virtual-click", "steps": [{"op": "click", "at": point, "takeover": True}]},
+            {"id": "paste", "steps": [
+                {"op": "window", "titlePattern": r"Checkbox Fixture$"},
+                {"op": "paste", "target": target, "format": "text", "content": pasted, "takeover": True},
+            ], "expect": {"target": target, "equals": pasted}},
+        ]
+        data, seconds, error = client.call_json("desktop_run", {"display": "all", "items": items})
+        state = fx.wait_state(lambda s: s["notes"] == pasted and 3 in s["checked"])
+        clipboard = {}
+        for fmt in original:
+            result, _, read_error = client.call_json("desktop_clipboard", {"action": "read", "format": fmt})
+            assert not read_error, result
+            clipboard.update(result)
+        report("virtual desktop click and clipboard paste", items, data, seconds, error,
+               app_state_ok=state is not None and state["notes"] == pasted and
+               3 in state["checked"] and clipboard == original)
 
 
 def scenario_checkboxes(client, report):
@@ -1246,7 +1300,7 @@ def main():
         "--scenario",
         action="append",
         choices=["calculator", "calculator-background", "checkboxes", "extras", "mac-parity",
-                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard"],
+                 "mac-release", "mac-occlusion", "guard", "takeover", "takeover-guard", "virtual-tools"],
     )
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON to PATH")
     parser.add_argument("--no-screenshot", action="store_true", help="leave the screenshot check out of the extras scenario")
@@ -1257,12 +1311,27 @@ def main():
     if not IS_MAC and mac_only.intersection(scenarios):
         parser.error(f"{', '.join(sorted(mac_only.intersection(scenarios)))} need macOS")
 
+    if "virtual-tools" in scenarios:
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        lock = os.environ.get("A11Y_AUTOPILOT_LOCK_FILE")
+        if IS_MAC or not os.path.basename(runtime).startswith(("a11y-iso.", "a11y-x11.")) or lock != os.path.join(runtime, "input.lock"):
+            parser.error("virtual-tools requires scripts/isolated_x11.sh or isolated_session.sh")
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            if os.environ.get("XDG_DATA_HOME") != os.path.join(runtime, "data"):
+                parser.error("virtual-tools requires A11Y_ISOLATED_PORTALS=1 with isolated_session.sh")
+            from mcp_client import DEFAULT_BIN
+            binary = args.bin or os.environ.get("A11Y_AUTOPILOT_BIN") or DEFAULT_BIN
+            # Register capabilities only in the disposable session's XDG data
+            # and permission store, not the user's desktop.
+            subprocess.run([binary, "install", "--allow-input"], check=True, stdout=subprocess.DEVNULL)
+
     report = Report(skip_screenshot=args.no_screenshot)
     funcs = {
         "calculator": scenario_calculator,
         "calculator-background": scenario_calculator_background,
         "checkboxes": scenario_checkboxes,
         "extras": scenario_extras,
+        "virtual-tools": scenario_virtual_tools,
         "mac-parity": scenario_mac_parity,
         "mac-release": scenario_mac_release,
         "mac-occlusion": scenario_mac_occlusion,

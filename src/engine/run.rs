@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::find::WindowFilter;
 use super::frames::FrameTarget;
 use super::plan::{
-    Condition, Delivery, Expect, Item, Keys, Op, Pixel, Place, Point, RunArgs, RunObserve,
+    Condition, Delivery, Expect, Item, Keys, Op, PasteFormat, Pixel, Place, Point, RunArgs, RunObserve,
     StateCheck, Step, Target, TextMatch, WindowRef,
 };
 use super::refs::{format_ref, format_window_id};
@@ -476,6 +476,7 @@ struct RunCtx<'a, E> {
     tracked: Option<Tracked<E>>,
     live: Option<Arc<Tree<E>>>,
     read_live: bool,
+    last_input: Option<Instant>,
     show_cursor: bool,
     cancel: &'a CancelToken,
     guard: Box<dyn InputGuard>,
@@ -580,7 +581,7 @@ impl<B: Backend> Engine<B> {
                 let (id, info) = self.resolve_app_window(app)?;
                 Current::Window(id, info)
             }
-            WindowRef::Display(id) => Current::Display(self.resolve_display(id)?.id),
+            WindowRef::Display(id) => Current::Display(self.run_display(id)?),
         };
         let mut report = RunReport::new(&current, args.items.len());
         if args.items.is_empty() {
@@ -643,6 +644,7 @@ impl<B: Backend> Engine<B> {
             tracked: None,
             live: None,
             read_live: false,
+            last_input: None,
             show_cursor: self.overlay.cursor_requested(args.show_cursor),
             cancel,
             guard,
@@ -654,7 +656,7 @@ impl<B: Backend> Engine<B> {
             window_focus: BTreeMap::new(),
             watch_focus: args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
                 match &step.op {
-                    Op::Key { .. } | Op::Type(_) => true,
+                    Op::Key { .. } | Op::Type(_) | Op::Paste { .. } => true,
                     Op::Click { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
                     Op::Drag { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
                     Op::Scroll { modifiers, .. } => !modifiers.is_empty(),
@@ -668,7 +670,11 @@ impl<B: Backend> Engine<B> {
         };
 
         if args.unordered && args.items.len() > 1 {
+            let window = ctx.current.window().ok().map(|(_, w)| w.clone());
             self.run_unordered(args, ctx, &mut report);
+            *self.pending_read.lock().unwrap() = Some(super::settle::Pending {
+                since: Instant::now(), window,
+            });
             #[cfg(target_os = "macos")]
             drop(releases);
             drop(lock);
@@ -689,6 +695,11 @@ impl<B: Backend> Engine<B> {
         }
         // Restore the desktop before releasing the input lock.
         ctx.end_sessions();
+        if let Some(since) = ctx.last_input {
+            *self.pending_read.lock().unwrap() = Some(super::settle::Pending {
+                since, window: ctx.current.window().ok().map(|(_, w)| w.clone()),
+            });
+        }
         if let (Some(id), Some(tree)) = (ctx.current.window_id(), ctx.tracked.take()) {
             self.put_tracked(id, tree);
         }
@@ -862,7 +873,8 @@ impl<B: Backend> Engine<B> {
             | Op::Drag { .. }
             | Op::Scroll { .. }
             | Op::Key { .. }
-            | Op::Type(_) => {
+            | Op::Type(_)
+            | Op::Paste { .. } => {
                 let input = self.prepare_input(ctx, step)?;
                 let before = step
                     .menu
@@ -1141,7 +1153,7 @@ impl<B: Backend> Engine<B> {
                 .map(prepare_point)
                 .collect::<Result<_, _>>()
                 .map(PreparedInput::Path),
-            Op::Key { .. } | Op::Type(_) => {
+            Op::Key { .. } | Op::Type(_) | Op::Paste { .. } => {
                 if let Some(target) = &step.target {
                     let (resolved, info) =
                         self.resolve_verified(ctx, target, ReadOpts::IDENTITY)?;
@@ -1274,8 +1286,24 @@ impl<B: Backend> Engine<B> {
                 }
                 Ok(())
             }
-            (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input),
+            (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input, None),
             (Op::Type(text), input) => self.type_step(ctx, route, text, input),
+            (Op::Paste { content, format }, input) => {
+                let combo = KeyCombo::parse(if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" })
+                    .expect("standard paste shortcut");
+                let rendered;
+                let formats = match format {
+                    PasteFormat::Text => (Some(content.as_str()), None),
+                    PasteFormat::Html => (None, Some(content.as_str())),
+                    PasteFormat::Markdown => {
+                        let mut html = String::new();
+                        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(content));
+                        rendered = html;
+                        (None, Some(rendered.as_str()))
+                    }
+                };
+                self.key_step(ctx, route, &Keys::Chord(combo), Duration::ZERO, input, Some(formats))
+            }
             _ => unreachable!("not a synthetic step"),
         }
     }
@@ -1287,6 +1315,7 @@ impl<B: Backend> Engine<B> {
         keys: &Keys,
         hold: Duration,
         input: &PreparedInput<'_, B::Element>,
+        paste: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<(), Flow> {
         self.check_stop(ctx)?;
         let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
@@ -1321,12 +1350,55 @@ impl<B: Backend> Engine<B> {
             let next = shifts_focus.then(|| self.before_focus_change(ctx, FocusRisk::Possible));
             self.check_stop(ctx)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
-            pending = next;
+            let clipboard = paste.map(|(text, html)| {
+                self.backend.begin_paste(text, html).map_err(|e| {
+                    record_input_decline(&mut declined, backend_flow(e, "preparing paste clipboard"))
+                })
+            }).transpose()?;
+            let mut attempted = false;
             let mut reason = None;
-            let result = send(&mut || {
-                reason = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut()));
-                reason.is_some()
-            });
+            let result = (|| {
+                if let Some(clipboard) = &clipboard {
+                    // Clipboard IPC can block; recheck the live destination
+                    // immediately before releasing a shortcut into the app.
+                    if !direct {
+                        self.confirm_focus(ctx)
+                            .map_err(|flow| record_input_decline(&mut declined, flow))?;
+                    }
+                    self.check_stop(ctx)
+                        .map_err(|flow| record_input_decline(&mut declined, flow))?;
+                    clipboard.arm();
+                }
+                attempted = true;
+                pending = next;
+                send(&mut || {
+                    reason = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut()));
+                    reason.is_some()
+                })
+            })();
+            if let Some(clipboard) = clipboard {
+                let waited = if reason.is_none() && attempted && !matches!(&result, Err(e) if e.kind == TakeoverErrorKind::BackgroundUnavailable) {
+                    self.sleep_checked(ctx, Duration::from_millis(250))
+                } else {
+                    Ok(())
+                };
+                let restored = clipboard.finish();
+                if let Some(flow) = waited.err().or_else(|| reason.map(Flow::Stop)) {
+                    if let Err(e) = restored {
+                        ctx.warnings.push(format!("Could not restore the paste clipboard: {}", e.message));
+                    }
+                    return Err(record_input_decline(&mut declined, flow));
+                }
+                let status = restored.map_err(|e| {
+                    record_input_decline(&mut declined, backend_flow(e, "restoring paste clipboard"))
+                })?;
+                if attempted && !status.requested {
+                    ctx.warnings.push("Paste clipboard read could not be confirmed.".into());
+                }
+                if !status.restored {
+                    ctx.warnings.push("Clipboard changed during paste; the newer selection was left alone.".into());
+                }
+            }
             if let Some(reason) = reason.or_else(|| poll_stop(ctx.cancel, ctx.guard.as_mut())) {
                 return Err(record_input_decline(&mut declined, Flow::Stop(reason)));
             }
@@ -1508,11 +1580,9 @@ impl<B: Backend> Engine<B> {
                     }
                     Current::Display(id) => (FrameTarget::Display(id.clone()), None),
                 });
-                self.frames
-                    .lock()
-                    .unwrap()
-                    .resolve(pixel.frame, target, *window, pixel.x, pixel.y)
-                    .map_err(|(reason, detail)| fail(reason, detail))
+                self.resolve_input_point(target, *window, super::capture::FramePoint {
+                    x: pixel.x, y: pixel.y, frame: pixel.frame,
+                }).map_err(tool_flow)
             }
         }
     }

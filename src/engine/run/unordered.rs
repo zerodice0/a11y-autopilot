@@ -91,6 +91,7 @@ impl<B: Backend> Engine<B> {
             watch_focus: false,
             used_fallback: false,
             reads: BTreeMap::new(),
+            flow: PlanFlow::default(),
             warnings: Vec::new(),
         };
         let worker = || {

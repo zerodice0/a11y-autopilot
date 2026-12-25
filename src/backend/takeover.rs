@@ -265,6 +265,29 @@ pub trait InputSession: Send {
         stop: &mut StopCheck<'_>,
     ) -> Result<(), TakeoverError>;
 
+    /// Holds all chords together, releasing in reverse order on every exit.
+    fn hold_keys(
+        &mut self,
+        _keys: &[KeyCombo],
+        _hold: Duration,
+        _stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        Err(TakeoverError::new(
+            TakeoverErrorKind::BackgroundUnavailable,
+            "simultaneous keys are unavailable on this delivery route; nothing was sent",
+        ))
+    }
+
+    /// Uses the same focus confirmation boundary as a single chord.
+    fn hold_keys_transaction(
+        &mut self,
+        keys: &[KeyCombo],
+        hold: Duration,
+        run: &mut KeyTransaction<'_>,
+    ) -> Result<(), TakeoverError> {
+        run(&mut |stop| self.hold_keys(keys, hold, stop))
+    }
+
     /// Defers sending a key until the plan checks the prepared delivery's focus.
     fn key_transaction(
         &mut self,

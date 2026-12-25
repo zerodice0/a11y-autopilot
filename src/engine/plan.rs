@@ -11,10 +11,15 @@ use super::refs::{format_ref, parse_ref};
 use crate::backend::{Button, ClickOpts, DragOpts, InsertAt, ValueArg};
 use crate::keys::{Key, KeyCombo, Modifiers};
 
+mod flow;
+
+pub use flow::{Assignment, FlowOp, Keys, Predicate, Repeat, Source, Template};
+pub(crate) use flow::{MAX_STEPS, parse_find};
+
 pub const MAX_WAIT_MS: u64 = 60_000;
 pub const MAX_TYPE_CHARS: usize = 10_000;
 const MAX_HOLD_MS: u64 = 100_000;
-const OPS: &str = "activate, bringHere, click, drag, focus, insertText, key, menu, move, perform, press, read, scroll, selectText, setValue, type, wait, window";
+const OPS: &str = "activate, bringHere, click, drag, focus, forEach, if, insertText, key, menu, move, perform, press, read, repeat, scroll, selectText, set, setValue, type, wait, window";
 const STATES: &str =
     "checked, unchecked, selected, unselected, enabled, disabled, focused, unfocused, exists, gone";
 
@@ -23,6 +28,7 @@ type Obj = Map<String, Value>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Ref(u32),
+    Var(String),
     Query {
         role: Option<String>,
         name: Option<String>,
@@ -36,6 +42,7 @@ impl Target {
     pub fn describe(&self) -> String {
         match self {
             Self::Ref(n) => format_ref(*n),
+            Self::Var(name) => format!("element from variable {name:?}"),
             Self::Query {
                 role,
                 name,
@@ -226,9 +233,10 @@ pub enum Op {
         modifiers: Modifiers,
     },
     Key {
-        combo: KeyCombo,
+        keys: Keys,
         hold: Duration,
     },
+    Flow(Box<FlowOp>),
     Type(String),
     Activate,
     BringHere,
@@ -250,11 +258,13 @@ pub struct Step {
     pub target: Option<Target>,
     pub delivery: Delivery,
     pub menu: Option<Vec<String>>,
+    pub optional: bool,
+    pub template: Option<Box<Template>>,
 }
 
 impl Step {
     pub fn op_name(&self) -> &'static str {
-        match self.op {
+        match &self.op {
             Op::Press => "press",
             Op::Perform(_) => "perform",
             Op::SetValue(_) => "setValue",
@@ -273,7 +283,13 @@ impl Step {
             Op::Menu(_) => "menu",
             Op::Window { .. } => "window",
             Op::Read(_) => "read",
+            Op::Flow(flow) => flow.name(),
         }
+    }
+
+    pub(super) fn any(&self, check: &impl Fn(&Step) -> bool) -> bool {
+        check(self)
+            || matches!(&self.op, Op::Flow(flow) if flow.children().any(|child| child.any(check)))
     }
 
     fn needs_window(&self) -> bool {
@@ -286,6 +302,7 @@ impl Step {
                 Op::Drag { path, .. } => path.iter().any(Point::needs_window),
                 Op::Until { expect, .. } => matches!(expect, Expect::Element { .. }),
                 Op::Key { .. } | Op::Type(_) | Op::Sleep(_) | Op::Window { .. } => false,
+                Op::Flow(flow) if matches!(flow.as_ref(), FlowOp::Set { source: Assignment::Literal(_), .. }) => false,
                 _ => true,
             }
     }
@@ -297,6 +314,7 @@ pub struct Item {
     pub id: Value,
     pub steps: Vec<Step>,
     pub expect: Option<Expect>,
+    pub expect_template: Option<Box<Template>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,12 +349,25 @@ impl RunArgs {
         if matches!(self.window, WindowRef::Display(_)) {
             return Err("unordered: requires a window or app".into());
         }
+        let mut steps = 0;
         for (i, item) in self.items.iter().enumerate() {
+            if item.expect_template.is_some()
+                || matches!(&item.expect, Some(Expect::Element { target: Target::Var(_), .. }))
+            {
+                return Err(format!("items[{i}].expect: unordered does not allow variables"));
+            }
+            steps += item.steps.len();
+            if steps > MAX_STEPS {
+                return Err(format!("unordered: at most {MAX_STEPS} steps"));
+            }
             for (j, step) in item.steps.iter().enumerate() {
                 if !matches!(step.op, Op::Press | Op::SetValue(_))
                     || step.menu.is_some()
                     || step.delivery.background
                     || step.delivery.takeover
+                    || step.optional
+                    || step.template.is_some()
+                    || matches!(step.target, Some(Target::Var(_)))
                 {
                     return Err(format!("items[{i}].steps[{j}]: unordered permits only accessibility press and setValue without menu or synthetic input"));
                 }
@@ -345,11 +376,15 @@ impl RunArgs {
         Ok(())
     }
 
-    /// Whether the plan requires takeover, rather than permitting it as a fallback.
+    /// Whether a mandatory step requires takeover, rather than permitting it as a fallback.
     pub fn uses_takeover(&self) -> bool {
-        self.items.iter().flat_map(|i| &i.steps).any(|s| {
-            s.delivery.takeover && !s.delivery.background && !matches!(s.op, Op::BringHere)
-        })
+        fn required(step: &Step) -> bool {
+            !step.optional && (
+                (step.delivery.takeover && !step.delivery.background && !matches!(step.op, Op::BringHere))
+                || matches!(&step.op, Op::Flow(flow) if flow.children().any(required))
+            )
+        }
+        self.items.iter().flat_map(|i| &i.steps).any(required)
     }
 }
 
@@ -439,6 +474,14 @@ fn parse_target_fields(o: &Obj, path: &str, flat: bool) -> Result<Option<Target>
     let nth = optional(o, "nth", |v| index(v, &format!("{path}.nth")))?;
     let query =
         role.is_some() || name.is_some() || contains.is_some() || value.is_some() || nth.is_some();
+    if !flat {
+        if let Some(v) = o.get("var") {
+            if query || o.contains_key("ref") || o.len() != 1 {
+                return Err(format!("{path}.var: use var alone"));
+            }
+            return nonempty(v, &format!("{path}.var")).map(|s| Some(Target::Var(s.into())));
+        }
+    }
     if let Some(r) = o.get("ref").filter(|v| !v.is_null()) {
         if query {
             return Err(format!(
@@ -471,7 +514,7 @@ fn parse_target(obj: &Obj, path: &str) -> Result<Option<Target>, String> {
         Value::String(_) => reference(v, &p).map(Some),
         Value::Object(o) => parse_target_fields(o, &p, false)?
             .map(Some)
-            .ok_or_else(|| format!("{p}: expected ref, role, name, contains, value or nth")),
+            .ok_or_else(|| format!("{p}: expected ref, var, role, name, contains, value or nth")),
         _ => Err(format!("{p}: expected a ref string or an object")),
     }
 }
@@ -759,7 +802,7 @@ fn text_match(o: &Obj, p: &str) -> Result<TextMatch, String> {
     Ok(TextMatch::All)
 }
 
-fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
+pub(super) fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
     let o = object(v, p)?;
     let name = o
         .get("op")
@@ -858,9 +901,10 @@ fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
             }
         }
         "key" => Op::Key {
-            combo: KeyCombo::parse(get_text("key")?).map_err(|e| format!("{p}.key: {e}"))?,
+            keys: flow::keys(o, p)?,
             hold: hold()?,
         },
+        "set" => Op::Flow(Box::new(flow::assignment(o, p, target.as_ref())?)),
         "type" => {
             let s = get_text("text")?;
             if s.is_empty() {
@@ -949,7 +993,7 @@ fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
         | Op::Read(_) => {
             target = Some(required_target(target, p)?);
         }
-        Op::Key { .. } | Op::Type(_) => {}
+        Op::Key { .. } | Op::Type(_) | Op::Flow(_) => {}
         _ if target.is_some() => {
             return Err(format!("{p}.target: {name} does not take a target here"))
         }
@@ -960,15 +1004,12 @@ fn parse_step(v: &Value, p: &str) -> Result<Step, String> {
         target,
         delivery,
         menu,
+        optional: bool_field(o, "optional", p)?,
+        template: None,
     })
 }
 
-fn parse_item(
-    v: &Value,
-    index: usize,
-    display: bool,
-    maybe_window: &mut bool,
-) -> Result<Item, String> {
+fn parse_item(v: &Value, index: usize, parser: &mut flow::Parser) -> Result<Item, String> {
     let p = format!("items[{index}]");
     let o = object(v, &p)?;
     let id = match o.get("id") {
@@ -976,36 +1017,12 @@ fn parse_item(
         Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
         _ => return Err(format!("{p}.id: expected a string or number")),
     };
-    let steps = optional(o, "steps", |v| {
-        v.as_array()
-            .ok_or_else(|| format!("{p}.steps: expected an array"))?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let path = format!("{p}.steps[{i}]");
-                let step = parse_step(v, &path)?;
-                if display && step.delivery.background {
-                    return Err(format!("{path}.background: not allowed in a display plan"));
-                }
-                if !*maybe_window && step.needs_window() {
-                    return Err(format!(
-                        "{path}: {} needs a window; use a window step first",
-                        step.op_name()
-                    ));
-                }
-                *maybe_window |= matches!(step.op, Op::Window { .. });
-                Ok(step)
-            })
-            .collect()
-    })?
-    .unwrap_or_default();
-    let expect = optional(o, "expect", |v| parse_expect(v, &format!("{p}.expect")))?;
-    if !*maybe_window && matches!(expect, Some(Expect::Element { .. })) {
-        return Err(format!(
-            "{p}.expect: an element needs a window; use a window step first"
-        ));
-    }
-    Ok(Item { id, steps, expect })
+    let steps = optional(o, "steps", |v| parser.steps(v, &format!("{p}.steps"), 0))?
+        .unwrap_or_default();
+    let (expect, expect_template) =
+        optional(o, "expect", |v| parser.predicate(v, &format!("{p}.expect")))?
+            .map_or((None, None), |p| (Some(p.expect), p.template));
+    Ok(Item { id, steps, expect, expect_template })
 }
 
 pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
@@ -1017,15 +1034,14 @@ pub fn parse_run_args(v: &Value) -> Result<RunArgs, String> {
         (None, None, Some(d)) => WindowRef::Display(d),
         _ => return Err("window/app/display: give exactly one of window (e.g. w1), app, or display (a display id or active)".into()),
     };
-    let display = matches!(window, WindowRef::Display(_));
-    let mut maybe_window = !display;
+    let mut parser = flow::Parser::new(matches!(window, WindowRef::Display(_)));
     let items = o
         .get("items")
         .and_then(Value::as_array)
         .ok_or("items: required array")?
         .iter()
         .enumerate()
-        .map(|(i, v)| parse_item(v, i, display, &mut maybe_window))
+        .map(|(i, v)| parse_item(v, i, &mut parser))
         .collect::<Result<_, _>>()?;
     let settle_ms = optional(o, "settleMs", |v| ms(v, "settleMs", MAX_WAIT_MS))?;
     let stop_on_mismatch = optional(o, "stopOnMismatch", |v| {

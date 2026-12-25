@@ -589,6 +589,32 @@ impl InputSession for FakeSession {
         Ok(())
     }
 
+    fn hold_keys(
+        &mut self,
+        keys: &[KeyCombo],
+        _hold: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<(), TakeoverError> {
+        self.check(true)?;
+        let mut held = 0;
+        for key in keys {
+            if stop() {
+                break;
+            }
+            self.record(format!("key_down:{key}"));
+            held += 1;
+        }
+        let stopped = stop();
+        for key in keys[..held].iter().rev() {
+            self.record(format!("key_up:{key}"));
+        }
+        if stopped {
+            Err(TakeoverError::new(TakeoverErrorKind::Stopped, "held input stopped"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn check_text(&mut self, text: &str) -> Result<(), TakeoverError> {
         match self.state.lock().unwrap().takeover.untypable {
             Some(c) if text.contains(c) => Err(TakeoverError::new(

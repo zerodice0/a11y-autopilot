@@ -113,15 +113,19 @@ fn step(op: &str, description: &str, required: &[&str], rules: &[Value]) -> Valu
             true,
             &["at", "dx", "dy", "modifiers", "background", "takeover"],
         ),
-        "key" => (true, &["key", "holdMs", "background", "takeover"]),
+        "key" => (true, &["key", "keys", "holdMs", "background", "takeover"]),
         "type" => (true, &["text", "background", "takeover"]),
         "activate" | "bringHere" => (false, &["takeover"]),
         "menu" => (false, &["path"]),
         "window" => (false, &["title", "app", "timeoutMs"]),
         "read" => (true, &["as"]),
+        "if" => (false, &["when", "then", "else", "timeoutMs"]),
+        "repeat" => (false, &["steps", "times", "until", "whilst", "maxTimes"]),
+        "forEach" => (false, &["in", "as", "steps"]),
+        "set" => (true, &["as", "value", "pattern"]),
         _ => unreachable!("step schema for {op}"),
     };
-    let mut allowed = vec!["op"];
+    let mut allowed = vec!["op", "optional"];
     allowed.extend_from_slice(fields);
     if target {
         allowed.push("target");
@@ -158,12 +162,21 @@ fn run_schema() -> Value {
         activate,
     ]});
     let mut target = object(target_properties.clone());
-    target["oneOf"] = json!([key("ref"), query]);
+    target["properties"]["var"] = property("string", "Element bound by forEach.");
+    target["oneOf"] = json!([key("ref"), query, key("var")]);
     let target_object = target;
     let target =
         json!({"anyOf":[{"type":"string", "description":"Element ref eN."}, target_object]});
     let path = menu_path();
     let scalar = json!({"type":["string","number","boolean"]});
+    let literal = json!({"type":["string","number","boolean","null"]});
+    let entry = json!({"anyOf":[literal, {"type":"object","additionalProperties":literal}]});
+    let find = object(json!({
+        "role":{"type":"string"},"name":{"type":"string"},
+        "contains":{"type":"string"},"value":{"type":"string"},
+    }));
+    let loop_count = json!({"type":"integer","minimum":1,"maximum":1000});
+    let binding = json!({"properties":{"as":{"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}}});
     let ms = json!({"type":"integer","minimum":0,"maximum":MAX_WAIT_MS});
     let window_filter = json!({
         "type":"object", "properties": {
@@ -194,14 +207,15 @@ fn run_schema() -> Value {
         .extend(target_properties.as_object().unwrap().clone());
 
     let modifiers = json!({"type":"array","items":{"type":"string"},"description":"Held modifiers (cmd, ctrl, alt, shift; aliases accepted)."});
-    let keys = json!({"type":"array","items":{"type":"string"},"description":"Keys held during the pointer action, e.g. [\"space\"]."});
+    let keys = json!({"type":"array","items":{"type":"string"},"description":"Keys held together. In a pointer step, hold them during the action."});
     let endpoint = json!({"oneOf":[ref_("point"),ref_("targetObject")]});
     let mut props = json!({
         "op":{"type":"string"}, "target":ref_("target"),
         "background":property("boolean", "Deliver only to the window, without moving the user's pointer or deliberately activating the app."),
         "takeover":property("boolean", "Allow real input with a banner. If both delivery flags are true, use takeover only when the background route refused before sending anything."),
         "action":property("string", "Named accessibility action (AX prefix optional), e.g. increment or showmenu."),
-        "value":scalar,
+        "value":entry,
+        "optional":property("boolean", "Continue after ordinary failures and report skipped. Does not suppress security, interruption, or partial input failures."),
         "at":{"anyOf":[ref_("point"),{"enum":["end","selection"]}]},
         "button":{"enum":["left","right","middle"],"default":"left"},
         "count":range(1,3,1), "holdMs":range(0,100_000,0),
@@ -219,12 +233,22 @@ fn run_schema() -> Value {
         "all": {"const":true}, "place": {"enum":["select","before","after"], "default":"select"},
         "ms":ms, "until":ref_("condition"),"timeoutMs":ms,
         "app":{"type":"string"}, "title":{"type":"string"},
-        "as":property("string", "Name for the returned value in reads; defaults to the item id or <id>.<step> if already used."),
     });
-    props
-        .as_object_mut()
-        .unwrap()
-        .extend(target_properties.as_object().unwrap().clone());
+    let flow_props = json!({
+        "as":property("string", "Variable name. Read also records it in reads; an unnamed read uses the item id or <id>.<step>."),
+        "pattern":{"type":"string"},
+        "when":ref_("condition"),"then":ref_("steps"),"else":ref_("steps"),
+        "steps":{"allOf":[ref_("steps"),{"minItems":1}]},
+        "times":loop_count,"maxTimes":range(1,1000,100),"whilst":ref_("condition"),
+        "in":{"oneOf":[
+            {"type":"array","items":entry},
+            {"type":"object","required":["find"],"additionalProperties":false,
+                "properties":{"find":find,"limit":range(1,10000,10000)}},
+        ]},
+    });
+    let properties = props.as_object_mut().unwrap();
+    properties.extend(target_properties.as_object().unwrap().clone());
+    properties.extend(flow_props.as_object().unwrap().clone());
     let at_point = json!({"properties":{"at":ref_("point")}});
     let menu_delivery = json!({"if":{"anyOf":[
         {"required":["background"],"properties":{"background":{"const":true}}},
@@ -235,7 +259,7 @@ fn run_schema() -> Value {
         "oneOf":[
             step("press", "Default accessibility action. With menu, press a command in the menu the action opens.", &[], &[selector.clone(), menu_delivery.clone()]),
             step("perform", "Named accessibility action; optionally select from the menu it opens.", &["action"], &[selector.clone(), menu_delivery]),
-            step("setValue", "Set the accessibility value of a field, slider or checkbox.", &["value"], std::slice::from_ref(&selector)),
+            step("setValue", "Set the accessibility value of a field, slider or checkbox.", &["value"], &[selector.clone(), json!({"properties":{"value":scalar}})]),
             step("insertText", "Insert without keyboard input, at end (default) or selection (replaces it).", &["text"], &[selector.clone(), json!({"properties":{"at":{"enum":["end","selection"]}}})]),
             step("selectText", "By text (prefix/suffix disambiguate), character range, or all; place can collapse the selection to a caret.", &[], &[selector.clone(), json!({"oneOf":[
                 {"required":["text"],"properties":{"text":{"minLength":1}},"not":required_any(&["start","end","all"])},
@@ -248,15 +272,28 @@ fn run_schema() -> Value {
             step("move", "Move or hover at an element center or screenshot pixel.", &[], &[point_or_target.clone(), at_point.clone(), pointer_or_keyboard.clone()]),
             step("drag", "Drag from/to or along a path of at least two screenshot points or element targets.", &[], &[pointer_or_keyboard.clone(), json!({"oneOf":[{"required":["from","to"],"not":key("path")},{"required":["path"],"not":required_any(&["from","to"]),"properties":{"path":{"type":"array","minItems":2,"items":endpoint}}}]})]),
             step("scroll", "Scroll at an element or screenshot pixel; at least one nonzero delta.", &[], &[point_or_target, at_point, pointer_or_keyboard.clone(), json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
-            step("key", "Press a chord. If target is given, focus it and verify focus first; otherwise use existing focus.", &["key"], &[pointer_or_keyboard.clone(), optional_target.clone()]),
+            step("key", "Press one chord or hold keys together and release them in reverse. A target is focused and verified before input.", &[], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
             step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard, optional_target, json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
             step("activate", "Bring the window to the front and leave it there; requires takeover.", &[], std::slice::from_ref(&activate)),
             step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
             step("window", "Wait for exactly one matching window and continue in it, including later items.", &[], &[required_any(&["title","app"])]),
-            step("read", "Read an element's value into reads; secure fields are refused.", &[], &[selector]),
+            step("read", "Read an element's value into reads; as also binds a variable. Secure fields are refused.", &[], &[selector.clone()]),
         ],
     });
+    steps["oneOf"].as_array_mut().unwrap().extend([
+            step("if", "Choose one branch. Test once unless timeoutMs is set.", &["when","then"], &[]),
+            step("repeat", "Run times, until true after a body, or whilst true before it. Exceeding maxTimes fails with repeat_limit.", &["steps"], &[json!({"oneOf":[
+                {"required":["times"],"not":required_any(&["maxTimes","until","whilst"])},
+                {"required":["until"],"not":required_any(&["times","whilst"])},
+                {"required":["whilst"],"not":required_any(&["times","until"])},
+            ]})]),
+            step("forEach", "Run over a list or one snapshot of matching elements. Use target: {var: name} for an element.", &["in","as","steps"], std::slice::from_ref(&binding)),
+            step("set", "Bind a literal or the first regex capture from an element value. Without pattern, bind the entire element value.", &["as"], &[binding, json!({"oneOf":[
+                {"required":["value"],"not":required_any(&["target","ref","role","name","contains","nth","pattern"])},
+                {"allOf":[selector,{"not":key("value")}]},
+            ]})]),
+    ]);
     let ops = steps["oneOf"]
         .as_array()
         .unwrap()
@@ -269,7 +306,7 @@ fn run_schema() -> Value {
             "items":{"type":"array","items":{
                 "type":"object", "properties":{
                     "id":{"type":["string","number"],"description":"Item name in failures; defaults to its 0-based index."},
-                    "steps":{"type":"array","items":steps},
+                    "steps":ref_("steps"),
                     "expect":ref_("condition"),
                 },
             }},
@@ -277,22 +314,27 @@ fn run_schema() -> Value {
             "showCursor":{"type":"boolean","default":false,"description":"Show a separate click-through cursor for pointer steps and accessibility presses."},
             "observe":{"enum":[true,"diff"],"description":"Observe the final window after the plan, even when an item fails. Use true for a full tree or \"diff\" for changes since the previous observation."},
             "stopOnMismatch":{"type":"boolean","default":false,"description":"Stop starting items on failure. In unordered plans, items already in flight can finish."},
-            "unordered":{"type":"boolean","default":false,"description":"For independent controls, such as several checkboxes, use one item per control with its own expect and set unordered:true. Items run concurrently; steps within an item stay ordered. Keep it false when one item affects another. Requires a window or app and only accessibility press or setValue without menus or synthetic input."},
+            "unordered":{"type":"boolean","default":false,"description":"Run independent items concurrently. Requires window/app and only accessibility press or setValue without menus, synthetic input, variables or optional steps."},
         }),
         true,
     );
     schema["required"] = json!(["items"]);
+    schema["description"] = json!("Plan with at most 8 nested bodies and 10,000 executed steps. Use ${name} or ${name.field} in text, value, name, contains, equals, pattern, path, key and title; regex substitutions are literal. Use $${ to escape.");
     schema["allOf"] = json!([
         {"if":key("display"), "then":{"properties":{"items":{"items":{"properties":{"steps":{"items":{
             "properties":{"background":{"const":false}}
         }}}}}}}},
         {"if":{"required":["unordered"],"properties":{"unordered":{"const":true}}},
             "then":{"not":key("display"),"properties":{"items":{"items":{"properties":{"steps":{"items":{
-                "properties":{"op":{"enum":["press","setValue"]}},
+                "properties":{"op":{"enum":["press","setValue"]},"optional":{"const":false},"background":{"const":false},"takeover":{"const":false}},
                 "not":key("menu")
             }}}}}}}}
     ]);
-    schema["$defs"] = json!({"target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition});
+    schema["$defs"] = json!({
+        "target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition,
+        "steps":{"type":"array","items":ref_("step")},
+        "step":steps,
+    });
     schema
 }
 

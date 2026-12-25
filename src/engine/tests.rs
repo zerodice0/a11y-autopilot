@@ -807,6 +807,305 @@ fn wait_steps_sleep_and_wait_for_conditions() {
 }
 
 #[test]
+fn plan_flow_branches_on_current_conditions() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "plan-flow-branches");
+    let report = run(&e, json!({"window": first_window(&e), "items": [{"steps": [
+        {"op":"if","when":{"target":{"name":"Display"},"equals":0},
+         "then":[{"op":"press","name":"plus"}],"else":[{"op":"press","name":"not sent"}]},
+        {"op":"if","when":{"target":{"name":"missing"},"state":"enabled"},
+         "then":[{"op":"press","name":"not sent"}],"else":[{"op":"press","name":"other"}]},
+        {"op":"if","when":{"target":{"name":"missing"},"state":"gone"},
+         "then":[{"op":"press","name":"plus"}]},
+        {"op":"if","when":{"window":{"title":"Calculator"},"state":"exists"},
+         "then":[{"op":"press","name":"other"}]},
+        {"op":"if","when":{"target":{"role":"button"},"state":"exists"},
+         "else":[{"op":"press","name":"not sent"}],"then":[{"op":"press","name":"not sent"}]}
+    ]}]}));
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert_eq!(report.failures[0].reason, "ambiguous");
+    assert_eq!(report.failures[0].step, Some(4));
+    assert_eq!(e.backend.log(), [c.plus, c.other, c.plus, c.other].map(|n| format!("press:{n}")));
+}
+
+#[test]
+fn plan_flow_waits_only_when_requested_and_refuses_incomplete_queries() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "plan-flow-wait");
+    let (started, marked) = std::sync::mpsc::sync_channel(1);
+    e.backend.on_read(move |node| {
+        if node == c.display {
+            let _ = started.try_send(());
+        }
+    });
+    thread::scope(|scope| {
+        let engine = &e;
+        scope.spawn(move || {
+            marked.recv_timeout(Duration::from_secs(2)).unwrap();
+            engine.backend.with(|s| s.nodes[c.display].value = Some("ready".into()));
+        });
+        let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+            {"op":"if","when":{"name":"Display","equals":"ready"},"timeoutMs":500,
+             "then":[{"op":"press","name":"plus"}],"else":[{"op":"press","name":"other"}]}
+        ]}]}));
+        assert_eq!(report.done, 1, "{:?}", report.failures);
+        assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+    });
+
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine_with(fake, "plan-flow-incomplete", |cfg| cfg.snapshot_max_nodes = 2);
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"if","when":{"name":"unseen","state":"gone"},"then":[{"op":"press","name":"plus"}]}
+    ]}]}));
+    assert_eq!(report.failures[0].reason, "tree_truncated");
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn plan_flow_repeat_checks_condition_at_the_right_boundary() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    make_counter(&fake, &c);
+    let e = engine(fake, "plan-flow-repeat");
+    let report = run(&e, json!({"window": first_window(&e), "items": [
+        {"steps":[
+            {"op":"repeat","times":2,"steps":[{"op":"press","name":"plus"}]},
+            {"op":"repeat","whilst":{"name":"Display","pattern":"^[23]$"},"maxTimes":2,"steps":[{"op":"press","name":"plus"}]},
+            {"op":"repeat","whilst":{"name":"Display","equals":"0"},"steps":[{"op":"press","name":"other"}]},
+            {"op":"repeat","until":{"name":"Display","equals":"5"},"maxTimes":1,"steps":[{"op":"press","name":"plus"}]}
+        ],"expect":{"name":"Display","equals":"5"}},
+        {"steps":[
+            {"op":"repeat","until":{"name":"Display","equals":"never"},"maxTimes":2,"steps":[{"op":"press","name":"plus"}]},
+            {"op":"press","name":"other"}
+        ]}
+    ]}));
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(report.failures[0].reason, "repeat_limit");
+    assert_eq!(e.backend.log(), vec![format!("press:{}", c.plus); 7]);
+}
+
+#[test]
+fn plan_flow_each_uses_snapshot_identity_when_rows_move_or_disappear() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let (first, removed, last) = fake.with(|s| {
+        (s.add_button(c.window, "Row 1"), s.add_button(c.window, "Row 2"), s.add_button(c.window, "Row 3"))
+    });
+    let window = c.window;
+    fake.on_perform(move |s, node, _| {
+        if node == first {
+            s.nodes[removed].dead = true;
+            s.nodes[window].children.retain(|id| *id != removed);
+            s.add_button(window, "Row 2"); // Same name, new element; never substitute it.
+            s.nodes[window].children.reverse();
+        }
+    });
+    let e = engine(fake, "plan-flow-find");
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"id":"rows","steps":[
+        {"op":"forEach","in":{"find":{"role":"button","contains":"row"}},"as":"row","steps":[
+            {"op":"press","target":{"var":"row"},"optional":true}
+        ]}
+    ]}]}));
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(e.backend.log(), [first, last].map(|n| format!("press:{n}")));
+    assert_eq!(report.to_json()["skipped"], json!([
+        {"id":"rows","step":[0,"steps",1,0],"reason":"stale_ref"}
+    ]));
+}
+
+#[test]
+fn plan_flow_substitutes_values_without_reinterpreting_them() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let output = fake.with(|s| {
+        s.nodes[c.display].value = Some("a+b.${other}".into());
+        s.add_node(Some(c.window), "textfield", Some("Output"))
+    });
+    let e = engine(fake, "plan-flow-substitution");
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"read","name":"Display","as":"raw"},
+        {"op":"forEach","in":{"find":{"name":"Display"}},"as":"display","steps":[
+            {"op":"set","as":"snapshot","value":"${display.value}"}
+        ]},
+        {"op":"set","as":"piece","target":{"name":"Display"},"pattern":"^([^+]+\\+b)"},
+        {"op":"set","as":"destination","value":{"control":"Output"}},
+        {"op":"if","when":{"name":"Display","pattern":"^${raw}$"},"then":[
+            {"op":"wait","until":{"name":"Display","equals":"${snapshot}"},"timeoutMs":0},
+            {"op":"forEach","in":[{"label":"first"}, {"label":"last"}],"as":"row","steps":[
+                {"op":"setValue","name":"${destination.control}","value":"${row.label}:${piece}:$${raw}:$5:${not-a-variable}"}
+            ]}
+        ],"else":[{"op":"press","name":"not sent"}]}
+    ],"expect":{"name":"Output","equals":"last:${piece}:$${raw}:$5:${not-a-variable}"}}]}));
+    assert_eq!(report.done, 1, "{:?}", report.failures);
+    assert_eq!(report.reads["raw"], "a+b.${other}");
+    assert_eq!(e.backend.log(), [
+        format!("set:{output}:first:a+b:${{raw}}:$5:${{not-a-variable}}"),
+        format!("set:{output}:last:a+b:${{raw}}:$5:${{not-a-variable}}")
+    ]);
+}
+
+#[test]
+fn plan_flow_reports_unbound_variables_at_the_nested_step_without_input() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let e = engine(fake, "plan-flow-unknown");
+    let window = first_window(&e);
+    let invalid = parse_run_args(&json!({"window":window,"items":[{"steps":[
+        {"op":"insertText","target":{"name":"Display"},"text":"${never}"}
+    ]}]})).unwrap_err();
+    assert!(invalid.contains("unknown variable"));
+    let report = run(&e, json!({"window":window,"items":[{"steps":[
+        {"op":"if","when":{"name":"Display","equals":"no"},"then":[{"op":"set","as":"maybe","value":"other"}]},
+        {"op":"repeat","times":1,"steps":[
+            {"op":"if","when":{"name":"Display","state":"exists"},"then":[{"op":"press","name":"${maybe}"}]}
+        ]},
+        {"op":"press","name":"plus"}
+    ]},{"steps":[{"op":"press","name":"other"}]}]}));
+    assert_eq!(e.backend.log(), [format!("press:{}", c.other)]);
+    let failure = &report.to_json()["failures"][0];
+    assert_eq!(failure["reason"], "unknown_variable");
+    assert_eq!(failure["step"], json!([1,"steps",0,0,"then",0]));
+    assert_eq!(failure["op"], "press");
+}
+
+#[test]
+fn plan_flow_optional_unavailable_route_does_not_refuse_the_plan() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.with(|s| s.takeover.unavailable = Some("test route unavailable".into()));
+    let e = engine(fake, "plan-flow-optional-route");
+    let report = run(&e, json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"key","key":"w","takeover":true,"optional":true},
+        {"op":"press","name":"plus"}
+    ]}]}));
+    assert_eq!(report.to_json()["skipped"], json!([
+        {"id":0,"step":0,"reason":"takeover_unavailable"}
+    ]));
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+}
+
+#[test]
+fn plan_flow_optional_cannot_hide_security_or_input_failure() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    fake.add_app_window("1Password", Some("com.1password.1password"), "1password", "Passwords");
+    fake.with(|s| {
+        let protected = s.add_node(Some(c.window), "textfield", Some("Protected"));
+        s.nodes[protected].secure = true;
+        s.nodes[c.other].focused = true;
+        s.background.available = true;
+        s.background.input_errors.push_back(Some(TakeoverErrorKind::Failed));
+    });
+    let e = engine(fake, "plan-flow-optional");
+    let report = run(&e, json!({"window":first_window(&e),"items":[
+        {"id":"missing","steps":[{"op":"press","optional":true,"name":"No such button"},{"op":"press","name":"other"}]},
+        {"id":"field","steps":[{"op":"read","optional":true,"name":"Protected"},{"op":"press","name":"plus"}]},
+        {"id":"app","steps":[{"op":"window","optional":true,"app":"1Password","timeoutMs":0},{"op":"press","name":"plus"}]},
+        {"id":"input","steps":[{"op":"key","optional":true,"key":"w","background":true},{"op":"press","name":"plus"}]}
+    ]}));
+    let trace = report.to_json();
+    assert_eq!(trace["skipped"], json!([{"id":"missing","step":0,"reason":"not_found"}]));
+    let reasons: Vec<_> = report.failures.iter().map(|f| f.reason.as_str()).collect();
+    assert_eq!(reasons, ["secure_field", "forbidden_app", "input_failed"]);
+    assert_eq!(e.backend.log(), [format!("press:{}", c.other)]);
+}
+
+#[test]
+fn plan_flow_cancellation_stops_a_repeat_before_more_actions() {
+    let fake = FakeBackend::new();
+    let c = calc(&fake);
+    let token = CancelToken::new();
+    let interject = token.clone();
+    fake.on_perform(move |_, node, _| {
+        if node == c.plus {
+            interject.cancel();
+        }
+    });
+    let e = engine(fake, "plan-flow-cancel");
+    let args = parse_run_args(&json!({"window":first_window(&e),"items":[{"steps":[
+        {"op":"repeat","optional":true,"times":1000,"steps":[
+            {"op":"press","optional":true,"name":"plus"},{"op":"press","name":"other"}
+        ]}
+    ]}]})).unwrap();
+    let report = e.run(&args, &token).unwrap();
+    assert_eq!(e.backend.log(), [format!("press:{}", c.plus)]);
+    let trace = report.to_json();
+    assert_eq!(trace["stopped"], json!({"reason":"cancelled","item":0,"step":[0,"steps",0,1]}));
+    assert!(trace["skipped"].is_null());
+}
+
+#[test]
+fn plan_flow_enforces_depth_and_a_non_skippable_global_step_limit() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "plan-flow-limit");
+    let window = first_window(&e);
+    let mut step = json!({"op":"wait","ms":0});
+    for _ in 0..9 {
+        step = json!({"op":"repeat","times":1,"steps":[step]});
+    }
+    assert!(parse_run_args(&json!({"window":window,"items":[{"steps":[step]}]})).unwrap_err().contains("nesting"));
+    let report = run(&e, json!({"window":window,"items":[
+        {"steps":[{"op":"repeat","times":11,"optional":true,"steps":[
+            {"op":"repeat","times":1000,"steps":[{"op":"wait","ms":0}]}
+        ]}]},
+        {"steps":[{"op":"press","name":"plus"}]}
+    ]}));
+    let trace = report.to_json();
+    assert_eq!(trace["failures"][0]["reason"], "step_limit");
+    assert_eq!(trace["failures"][0]["step"], json!([0,"steps",9,0,"steps",989,0]));
+    assert_eq!(trace["notRun"], 1);
+    assert!(trace["skipped"].is_null());
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn plan_flow_disallows_new_behavior_in_unordered_plans() {
+    let fake = FakeBackend::new();
+    calc(&fake);
+    let e = engine(fake, "plan-flow-unordered");
+    let window = first_window(&e);
+    for step in [
+        json!({"op":"repeat","times":1,"steps":[{"op":"press","name":"plus"}]}),
+        json!({"op":"press","name":"plus","optional":true}),
+    ] {
+        let args = parse_run_args(&json!({"window":window,"unordered":true,"items":[{"steps":[step]}]})).unwrap();
+        assert_eq!(e.run(&args, &CancelToken::new()).unwrap_err().code, "invalid_arguments");
+    }
+    assert!(e.backend.log().is_empty());
+}
+
+#[test]
+fn plan_flow_simultaneous_keys_are_released_on_a_cancelled_hold() {
+    for cancel in [false, true] {
+        let fake = FakeBackend::new();
+        let c = calc(&fake);
+        let token = CancelToken::new();
+        fake.with(|s| {
+            s.nodes[c.other].focused = true;
+            if cancel {
+                let token = token.clone();
+                s.takeover.on_input = Some(Box::new(move |input| {
+                    if input == "key_down:d" {
+                        token.cancel();
+                    }
+                }));
+            }
+        });
+        let e = engine(fake, "plan-flow-held-keys");
+        let args = parse_run_args(&json!({"window":first_window(&e),"items":[{"steps":[
+            {"op":"key","keys":["w","d"],"holdMs":50,"takeover":true}
+        ]}]})).unwrap();
+        let report = e.run(&args, &token).unwrap();
+        assert_eq!(report.stopped.is_some(), cancel, "{:?}", report.failures);
+        assert_eq!(e.backend.inputs(), ["key_down:w","key_down:d","key_up:d","key_up:w"]);
+    }
+}
+
+#[test]
 fn cancellation_stops_before_the_next_step() {
     let fake = FakeBackend::new();
     let c = calc(&fake);

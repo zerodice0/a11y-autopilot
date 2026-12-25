@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use super::find::WindowFilter;
 use super::frames::FrameTarget;
 use super::plan::{
-    Condition, Delivery, Expect, Item, Op, Pixel, Place, Point, RunArgs, RunObserve, StateCheck,
-    Step, Target, TextMatch, WindowRef,
+    Condition, Delivery, Expect, Item, Keys, Op, Pixel, Place, Point, RunArgs, RunObserve,
+    StateCheck, Step, Target, TextMatch, WindowRef,
 };
 use super::refs::{format_ref, format_window_id};
 use super::tracked::{Tracked, MAX_ROUNDS};
@@ -35,9 +35,11 @@ use crate::lock::LockError;
 use crate::roles::normalize_role;
 use crate::safety;
 
+mod flow;
 mod focus;
 mod unordered;
 
+use flow::{PlanFlow, Skipped};
 use focus::{FocusRisk, PendingFocus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub struct Stopped {
     /// The item that was running when the run stopped.
     pub item: Option<Value>,
     pub step: Option<usize>,
+    step_path: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,7 @@ pub struct Failure {
     pub id: Value,
     /// Index of the failing step; `None` when the item's `expect` failed.
     pub step: Option<usize>,
+    step_path: Option<Value>,
     pub op: Option<String>,
     pub reason: String,
     pub expected: Option<String>,
@@ -88,6 +92,7 @@ impl Failure {
         Self {
             id: item.id.clone(),
             step,
+            step_path: None,
             op: step
                 .and_then(|i| item.steps.get(i))
                 .map(|step| step.op_name().to_owned()),
@@ -101,7 +106,9 @@ impl Failure {
     fn to_json(&self) -> Value {
         let mut v = json!({ "id": self.id, "reason": self.reason });
         let obj = v.as_object_mut().expect("object");
-        if let Some(s) = self.step {
+        if let Some(path) = &self.step_path {
+            obj.insert("step".into(), path.clone());
+        } else if let Some(s) = self.step {
             obj.insert("step".into(), json!(s));
         }
         if let Some(o) = &self.op {
@@ -131,6 +138,7 @@ pub struct RunReport {
     pub total: usize,
     /// Only the items that did not pass.
     pub failures: Vec<Failure>,
+    skipped: Vec<Skipped>,
     pub ms: u64,
     pub stopped: Option<Stopped>,
     pub warnings: Vec<String>,
@@ -150,6 +158,7 @@ impl RunReport {
             done: 0,
             total,
             failures: Vec::new(),
+            skipped: Vec::new(),
             ms: 0,
             stopped: None,
             warnings: Vec::new(),
@@ -183,10 +192,15 @@ impl RunReport {
             if let Some(item) = &s.item {
                 st["item"] = item.clone();
             }
-            if let Some(step) = s.step {
+            if let Some(path) = &s.step_path {
+                st["step"] = path.clone();
+            } else if let Some(step) = s.step {
                 st["step"] = json!(step);
             }
             obj.insert("stopped".into(), st);
+        }
+        if !self.skipped.is_empty() {
+            obj.insert("skipped".into(), Value::Array(self.skipped.iter().map(Skipped::to_json).collect()));
         }
         if !self.warnings.is_empty() {
             obj.insert("warnings".into(), json!(self.warnings));
@@ -475,6 +489,7 @@ struct RunCtx<'a, E> {
     watch_focus: bool,
     used_fallback: bool,
     reads: BTreeMap<String, String>,
+    flow: PlanFlow<E>,
     warnings: Vec<String>,
 }
 
@@ -594,6 +609,7 @@ impl<B: Backend> Engine<B> {
                     reason,
                     item: None,
                     step: None,
+                    step_path: None,
                 });
                 self.finish_run_report(&mut report, args.observe, started, cancel);
                 return Ok(report);
@@ -636,7 +652,7 @@ impl<B: Backend> Engine<B> {
             background: SessionSlot::NotStarted,
             pending_focus: None,
             window_focus: BTreeMap::new(),
-            watch_focus: args.items.iter().flat_map(|item| &item.steps).any(|step| {
+            watch_focus: args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
                 match &step.op {
                     Op::Key { .. } | Op::Type(_) => true,
                     Op::Click { opts, .. } => !opts.keys.is_empty() || !opts.modifiers.is_empty(),
@@ -644,9 +660,10 @@ impl<B: Backend> Engine<B> {
                     Op::Scroll { modifiers, .. } => !modifiers.is_empty(),
                     _ => false,
                 }
-            }),
+            })),
             used_fallback: false,
             reads: BTreeMap::new(),
+            flow: PlanFlow::default(),
             warnings,
         };
 
@@ -660,11 +677,14 @@ impl<B: Backend> Engine<B> {
         }
         for item in &args.items {
             ctx.step = None;
+            ctx.flow.clear_location();
             let result = self.run_item(&mut ctx, item);
-            if record_item(&mut report, item, ctx.step, result)
-                && (args.stop_on_mismatch || report.stopped.is_some())
-            {
-                break;
+            let limit = matches!(&result, Err(Flow::Fail(f)) if f.reason == "step_limit");
+            if record_item(&mut report, item, ctx.step, result) {
+                ctx.flow.locate_failure(&mut report, ctx.step);
+                if limit || args.stop_on_mismatch || report.stopped.is_some() {
+                    break;
+                }
             }
         }
         // Restore the desktop before releasing the input lock.
@@ -677,6 +697,7 @@ impl<B: Backend> Engine<B> {
             report.display = None;
         }
         report.reads = std::mem::take(&mut ctx.reads);
+        report.skipped = std::mem::take(&mut ctx.flow.skipped);
         report.warnings = std::mem::take(&mut ctx.warnings);
         drop(ctx);
         #[cfg(target_os = "macos")]
@@ -755,14 +776,14 @@ impl<B: Backend> Engine<B> {
     fn run_item(&self, ctx: &mut RunCtx<'_, B::Element>, item: &Item) -> Result<(), Flow> {
         for (i, step) in item.steps.iter().enumerate() {
             ctx.step = Some(i);
-            self.check_stop(ctx)?;
-            self.run_step(ctx, step, &item.id)?;
+            self.run_planned_step(ctx, step, &item.id)?;
         }
         ctx.step = None;
         if let Some(expect) = &item.expect {
             self.check_stop(ctx)?;
             let settle = ctx.settle;
-            self.wait_expect(ctx, expect, settle, "expect_mismatch")?;
+            let expect = ctx.materialize_expect(expect, item.expect_template.as_deref())?;
+            self.wait_expect(ctx, &expect, settle, "expect_mismatch")?;
         }
         Ok(())
     }
@@ -989,6 +1010,9 @@ impl<B: Backend> Engine<B> {
                                 ctx.step.expect("read runs in a step"),
                             ),
                         };
+                        if alias.is_some() {
+                            ctx.flow.bind_read(key.clone());
+                        }
                         ctx.reads.insert(key, info.value.unwrap_or_default());
                         Ok(())
                     }
@@ -1250,7 +1274,7 @@ impl<B: Backend> Engine<B> {
                 }
                 Ok(())
             }
-            (Op::Key { combo, hold }, input) => self.key_step(ctx, route, combo, *hold, input),
+            (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input),
             (Op::Type(text), input) => self.type_step(ctx, route, text, input),
             _ => unreachable!("not a synthetic step"),
         }
@@ -1260,7 +1284,7 @@ impl<B: Backend> Engine<B> {
         &self,
         ctx: &mut RunCtx<'_, B::Element>,
         route: Route,
-        combo: &KeyCombo,
+        keys: &Keys,
         hold: Duration,
         input: &PreparedInput<'_, B::Element>,
     ) -> Result<(), Flow> {
@@ -1268,7 +1292,7 @@ impl<B: Backend> Engine<B> {
         let mut session = std::mem::replace(ctx.input_slot(route), SessionSlot::NotStarted);
         let mut declined = None;
         let mut pending = None;
-        let result = session.active().key_transaction(combo, hold, &mut |send| {
+        let mut run = |send: &mut crate::backend::takeover::KeySender<'_>| {
             let direct = self
                 .focus_for_input(ctx, input, route)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
@@ -1276,8 +1300,9 @@ impl<B: Backend> Engine<B> {
                 self.confirm_focus(ctx)
                     .map_err(|flow| record_input_decline(&mut declined, flow))?;
             }
-            let shifts_focus = !direct
-                && (!combo.modifiers.is_empty()
+            let shifts_focus = !direct && match keys {
+                Keys::Simultaneous(_) => true,
+                Keys::Chord(combo) => !combo.modifiers.is_empty()
                     || !matches!(
                         combo.key,
                         Key::Char(_)
@@ -1291,7 +1316,8 @@ impl<B: Backend> Engine<B> {
                             | Key::End
                             | Key::PageUp
                             | Key::PageDown
-                    ));
+                    ),
+            };
             let next = shifts_focus.then(|| self.before_focus_change(ctx, FocusRisk::Possible));
             self.check_stop(ctx)
                 .map_err(|flow| record_input_decline(&mut declined, flow))?;
@@ -1305,7 +1331,11 @@ impl<B: Backend> Engine<B> {
                 return Err(record_input_decline(&mut declined, Flow::Stop(reason)));
             }
             result
-        });
+        };
+        let result = match keys {
+            Keys::Chord(combo) => session.active().key_transaction(combo, hold, &mut run),
+            Keys::Simultaneous(keys) => session.active().hold_keys_transaction(keys, hold, &mut run),
+        };
         *ctx.input_slot(route) = session;
         let result = keyboard_result(ctx, result, declined);
         if let Some(pending) = pending {
@@ -1750,6 +1780,15 @@ impl<B: Backend> Engine<B> {
     }
 
     fn eval_expect(&self, ctx: &mut RunCtx<'_, B::Element>, expect: &Expect) -> Result<Eval, Flow> {
+        self.eval_condition(ctx, expect, false)
+    }
+
+    fn eval_condition(
+        &self,
+        ctx: &mut RunCtx<'_, B::Element>,
+        expect: &Expect,
+        complete: bool,
+    ) -> Result<Eval, Flow> {
         let (target, condition) = match expect {
             Expect::Window { filter, exists } => {
                 let windows = self.find_windows(filter).map_err(tool_flow)?;
@@ -1760,11 +1799,11 @@ impl<B: Backend> Engine<B> {
         if let Condition::Present(exists) = condition {
             // Verifying a candidate live suffices for presence. A cached miss
             // however is not evidence of absence.
-            return match self.resolve_target(ctx, target, ReadOpts::IDENTITY, !*exists) {
+            return match self.resolve_target(ctx, target, ReadOpts::IDENTITY, complete || !*exists) {
                 Ok(_) => Ok(present(true, *exists)),
                 Err(Flow::Fail(f))
                     if f.reason == "not_found"
-                        || (matches!(target, Target::Ref(_)) && f.reason == "stale_ref") =>
+                        || (matches!(target, Target::Ref(_) | Target::Var(_)) && f.reason == "stale_ref") =>
                 {
                     if *exists {
                         Err(Flow::Fail(f))
@@ -1788,7 +1827,7 @@ impl<B: Backend> Engine<B> {
                 Condition::State(StateCheck::Checked | StateCheck::Unchecked)
             ),
         };
-        let (resolved, info) = self.resolve_verified(ctx, target, opts)?;
+        let (resolved, info) = self.resolve_target(ctx, target, opts, complete)?;
         if wants_value {
             check_not_secure(&resolved, &info)?;
         }
@@ -1877,6 +1916,7 @@ impl<B: Backend> Engine<B> {
     ) -> Result<(Resolved<B::Element>, NodeInfo), Flow> {
         let (window_id, _) = ctx.current.window()?;
         match target {
+            Target::Var(name) => self.resolve_binding(ctx, window_id, name, opts),
             Target::Ref(id) => {
                 let entry = self.refs.lock().unwrap().get(*id).cloned();
                 let label = format_ref(*id);
@@ -2376,6 +2416,7 @@ fn record_item(
                 reason,
                 item: Some(item.id.clone()),
                 step,
+                step_path: None,
             });
             true
         }

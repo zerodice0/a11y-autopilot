@@ -271,8 +271,9 @@ impl Surfaces for Wayland {
         for key in stale {
             self.state.layers.remove(&key).unwrap().destroy();
         }
+        // A partially off-screen window may have tiles which intersect no output.
         if placements.is_empty() {
-            return Err("no Wayland output intersects the overlay".into());
+            return Ok(());
         }
         for &(key, x, y, size, _) in &placements {
             self.layer(key, x, y, size)?;

@@ -42,6 +42,21 @@ impl<'a> Args<'a> {
         self.values.get(key).filter(|v| !v.is_null())
     }
 
+    pub(super) fn within_json_bytes(&self, limit: usize) -> bool {
+        struct Budget(usize);
+        impl std::io::Write for Budget {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.checked_sub(data.len()).ok_or(std::io::ErrorKind::InvalidData)?;
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        serde_json::to_writer(Budget(limit), self.values).is_ok()
+    }
+
     pub(super) fn text(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
         self.get(key)
             .map(|v| {

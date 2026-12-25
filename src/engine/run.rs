@@ -1417,22 +1417,18 @@ impl<B: Backend> Engine<B> {
                 }
                 let pending = self.before_focus_change(ctx, risk);
                 self.check_stop(ctx)?;
-                let result = ctx.with_input(route, |s, stop| s.click(x, y, opts, stop));
+                let result = self.overlay.click_action(ctx.show_cursor, (x, y), opts, || {
+                    ctx.with_input(route, |s, stop| s.click(x, y, opts, stop))
+                });
                 self.pointer_focus_changed(ctx, pending, &result, opts.count == 1 && !held);
-                result?;
-                if ctx.show_cursor {
-                    self.overlay.cursor((x, y), true);
-                }
-                Ok(())
+                result
             }
             (Op::Move(_), PreparedInput::Point(point)) => {
                 let (x, y) = self.resolve_point(ctx, point, &mut frame)?;
                 self.check_cancel(ctx)?;
-                ctx.with_input(route, |s, stop| s.move_to(x, y, stop))?;
-                if ctx.show_cursor {
-                    self.overlay.cursor((x, y), false);
-                }
-                Ok(())
+                self.overlay.point_action(ctx.show_cursor, (x, y), || {
+                    ctx.with_input(route, |s, stop| s.move_to(x, y, stop))
+                })
             }
             (Op::Drag { opts, .. }, PreparedInput::Path(path)) => {
                 let points = path
@@ -1445,18 +1441,10 @@ impl<B: Backend> Engine<B> {
                 }
                 let pending = self.before_focus_change(ctx, risk);
                 self.check_cancel(ctx)?;
-                if ctx.show_cursor {
-                    self.overlay.drag(&points, opts.duration);
-                }
-                let result = ctx.with_input(route, |s, stop| s.drag(&points, opts, stop));
+                let result = self.overlay.drag_action(ctx.show_cursor, &points, opts.duration, || {
+                    ctx.with_input(route, |s, stop| s.drag(&points, opts, stop))
+                });
                 self.pointer_focus_changed(ctx, pending, &result, false);
-                if ctx.show_cursor {
-                    if let (Ok(()), Some(&last)) = (&result, points.last()) {
-                        self.overlay.cursor(last, false);
-                    } else {
-                        self.overlay.cancel_cursor();
-                    }
-                }
                 result
             }
             (
@@ -1474,16 +1462,13 @@ impl<B: Backend> Engine<B> {
                     self.before_focus_change(ctx, risk)
                 };
                 self.check_cancel(ctx)?;
-                let result =
-                    ctx.with_input(route, |s, stop| s.scroll(x, y, *dx, *dy, *modifiers, stop));
+                let result = self.overlay.point_action(ctx.show_cursor, (x, y), || {
+                    ctx.with_input(route, |s, stop| s.scroll(x, y, *dx, *dy, *modifiers, stop))
+                });
                 if !modifiers.is_empty() {
                     self.pointer_focus_changed(ctx, pending, &result, false);
                 }
-                result?;
-                if ctx.show_cursor {
-                    self.overlay.cursor((x, y), false);
-                }
-                Ok(())
+                result
             }
             (Op::Key { keys, hold }, input) => self.key_step(ctx, route, keys, *hold, input, None),
             (Op::Type(text), input) => self.type_step(ctx, route, text, input),

@@ -127,7 +127,47 @@ def run(client, win, *steps, show=False):
     return seconds
 
 
-def exercise(binary, no_input=False):
+def mac_compositor_image(box, sx, sy, transform):
+    # A second simultaneous MCP server can fail to capture the macOS display.
+    # The OS screenshot command independently sees the composited overlay.
+    left, top, cw, ch = box
+    with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="overlay-") as folder:
+        shot = Path(folder) / "region.png"
+        subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{left},{top},{cw},{ch}", str(shot)], check=True)
+        subprocess.run(["/usr/bin/sips", "--matchTo", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", str(shot)],
+                       check=True, stdout=subprocess.DEVNULL)
+        (sw, sh), pixels = image_rows(shot.read_bytes())
+    dst = (round(cw*sx), round(ch*sy))
+    if dst != (sw, sh):
+        sampled = bytearray()
+        for py in range(dst[1]):
+            for px in range(dst[0]):
+                i = 4*(int(py*sh/dst[1])*sw + int(px*sw/dst[0]))
+                sampled.extend(pixels[i:i+4])
+        pixels = sampled
+    return dst, pixels, transform(left, top)
+
+
+def mac_display_only(binary):
+    """Exercise the actual display without launching or activating an app."""
+    client = McpClient(binary)
+    try:
+        client.initialize()
+        display = next(d for d in wayland.call(client, "desktop_info", {})["displays"] if d["primary"])
+        shots = {"display": display["id"], "maxWidth": 3840, "maxHeight": 2400}
+        _, _, width, height = frame(client, **shots)
+        sx, sy = width / display["width"], height / display["height"]
+        left, top = round(display["x"]), round(display["y"])
+        box = (left+35, top+55, 160, 112)
+        transform = lambda x, y: (round((x-left)*sx), round((y-top)*sy))
+        verify_edits(client, display, shots, (50, 70), (left+70, top+130),
+                     live.frontmost_app, live.frontmost_app(), transform,
+                     lambda: mac_compositor_image(box, sx, sy, transform))
+    finally:
+        client.close()
+
+
+def exercise(binary, no_input=False, edits_only=False):
     iso = Path(os.environ.get("XDG_RUNTIME_DIR", "."))
     x11 = sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE") == "x11"
     umbriel = os.environ.get("A11Y_WAYLAND_PROBE_UMBRIEL") == "1"
@@ -156,7 +196,9 @@ def exercise(binary, no_input=False):
             display = next(d for d in displays if d["x"] <= row["x"] < d["x"]+d["width"] and d["y"] <= row["y"] < d["y"]+d["height"])
             shots = {"display": display["id"], "maxWidth": 3840, "maxHeight": 2400}
             initial, own_frame, w, h = frame(client, **shots)
-            sx, sy = w / display["width"], h / display["height"]
+            # X11 returns root pixels without rescaling when a RandR rectangle
+            # extends past the Xvfb framebuffer.
+            sx, sy = (1.0, 1.0) if x11 else (w / display["width"], h / display["height"])
 
             def transform(x, y):
                 return round((x-display["x"])*sx), round((y-display["y"])*sy)
@@ -164,25 +206,25 @@ def exercise(binary, no_input=False):
             def compositor_image():
                 if not live.IS_MAC:
                     return image(frame(external, **shots)[0])
-                # The same display API can fail in a second simultaneous console
-                # process. Use macOS's capture command on just the test window.
-                left, top = round(row["x"]), round(row["y"])
-                cw, ch = round(row["width"]), round(row["height"])
-                with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="overlay-") as folder:
-                    shot = Path(folder) / "window.png"
-                    subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{left},{top},{cw},{ch}", str(shot)], check=True)
-                    subprocess.run(["/usr/bin/sips", "--matchTo", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", str(shot)],
-                                   check=True, stdout=subprocess.DEVNULL)
-                    (sw, sh), pixels = image_rows(shot.read_bytes())
-                dst = (round(cw*sx), round(ch*sy))
-                if dst != (sw, sh):
-                    sampled = bytearray()
-                    for py in range(dst[1]):
-                        for px in range(dst[0]):
-                            i = 4*(int(py*sh/dst[1])*sw + int(px*sw/dst[0]))
-                            sampled.extend(pixels[i:i+4])
-                    pixels = sampled
-                return dst, pixels, transform(left, top)
+                box = tuple(round(row[key]) for key in ("x", "y", "width", "height"))
+                return mac_compositor_image(box, sx, sy, transform)
+
+            bx = button["x"] + button["width"] / 2
+            by = button["y"] + button["height"] / 2
+
+            def click():
+                if x11:
+                    subprocess.run(["xdotool", "mousemove", str(round(bx)), str(round(by)), "click", "1"], check=True)
+                else:
+                    run(client, win, {"op":"click", "takeover":True, "target":ref})
+                assert fixture.wait_state(lambda s: s["checked"] == [1]), "click did not reach the fixture"
+
+            verify_edits(client, display, shots,
+                         (round(row["x"]-display["x"]+100), round(row["y"]-display["y"]+45)),
+                         (bx, by), focus, original_focus, transform, compositor_image,
+                         click if edits_only and not no_input else None)
+            if edits_only:
+                return
 
             x, y = transform(row["x"]+105, row["y"]+55)
             marks = [
@@ -229,15 +271,7 @@ def exercise(binary, no_input=False):
             print(f"box placement error={position_error}px, arrow and Hangul visible, focus unchanged, own capture clean", flush=True)
 
             if not no_input:
-                bx = button["x"] + button["width"] / 2
-                by = button["y"] + button["height"] / 2
-                if x11:
-                    subprocess.run(["xdotool", "mousemove", str(round(bx)), str(round(by)), "click", "1"], check=True)
-                else:
-                    # Real input through the existing guarded, restoring path, not AXPress.
-                    run(client, win, {"op":"click", "takeover":True, "target":ref})
-                state = fixture.wait_state(lambda s: s["checked"] == [1])
-                assert state and state["checked"] == [1], "the click did not reach the annotated element"
+                click()
                 assert focus() == original_focus
                 print("click passed through; prior focus restored", flush=True)
 
@@ -290,21 +324,84 @@ def exercise(binary, no_input=False):
             live.give_back_front(before)
 
 
+def verify_edits(client, display, shots, origin, probe_point,
+                 focus, original_focus, transform, compositor_image, click=None):
+    def annotation(**request):
+        return wayland.call(client, "desktop_annotate", {"display": display["id"], **request})
+
+    x, y = origin
+
+    def absolute_area(dx):
+        px, py = transform(display["x"] + x + dx, display["y"] + y)
+        return px-3, py-3, 30, 25
+
+    mark = {"kind":"rect", "x":x, "y":y, "width":23, "height":17,
+            "color":MAGENTA, "strokeWidth":4}
+    initial = annotation(marks=[mark], animate=True)
+    first, = initial["ids"]
+    assert initial["presented"]
+    assert focus() == original_focus
+    assert wayland.until(lambda: len(colored(compositor_image(), absolute_area(0), MAGENTA)) > 30)
+
+    overlay = {"kind":"fill", "x":x+3, "y":y+3, "width":10, "height":9, "color":GREEN}
+    second, = annotation(op="add", marks=[overlay])["ids"]
+    assert annotation(op="pick", at=[x+7, y+7])["id"] == second
+    assert [mark["id"] for mark in annotation(op="list")["marks"]] == [first, second]
+    third, = annotation(op="duplicate", ids=[first], dx=80, dy=0, animate=True)["ids"]
+    assert annotation(op="move", ids=[first], dx=40, dy=0, animate=True)["ids"] == [first]
+
+    def positions_changed():
+        shot = compositor_image()
+        return (not colored(shot, absolute_area(0), MAGENTA)
+                and all(len(colored(shot, absolute_area(dx), MAGENTA)) > 30 for dx in (40, 80)))
+
+    assert wayland.until(positions_changed), "live move and duplicate must redraw the display"
+    assert annotation(op="erase", at=[x+40, y+6], animate=True)["ids"] == [first]
+    assert annotation(op="remove", ids=[third], animate=True)["ids"] == [third]
+    assert wayland.until(lambda: all(not colored(compositor_image(), absolute_area(dx), MAGENTA) for dx in (40, 80)))
+    error, _, failed = client.call_json("desktop_annotate", {
+        "display": display["id"], "op": "remove", "ids": [second, third],
+    })
+    assert failed and "unknown_mark" in str(error), error
+    assert [mark["id"] for mark in annotation(op="list")["marks"]] == [second]
+
+    bx, by = probe_point
+    annotation(marks=[{"kind":"fill", "x":bx-display["x"]-6, "y":by-display["y"]-6,
+                       "width":12, "height":12, "color":MAGENTA}])
+    cx, cy = transform(bx, by)
+    center = (cx-4, cy-4, 9, 9)
+    assert wayland.until(lambda: colored(compositor_image(), center, MAGENTA))
+    assert not colored(image(frame(client, **shots)[0]), center, MAGENTA)
+    assert wayland.until(lambda: colored(compositor_image(), center, MAGENTA))
+    if click is not None:
+        click()
+    assert focus() == original_focus
+    annotation(clear=True, animate=True)
+    assert wayland.until(lambda: not colored(compositor_image(), center, MAGENTA))
+    assert not annotation(op="list")["marks"]
+    print("display edits preserved IDs and focus; edits reached the compositor and own capture stayed clean"
+          + ("; click passed through" if click is not None else ""), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/a11y-autopilot")
     parser.add_argument("--x11", action="store_true")
     parser.add_argument("--umbriel", type=Path)
     parser.add_argument("--no-input", action="store_true")
+    parser.add_argument("--edits-only", action="store_true", help="Only check the display editing scenario.")
     args = parser.parse_args()
     binary = str(args.bin.resolve(strict=True))
     if sys.platform == "darwin":
-        exercise(binary, args.no_input)
+        if args.edits_only and args.no_input:
+            mac_display_only(binary)
+        else:
+            exercise(binary, args.no_input, args.edits_only)
     elif os.environ.get("A11Y_OVERLAY_PROBE_CHILD") == "1":
         if args.umbriel:
             exercise_(args, binary)
         else:
-            exercise(binary, args.no_input)
+            exercise(binary, args.no_input, args.edits_only)
     else:
         env = dict(os.environ, A11Y_OVERLAY_PROBE_CHILD="1", A11Y_ISOLATED_PORTALS="1")
         launcher = str(HERE / ("isolated_x11.sh" if args.x11 else "isolated_session.sh"))
@@ -320,7 +417,7 @@ def main():
 
 def exercise_(args, binary):
     # Reuse the existing isolated compositor launcher and fixture window rules.
-    wayland.exercise = lambda path: exercise(path, args.no_input)
+    wayland.exercise = lambda path: exercise(path, args.no_input, args.edits_only)
     wayland.exercise_umbriel(args.umbriel.resolve(strict=True), binary)
 
 

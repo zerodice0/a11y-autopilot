@@ -51,6 +51,10 @@ impl Surfaces for Mac {
                 .ok_or("cannot decode the overlay image")?;
             let (panel, view) = self.panels.entry(id).or_insert_with(|| {
                 let panel = make_panel(self.mtm, rect);
+                if id == crate::overlay::CURSOR {
+                    // Tile repaints must not raise annotations over the cursor.
+                    panel.setLevel(panel.level() + 1);
+                }
                 panel.setTitle(&NSString::from_str("a11y-autopilot overlay"));
                 let view = NSImageView::initWithFrame(
                     self.mtm.alloc::<NSImageView>(),

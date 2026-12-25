@@ -226,21 +226,15 @@ impl Surfaces for X11 {
         self.conn.free_gc(gc).map_err(message)?;
         if !self.composite {
             let limit = ((self.conn.maximum_request_bytes().saturating_sub(128)) / 8).max(1);
-            self.conn
-                .shape_rectangles(
-                    shape::SO::SET,
-                    shape::SK::BOUNDING,
-                    ClipOrdering::UNSORTED,
-                    window,
-                    0,
-                    0,
-                    &[],
-                )
-                .map_err(message)?;
-            for chunk in regions.chunks(limit) {
+            // Replace the old shape directly instead of unpainting the tile
+            // between the old shape and the first chunk of the new one.
+            for (i, chunk) in std::iter::once(regions.get(..limit).unwrap_or(&regions))
+                .chain(regions.chunks(limit).skip(1))
+                .enumerate()
+            {
                 self.conn
                     .shape_rectangles(
-                        shape::SO::UNION,
+                        if i == 0 { shape::SO::SET } else { shape::SO::UNION },
                         shape::SK::BOUNDING,
                         ClipOrdering::UNSORTED,
                         window,

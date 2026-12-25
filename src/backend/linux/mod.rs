@@ -23,6 +23,8 @@ mod x11;
 
 pub(crate) use x11::release_guard_event;
 #[doc(hidden)]
+pub use x11::background::{run_child as run_x11_background_guard, SUBCOMMAND as X11_BACKGROUND_GUARD};
+#[doc(hidden)]
 pub use x11::keymap::{run_child as run_x11_keymap_guard, SUBCOMMAND as X11_KEYMAP_GUARD};
 
 use std::collections::HashSet;

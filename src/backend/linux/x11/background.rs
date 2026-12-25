@@ -9,6 +9,12 @@ use crate::backend::linux::{
 use crate::backend::{TakeoverError, TakeoverErrorKind as Kind, WindowInfo};
 use crate::safety;
 
+mod mpx;
+mod seat;
+
+pub(in crate::backend::linux) use mpx::Mpx;
+pub use seat::{run_child, SUBCOMMAND};
+
 pub(in crate::backend::linux) fn verify_point(
     bus: &Bus,
     target: &WindowInfo<AtspiRef>,

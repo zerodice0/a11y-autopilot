@@ -88,6 +88,10 @@ fn main() -> ExitCode {
         }
         Some(a11y_autopilot::overlay::SUBCOMMAND) => return a11y_autopilot::overlay::run_child(),
         #[cfg(target_os = "linux")]
+        Some(a11y_autopilot::backend::linux::X11_BACKGROUND_GUARD) => {
+            return a11y_autopilot::backend::linux::run_x11_background_guard();
+        }
+        #[cfg(target_os = "linux")]
         Some(a11y_autopilot::backend::linux::X11_KEYMAP_GUARD) => {
             return a11y_autopilot::backend::linux::run_x11_keymap_guard();
         }

@@ -436,7 +436,7 @@ fn held_keys(map: &KeyMap, m: Modifiers, extra: &[Key]) -> Result<Vec<u8>, Takeo
     Ok(keys)
 }
 
-fn pointer_keys(
+pub(super) fn pointer_keys(
     server: &Xserver,
     modifiers: Modifiers,
     keys: &[Key],
@@ -452,7 +452,7 @@ fn pointer_keys(
     }
 }
 
-fn button_code(button: Button) -> u8 {
+pub(super) fn button_code(button: Button) -> u8 {
     match button {
         Button::Left => 1,
         Button::Middle => 2,
@@ -460,7 +460,7 @@ fn button_code(button: Button) -> u8 {
     }
 }
 
-fn wait_stop(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
+pub(super) fn wait_stop(duration: Duration, stop: &mut StopCheck<'_>) -> Result<(), TakeoverError> {
     let start = Instant::now();
     loop {
         if stop() {
@@ -595,7 +595,7 @@ impl Drop for Held {
 /// Sample a polyline by distance, keeping both long fast moves and short slow
 /// moves continuous. The first move of a segment is at most four pixels along
 /// the path, so toolkits see motion near the initial button press.
-fn drag_samples(points: &[Point], duration: Duration) -> Vec<(Point, Duration)> {
+pub(super) fn drag_samples(points: &[Point], duration: Duration) -> Vec<(Point, Duration)> {
     let distance = |a: Point, b: Point| {
         (f64::from(b.0) - f64::from(a.0)).hypot(f64::from(b.1) - f64::from(a.1))
     };

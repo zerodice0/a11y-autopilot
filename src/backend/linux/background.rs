@@ -1,5 +1,6 @@
-//! Background input never activates a window, focuses an AT-SPI widget or
-//! writes the desktop clipboard. Unavailable means no event or action was sent.
+//! Prefer equivalent AT-SPI actions, without focusing a widget or changing the
+//! clipboard. On verified X11 clients, a separate MPX seat handles native input.
+//! Unavailable means no event or action was sent.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use zbus::zvariant::Value;
 
 use super::atspi::{state, value_f64, AtspiRef, Bus, IFACE_VALUE};
 use super::{desktop_apps, native, process_names, wayland, x11};
+use crate::backend::takeover::TextTransaction;
 use crate::backend::x11_logic::{session_kind, SessionKind};
 use crate::backend::{
     Button, ClickOpts, DragOpts, InputSession, StopCheck, TakeoverError, TakeoverErrorKind as Kind,
@@ -58,15 +60,17 @@ pub(super) fn begin(
             "the Linux desktop is locked",
         ));
     }
-    let bus = bus
-        .filter(|_| native::window_id(&window.element).is_none())
+    *target.lock().unwrap() = None;
+    if kind == SessionKind::X11 && native::window_id(&window.element).is_some() {
+        return x11::background::Mpx::new(window, None).map(|s| Box::new(s) as Box<dyn InputSession>);
+    }
+    let bus = bus.filter(|_| native::window_id(&window.element).is_none())
         .ok_or_else(|| {
             not_sent("the window has no accessible controls or verified X11 input route")
         })?;
     let (toolkit, version) = bus.background_toolkit(&window.element);
     let gtk3 = matches!(toolkit.as_str(), "gtk" | "gail") && version.starts_with("3.");
     let gtk4 = toolkit == "gtk" && version.starts_with("4.");
-    *target.lock().unwrap() = None;
     let session = Background {
         bus,
         target,
@@ -75,6 +79,8 @@ pub(super) fn begin(
         kind,
         window: window.clone(),
         text: None,
+        native_input: None,
+        native_text: false,
     };
     session.identity()?;
     Ok(Box::new(session))
@@ -88,9 +94,35 @@ struct Background {
     kind: SessionKind,
     window: WindowInfo<AtspiRef>,
     text: Option<AtspiRef>,
+    native_input: Option<x11::background::Mpx>,
+    native_text: bool,
 }
 
 impl Background {
+    fn native(&mut self) -> Result<&mut x11::background::Mpx, TakeoverError> {
+        if self.native_input.is_none() {
+            self.native_input = Some(x11::background::Mpx::new(&self.window, Some(&self.bus))?);
+        }
+        Ok(self.native_input.as_mut().expect("prepared X11 input"))
+    }
+
+    fn native_point(&self, x: f64, y: f64) -> Outcome {
+        match self.hit(x, y) {
+            Ok(el) => {
+                // Leave known secure fields and popup controls on the same
+                // refusal path as accessibility input, even for modified clicks.
+                let (_, role, words) = self.pointer_role(&self.bus, el)?;
+                if clickable(&role) && !available(&words) {
+                    return Err(not_sent("the target control is disabled"));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind == Kind::BackgroundUnavailable
+                && error.message.starts_with("no accessible element in the target is at the point") => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn identity(&self) -> Outcome {
         let mut app = self.window.app.clone();
         let (process, aliases) = process_names(app.pid, &app.name);
@@ -431,7 +463,7 @@ fn send_action(bus: &Bus, el: &AtspiRef, action: usize) -> Outcome {
 impl InputSession for Background {
     fn click(&mut self, x: f64, y: f64, opts: &ClickOpts, stop: &mut StopCheck<'_>) -> Outcome {
         self.identity()?;
-        if opts.opens_menu || opts.button == Button::Right || opts.modifiers.ctrl {
+        if opts.opens_menu || (self.kind != SessionKind::X11 && (opts.button == Button::Right || opts.modifiers.ctrl)) {
             return Err(not_sent(
                 "the click could open a popup and take the desktop keyboard",
             ));
@@ -442,24 +474,32 @@ impl InputSession for Background {
                 "background click was stopped",
             ));
         }
-        self.accessible_click(x, y, opts)
+        let translated = self.accessible_click(x, y, opts);
+        if self.kind == SessionKind::X11 && matches!(&translated, Err(e) if e.kind == Kind::BackgroundUnavailable) {
+            self.native_point(x, y)?;
+            return self.native()?.click(x, y, opts, stop);
+        }
+        translated
     }
 
-    fn move_to(&mut self, _x: f64, _y: f64, _stop: &mut StopCheck<'_>) -> Outcome {
-        Err(not_sent(
-            "this desktop has no verified window-scoped pointer motion",
-        ))
+    fn move_to(&mut self, x: f64, y: f64, stop: &mut StopCheck<'_>) -> Outcome {
+        if self.kind != SessionKind::X11 {
+            return Err(not_sent("this desktop has no verified window-scoped pointer motion"));
+        }
+        self.identity()?;
+        self.native_point(x, y)?;
+        self.native()?.move_to(x, y, stop)
     }
 
-    fn drag(
-        &mut self,
-        _path: &[(f64, f64)],
-        _opts: &DragOpts,
-        _stop: &mut StopCheck<'_>,
-    ) -> Outcome {
-        Err(not_sent(
-            "this desktop has no verified window-scoped dragging",
-        ))
+    fn drag(&mut self, path: &[(f64, f64)], opts: &DragOpts, stop: &mut StopCheck<'_>) -> Outcome {
+        if self.kind != SessionKind::X11 {
+            return Err(not_sent("this desktop has no verified window-scoped dragging"));
+        }
+        self.identity()?;
+        for &(x, y) in path {
+            self.native_point(x, y)?;
+        }
+        self.native()?.drag(path, opts, stop)
     }
 
     fn scroll(
@@ -469,10 +509,15 @@ impl InputSession for Background {
         dx: f64,
         dy: f64,
         modifiers: Modifiers,
-        _stop: &mut StopCheck<'_>,
+        stop: &mut StopCheck<'_>,
     ) -> Outcome {
         self.identity()?;
-        self.accessible_scroll(x, y, dx, dy, modifiers)
+        let translated = self.accessible_scroll(x, y, dx, dy, modifiers);
+        if self.kind == SessionKind::X11 && matches!(&translated, Err(e) if e.kind == Kind::BackgroundUnavailable) {
+            self.native_point(x, y)?;
+            return self.native()?.scroll(x, y, dx, dy, modifiers, stop);
+        }
+        translated
     }
 
     fn hold_keys(&mut self, combos: &[KeyCombo], hold: Duration, stop: &mut StopCheck<'_>) -> Outcome {
@@ -533,36 +578,54 @@ impl InputSession for Background {
             } else {
                 None
             };
-        if !hold.is_zero() {
-            return Err(not_sent("AT-SPI cannot hold a keyboard key"));
-        }
-        if let Some(el) = focused {
+        let translated = if !hold.is_zero() {
+            Err(not_sent("AT-SPI cannot hold a keyboard key"))
+        } else if let Some(el) = focused {
             bus.background_edit_key(&el, combo)
         } else {
             Err(shortcut
                 .unwrap_or_else(|| not_sent("the toolkit reports no keyboard focus in the target")))
+        };
+        if self.kind == SessionKind::X11 && matches!(&translated, Err(e) if e.kind == Kind::BackgroundUnavailable) {
+            return self.native()?.key(combo, hold, stop);
         }
+        translated
     }
 
     fn check_text(&mut self, text: &str) -> Outcome {
         self.identity()?;
         self.text = None;
+        self.native_text = false;
         if crate::policy::has_secure_recipient::<AtspiRef>() {
             return Err(not_sent("the background keyboard editor cannot edit a password field without reading it"));
         }
         let explicit = self.take_target();
         let bus = &self.bus;
-        let el = match explicit {
-            Some(el) => self.in_window(bus, el)?,
-            None => self.focused(bus)?.ok_or_else(|| not_sent("the toolkit did not report an editable focus in the target; specify the text field as target"))?,
-        };
-        bus.check_background_text(&el, text)?;
-        self.text = Some(el);
+        let from_focus = explicit.is_none();
+        let translated: Result<AtspiRef, TakeoverError> = (|| {
+            let el = match explicit {
+                Some(el) => self.in_window(bus, el)?,
+                None => self.focused(bus)?.ok_or_else(|| not_sent("the toolkit did not report an editable focus in the target; specify the text field as target"))?,
+            };
+            bus.check_background_text(&el, text)?;
+            Ok(el)
+        })();
+        match translated {
+            Ok(el) => self.text = Some(el),
+            Err(e) if self.kind == SessionKind::X11 && from_focus && e.kind == Kind::BackgroundUnavailable => {
+                self.native()?.check_text(text)?;
+                self.native_text = true;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Outcome {
         self.identity()?;
+        if self.native_text {
+            return self.native()?.type_text(text);
+        }
         let el = self
             .text
             .clone()
@@ -571,7 +634,14 @@ impl InputSession for Background {
         self.bus.type_background_text(&el, text)
     }
 
+    fn type_transaction(&mut self, run: &mut TextTransaction<'_>) -> Outcome {
+        if self.native_text {
+            return self.native()?.type_transaction(run);
+        }
+        run(&mut |piece| self.type_text(piece))
+    }
+
     fn end(&mut self) -> Vec<String> {
-        Vec::new()
+        self.native_input.take().map_or_else(Vec::new, |mut native| native.end())
     }
 }

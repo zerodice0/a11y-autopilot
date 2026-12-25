@@ -136,6 +136,77 @@ class CompareFixture(Fixture):
         return GLib.SOURCE_CONTINUE
 
 
-app = CompareFixture()
+class MpxCanvas(Gtk.Window):
+    """An input surface with no editable or actionable AX controls."""
+
+    def __init__(self):
+        super().__init__(title='AX Compare MPX Canvas')
+        self.set_default_size(320, 240)
+        self.counts = dict(press=0, release=0, double=0, right=0, middle=0,
+                           modified=0, motion=0, drag=0, scroll=0, key=0, keyDown=False, text='')
+        self.held = set()
+        self.previous = None
+        area = Gtk.DrawingArea(can_focus=True)
+        area.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
+        area.connect('event', self.on_event)
+        area.connect('draw', self.draw_surface)
+        self.add(area)
+        self.show_all()
+        area.grab_focus()
+        self.cursors = [Gdk.Cursor.new_from_name(self.get_display(), name)
+                        for name in ('crosshair', 'text')]
+        GLib.timeout_add(10, self.report)
+
+    @staticmethod
+    def draw_surface(_area, cr):
+        cr.set_source_rgb(0.16, 0.21, 0.28)
+        cr.paint()
+        return False
+
+    def on_event(self, _area, e):
+        kind = e.type
+        if kind == Gdk.EventType.BUTTON_PRESS:
+            self.held.add(e.button.button)
+            self.counts['press'] += 1
+            e.get_window().set_cursor(self.cursors[self.counts['press'] % len(self.cursors)])
+            if e.button.button == 3:
+                self.counts['right'] += 1
+            if e.button.button == 2:
+                self.counts['middle'] += 1
+            if e.state & Gdk.ModifierType.SHIFT_MASK:
+                self.counts['modified'] += 1
+        elif kind == Gdk.EventType.BUTTON_RELEASE:
+            self.held.discard(e.button.button)
+            self.counts['release'] += 1
+        elif kind == Gdk.EventType.DOUBLE_BUTTON_PRESS:
+            self.counts['double'] += 1
+        elif kind == Gdk.EventType.MOTION_NOTIFY:
+            self.counts['motion'] += 1
+            if e.state & Gdk.ModifierType.BUTTON1_MASK:
+                self.counts['drag'] += 1
+        elif kind == Gdk.EventType.SCROLL:
+            self.counts['scroll'] += 1
+        elif kind == Gdk.EventType.KEY_PRESS:
+            if e.keyval == Gdk.KEY_F9:
+                self.counts['key'] += 1
+                self.counts['keyDown'] = True
+            codepoint = Gdk.keyval_to_unicode(e.keyval)
+            if codepoint:
+                self.counts['text'] += chr(codepoint)
+        elif kind == Gdk.EventType.KEY_RELEASE and e.keyval == Gdk.KEY_F9:
+            self.counts['keyDown'] = False
+        return False
+
+    def report(self):
+        data = json.dumps(dict(self.counts, held=sorted(self.held)), ensure_ascii=False, sort_keys=True)
+        if data != self.previous:
+            temporary = state.with_suffix('.part')
+            temporary.write_text(data, encoding='utf-8')
+            temporary.replace(state)
+            self.previous = data
+        return GLib.SOURCE_CONTINUE
+
+
+app = MpxCanvas() if mode == 'mpx' else CompareFixture()
 app.show_all()
 Gtk.main()

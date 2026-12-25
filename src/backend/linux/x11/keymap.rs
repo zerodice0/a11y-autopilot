@@ -362,7 +362,7 @@ impl Drop for Marker<'_> {
 
 /// The marker belongs to the real event sender. On a crash the X server
 /// destroys it only after processing that connection's queued requests.
-fn with_mapping(
+pub(super) fn with_mapping(
     server: &Xserver,
     feed: &guard::Feed,
     target: Window,
@@ -741,6 +741,10 @@ struct Protocols {
     atom: Atom,
     ping: Atom,
     supports_ping: bool,
+}
+
+pub(super) fn supports_ping(server: &Xserver, window: Window) -> Result<bool, String> {
+    Protocols::read(server, window).map(|protocols| protocols.supports_ping)
 }
 
 impl Protocols {

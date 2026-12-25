@@ -59,7 +59,7 @@ display_taken() {
 }
 
 stop_desktop() {
-    local pid lock socket owner
+    local status=$? pid lock socket owner xstatus=0
     for pid in "${wm:-}" "${xserver:-}"; do
         [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
     done
@@ -70,7 +70,7 @@ stop_desktop() {
             printf 'isolated_x11: terminating the unresponsive private Xvfb\n' >&3
             kill -KILL "$xserver" 2>/dev/null || :
         fi
-        wait "$xserver" 2>/dev/null || :
+        wait "$xserver" 2>/dev/null || xstatus=$?
         if [[ -n $lock_id ]]; then
             lock=/tmp/.X${DISPLAY#:}-lock
             socket=/tmp/.X11-unix/X${DISPLAY#:}
@@ -85,6 +85,15 @@ stop_desktop() {
         fi
     fi
     [[ -z $wm ]] || wait "$wm" 2>/dev/null || :
+    if [[ ${A11Y_X11_CHECK_SHUTDOWN:-} == 1 ]]; then
+        printf 'isolated_x11: Xvfb exit=%s\n' "$xstatus" >&3
+        cat -- "$XDG_RUNTIME_DIR/xvfb.log" >&3
+        if grep -Eqi 'corrupt|segmentation fault|double free|fatal server error|AddressSanitizer|backtrace|assertion.*failed' "$XDG_RUNTIME_DIR/xvfb.log"; then
+            ((xstatus != 0)) || xstatus=1
+        fi
+        ((status != 0)) || status=$xstatus
+        exit "$status"
+    fi
 }
 
 run_desktop() {

@@ -174,10 +174,16 @@ fn gesture_steps_schema() -> Value {
     ]}})
 }
 
-fn gesture_schema(definitions: Value) -> Value {
+fn gesture_schema() -> Value {
+    // Like desktop_run's gesture step, this tool validates the sequence in
+    // parse_gesture_steps. Keep the nested operation schemas in desktop_run.
+    let steps = json!({
+        "type":"array", "maxItems":128, "items":{"type":"object"},
+        "description":"Gesture ops: down(at|target,button?), move(at|target|dx+dy,durationMs?), keyDown/keyUp(key), buttonDown/buttonUp(button), scroll(at|target,dx/dy|pages), wait(ms), screenshot(as?), up. Buttons: left, right, middle.",
+    });
     let mut start = select_window(json!({
         "action":{"const":"start"},
-        "steps":ref_("gestureSteps"),
+        "steps":steps,
         "screenshot":{"type":"boolean"},
         "idleMs":range(1,60000,10000),
         "takeover":{"const":true},
@@ -190,12 +196,12 @@ fn gesture_schema(definitions: Value) -> Value {
     ]});
     start["allOf"] = json!([needs_steps]);
     let mut advance = object(json!({"action":{"const":"advance"},
-        "gesture":{"type":"string"}, "steps":ref_("gestureSteps"), "screenshot":{"type":"boolean"}}));
+        "gesture":{"type":"string"}, "steps":steps, "screenshot":{"type":"boolean"}}));
     advance["required"] = json!(["action","gesture"]);
     advance["allOf"] = json!([needs_steps]);
     let mut finish = object(json!({"action":{"const":"finish"},"gesture":{"type":"string"}}));
     finish["required"] = json!(["action","gesture"]);
-    json!({"type":"object","oneOf":[start,advance,finish],"$defs":definitions})
+    json!({"type":"object","oneOf":[start,advance,finish]})
 }
 
 fn control_schema() -> Value {
@@ -207,21 +213,35 @@ fn control_schema() -> Value {
     json!({"type":"object","oneOf":[acquire,status]})
 }
 
-fn run_schema() -> Value {
-    let mut target_properties = json!({
-        "ref": property("string", "Element reference eN."),
+fn gesture_defs() -> Value {
+    let mut target_object = object(json!({
+        "ref": property("string", "Element ref eN."),
         "role": property("string", "Normalized or native accessibility role."),
         "name": property("string", "Exact accessible name."),
-        "contains": property("string", "Case-insensitive part of the name."),
+        "contains": property("string", "Case-insensitive name substring."),
         "value": property("string", "Exact element value."),
-        "nth": {"type":"integer", "minimum":0, "description":"0-based choice in document order. Omit to require one match."},
-    });
-    let query = required_any(&["role", "name", "contains", "value", "nth"]);
+        "nth": {"type":"integer", "minimum":0, "description":"0-based document-order index; omit to require one match."},
+        "var": property("string", "Element bound by forEach."),
+    }));
+    target_object["oneOf"] = json!([
+        key("ref"), required_any(&["role", "name", "contains", "value", "nth"]), key("var")
+    ]);
+    json!({
+        "target": {"anyOf":[{"type":"string", "description":"Element ref eN."}, ref_("targetObject")]},
+        "targetObject":target_object, "point":frame_schema(false), "gestureSteps":gesture_steps_schema(),
+    })
+}
+
+fn run_schema() -> Value {
+    let mut defs = gesture_defs();
+    let mut target_properties = defs["targetObject"]["properties"].as_object().unwrap().clone();
+    target_properties.remove("value");
+    target_properties.remove("var");
     let flat = required_any(&FLAT_TARGET[1..]);
     let selector = json!({"oneOf":[key("target"), key("ref"), flat]});
     let any_target = required_any(&["target", "ref", "role", "name", "contains", "nth"]);
-    let point_or_target = json!({"oneOf":[{"required":["at"],"not":any_target}, {"allOf":[selector,{"not":key("at")}]}]});
-    let optional_target = json!({"anyOf":[selector, {"not":any_target}]});
+    let point_or_target = json!({"oneOf":[{"required":["at"],"not":any_target}, {"allOf":[ref_("selector"),{"not":key("at")}]}]});
+    let optional_target = json!({"anyOf":[ref_("selector"), {"not":any_target}]});
     let activate = json!({"required":["takeover"], "properties":{"takeover":{"const":true}}});
     let automatic = crate::policy::Policy::server().takeover != crate::policy::Takeover::Explicit;
     let pointer_or_keyboard = if automatic {
@@ -229,16 +249,11 @@ fn run_schema() -> Value {
     } else {
         json!({"anyOf":[
             {"required":["background"], "properties":{"background":{"const":true}}},
-            activate,
+            ref_("takeover"),
         ]})
     };
-    let activation = if automatic { json!({}) } else { activate.clone() };
-    let mut target = object(target_properties.clone());
-    target["properties"]["var"] = property("string", "Element bound by forEach.");
-    target["oneOf"] = json!([key("ref"), query, key("var")]);
-    let target_object = target;
-    let target =
-        json!({"anyOf":[{"type":"string", "description":"Element ref eN."}, target_object]});
+    let takeover = [ref_("takeover")];
+    let activation = if automatic { &[][..] } else { &takeover };
     let path = menu_path();
     let scalar = json!({"type":["string","number","boolean"]});
     let literal = json!({"type":["string","number","boolean","null"]});
@@ -269,16 +284,12 @@ fn run_schema() -> Value {
             "window":window_filter,
         },
         "oneOf":[
-            {"allOf":[selector, {"oneOf":[key("equals"),key("value"),key("pattern"),key("state")]}],"not":key("window")},
+            {"allOf":[ref_("selector"), {"oneOf":[key("equals"),key("value"),key("pattern"),key("state")]}],"not":key("window")},
             {"required":["window","state"],"properties":{"state":{"enum":["exists","gone"]}},"not":required_any(&["target","ref","role","name","contains","equals","value","pattern","nth"])},
         ],
     });
     // The original plan also accepts selector fields directly on a step or condition.
-    target_properties.as_object_mut().unwrap().remove("value");
-    condition["properties"]
-        .as_object_mut()
-        .unwrap()
-        .extend(target_properties.as_object().unwrap().clone());
+    condition["properties"].as_object_mut().unwrap().extend(target_properties.clone());
 
     let modifiers = json!({"type":"array","items":{"type":"string"},"description":"Held modifiers (cmd, ctrl, alt, shift; aliases accepted)."});
     let keys = json!({"type":"array","items":{"type":"string"},"description":"Keys held together. In a pointer step, hold them during the action."});
@@ -323,40 +334,43 @@ fn run_schema() -> Value {
         ]},
     });
     let properties = props.as_object_mut().unwrap();
-    properties.extend(target_properties.as_object().unwrap().clone());
+    properties.extend(target_properties);
     properties.extend(flow_props.as_object().unwrap().clone());
-    let at_point = json!({"properties":{"at":ref_("point")}});
     let menu_delivery = json!({"if":{"anyOf":[
         {"required":["background"],"properties":{"background":{"const":true}}},
-        {"required":["takeover"],"properties":{"takeover":{"const":true}}},
+        ref_("takeover"),
     ]},"then":key("menu")});
+    let select = ref_("selector");
+    let pointer = ref_("pointer");
+    let delivery = ref_("delivery");
+    let optional = ref_("optionalTarget");
     let mut steps = json!({
         "type":"object", "properties":props,
         "oneOf":[
-            step("press", "Default accessibility action. With menu, press a command in the menu the action opens.", &[], &[selector.clone(), menu_delivery.clone()]),
-            step("perform", "Named accessibility action; optionally select from the menu it opens.", &["action"], &[selector.clone(), menu_delivery]),
-            step("setValue", "Set the accessibility value of a field, slider or checkbox.", &["value"], &[selector.clone(), json!({"properties":{"value":scalar}})]),
-            step("insertText", "Insert without keyboard input, at end (default) or selection (replaces it).", &["text"], &[selector.clone(), json!({"properties":{"at":{"enum":["end","selection"]}}})]),
-            step("selectText", "By text (prefix/suffix disambiguate), character range, or all; place can collapse the selection to a caret.", &[], &[selector.clone(), json!({"oneOf":[
+            step("press", "Default accessibility action. With menu, choose a command from the opened menu.", &[], &[select.clone(), ref_("menuDelivery")]),
+            step("perform", "Named accessibility action; optionally choose from the opened menu.", &["action"], &[select.clone(), ref_("menuDelivery")]),
+            step("setValue", "Set a field, slider or checkbox by accessibility.", &["value"], &[select.clone(), json!({"properties":{"value":scalar}})]),
+            step("insertText", "Insert by accessibility at end (default) or replace selection.", &["text"], &[select.clone(), json!({"properties":{"at":{"enum":["end","selection"]}}})]),
+            step("selectText", "Select text (prefix/suffix disambiguate), a character range, or all. Use place for a caret.", &[], &[select.clone(), json!({"oneOf":[
                 {"required":["text"],"properties":{"text":{"minLength":1}},"not":required_any(&["start","end","all"])},
                 {"required":["start","end"],"not":required_any(&["text","prefix","suffix","all"])},
                 {"required":["all"],"not":required_any(&["text","prefix","suffix","start","end"])},
             ]})]),
-            step("focus", "Focus an element through accessibility.", &[], std::slice::from_ref(&selector)),
-            step("wait", "Pause for ms, or poll until the condition holds, with timeoutMs (defaults to settleMs).", &[], &[required_any(&["ms","until"])]),
-            step("click", "Click an element center or screenshot pixel. Hold requires count 1. With menu, choose from the opened menu (2 s to appear).", &[], &[point_or_target.clone(), at_point.clone(), pointer_or_keyboard.clone(), json!({"if":{"required":["holdMs"],"properties":{"holdMs":{"minimum":1}}},"then":{"properties":{"count":{"const":1}}}})]),
-            step("move", "Move or hover at an element center or screenshot pixel.", &[], &[point_or_target.clone(), at_point.clone(), pointer_or_keyboard.clone()]),
-            step("gesture", "Hold input across steps on one window; always release at the end. Screenshot steps return images.", &["steps"], &[activate.clone(), json!({"properties":{"steps":ref_("gestureSteps")}})]),
-            step("drag", "Drag from/to or along a path of at least two screenshot points or element targets.", &[], &[pointer_or_keyboard.clone(), json!({"oneOf":[{"required":["from","to"],"not":key("path")},{"required":["path"],"not":required_any(&["from","to"]),"properties":{"path":{"type":"array","minItems":2,"items":endpoint}}}]})]),
-            step("scroll", "Scroll at an element or screenshot pixel; at least one nonzero delta.", &[], &[point_or_target, at_point, pointer_or_keyboard.clone(), json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
-            step("key", "Press one chord or hold keys together and release them in reverse. A target is focused and verified before input.", &[], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
-            step("type", "Type Unicode text (newline and tab allowed). With a target, verify focus before typing.", &["text"], &[pointer_or_keyboard.clone(), optional_target.clone(), json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
-            step("paste", "Verify focus and send Paste. Keep the clipboard until read or the restore deadline. Do not resend on paste_uncertain. Concealed clipboards are refused. Markdown is rendered as HTML.", &["content","format"], &[pointer_or_keyboard, optional_target]),
-            step("activate", "Bring the window to the front and leave it there if the server permits takeover.", &[], &[activation]),
-            step("bringHere", "Move this window to the current virtual desktop without activating it; requires takeover: true.", &[], &[activate]),
+            step("focus", "Focus by accessibility.", &[], std::slice::from_ref(&select)),
+            step("wait", "Pause for ms or poll until a condition; timeoutMs defaults to settleMs.", &[], &[required_any(&["ms","until"])]),
+            step("click", "Click at a target or pixel. Holding needs count 1; menu selects from the opened menu (2 s).", &[], &[pointer.clone(), json!({"if":{"required":["holdMs"],"properties":{"holdMs":{"minimum":1}}},"then":{"properties":{"count":{"const":1}}}})]),
+            step("move", "Hover over a target or pixel.", &[], std::slice::from_ref(&pointer)),
+            step("gesture", "Hold input within the steps, releasing at the end. Screenshot steps return images.", &["steps"], &[ref_("takeover"), json!({"properties":{"steps":ref_("gestureSteps")}})]),
+            step("drag", "Drag from/to or along a path of pixels or targets.", &[], &[delivery.clone(), json!({"oneOf":[{"required":["from","to"],"not":key("path")},{"required":["path"],"not":required_any(&["from","to"]),"properties":{"path":{"type":"array","minItems":2,"items":endpoint}}}]})]),
+            step("scroll", "Scroll at a target or pixel with a nonzero delta.", &[], &[pointer, json!({"anyOf":[{"required":["dx"],"properties":{"dx":{"not":{"const":0}}}},{"required":["dy"],"properties":{"dy":{"not":{"const":0}}}}]})]),
+            step("key", "Send a chord or hold keys and release in reverse. Verify focus if targeted.", &[], &[delivery.clone(), optional.clone(), json!({"oneOf":[key("key"),key("keys")],"properties":{"keys":{"minItems":1,"uniqueItems":true}}})]),
+            step("type", "Type Unicode, newline or tab. Verify focus if targeted.", &["text"], &[delivery.clone(), optional.clone(), json!({"properties":{"text":{"minLength":1,"maxLength":MAX_TYPE_CHARS}}})]),
+            step("paste", "Verify focus, then paste. Do not retry paste_uncertain. Concealed clipboards are refused. Markdown becomes HTML.", &["content","format"], &[delivery, optional]),
+            step("activate", "Bring the window to the front and leave it there.", &[], activation),
+            step("bringHere", "Move to the current virtual desktop without activating.", &[], &takeover),
             step("menu", "Run a menu-bar command by path without opening the menus.", &["path"], &[json!({"properties":{"path":path}})]),
             step("window", "Wait for one matching window. titlePattern is an unanchored regex, mutually exclusive with title.", &[], &[required_any(&["title","titlePattern","app"]), json!({"not":{"required":["title","titlePattern"]}})]),
-            step("read", "Read an element's value into reads; as also binds a variable. Secure fields are refused.", &[], std::slice::from_ref(&selector)),
+            step("read", "Record a value in reads; as also binds a variable. Secure fields are refused.", &[], std::slice::from_ref(&select)),
         ],
     });
     steps["oneOf"].as_array_mut().unwrap().extend([
@@ -369,7 +383,7 @@ fn run_schema() -> Value {
             step("forEach", "Run over a list or one snapshot of matching elements. Use target: {var: name} for an element.", &["in","as","steps"], &[binding.clone(), json!({"properties":{"steps":ref_("steps")}})]),
             step("set", "Bind a literal or the first regex capture from an element value. Without pattern, bind the entire element value.", &["as"], &[binding, json!({"oneOf":[
                 {"required":["value"],"not":required_any(&["target","ref","role","name","contains","nth","pattern"])},
-                {"allOf":[selector,{"not":key("value")}]},
+                {"allOf":[select,{"not":key("value")}]},
             ]})]),
     ]);
     let ops = steps["oneOf"]
@@ -381,7 +395,7 @@ fn run_schema() -> Value {
     steps["properties"]["op"]["enum"] = Value::Array(ops);
     let mut schema = select_window(
         json!({
-            "items":{"type":"array","items":{
+            "items":{"type":"array","description":"Each item can have steps and one expect object, not an array of expectations. Use separate items for multiple checks.","items":{
                 "type":"object", "properties":{
                     "id":{"type":["string","number"],"description":"Item name in failures; defaults to its 0-based index."},
                     "steps":ref_("steps"),
@@ -421,11 +435,20 @@ fn run_schema() -> Value {
             }}}}}}}}
     ]);
     schema["properties"]["display"]["description"] = json!("Display id, active, or all (the virtual desktop).");
-    schema["$defs"] = json!({
-        "target":target,"targetObject":target_object,"point":frame_schema(false),"condition":condition,
-        "steps":{"type":"array","items":ref_("step")},
-        "step":steps,"gestureSteps":gesture_steps_schema(),
-    });
+    defs.as_object_mut().unwrap().extend([
+        ("condition".into(), condition),
+        ("steps".into(), json!({"type":"array","items":ref_("step")})),
+        ("step".into(), steps),
+        ("selector".into(), selector),
+        ("optionalTarget".into(), optional_target),
+        ("takeover".into(), activate),
+        ("delivery".into(), pointer_or_keyboard),
+        ("menuDelivery".into(), menu_delivery),
+        ("pointer".into(), json!({"allOf":[
+            point_or_target, {"properties":{"at":ref_("point")}}, ref_("delivery"),
+        ]})),
+    ]);
+    schema["$defs"] = defs;
     schema
 }
 
@@ -537,8 +560,8 @@ pub fn definitions() -> Value {
         tool("desktop_find", "Find elements", "Find controls within a window or app. Use focused: true without a window for system focus, or display with at for hit testing; both return the associated window and element.", find, true, false, true),
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
         tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
-        tool("desktop_run", "Run a plan", "Batch actions and checks. To repeat a saved plan pass only plan and vars; saveAs keeps this one for next time. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, both, or a server-owner delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
-        tool("desktop_gesture", "Hold input across calls", "Start a takeover on one window, advance it, or finish it. Capture an image with screenshot:true while input remains held. Idle, 120 s total, or intervention releases input. Always finish in cleanup.", gesture_schema(run_schema()["$defs"].clone()), false, true, false),
+        tool("desktop_run", "Run a plan", "Batch actions in items[].steps and verify items[].expect within settleMs. Prefer accessibility. Pointer and keyboard input needs background, takeover, both, or a server delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixels until a window step picks a window. Never replay uncertain input. saveAs saves a passing plan; replay with plan and vars.", run_schema(), false, true, false),
+        tool("desktop_gesture", "Hold input across calls", "Start takeover on one window, advance it, or finish it. screenshot:true captures while input is held. Idle, 120 s total, or intervention releases input. Always finish in cleanup. See desktop_run's gesture operation for step arguments.", gesture_schema(), false, true, false),
         tool("desktop_control", "Reserve desktop input", "Acquire, release or inspect the input lock. Desktop runs on this connection reuse it. The visible banner and lock expire automatically. Double Escape cancels control on macOS and X11; any user input cancels it on Wayland.", control_schema(), false, true, false),
         tool("desktop_screenshot", "Capture a window or display", "Returns a PNG and a frame id for coordinate input. Use display: all for the virtual desktop. Region takes pixels of an earlier frame without replacing the default frame. saveTo writes a new PNG; image: false returns metadata only.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896),"saveTo":property("string","Absolute path to a new .png file."),"image":{"type":"boolean","default":true}}),true), false, false, false),
         tool("desktop_record", "Record frames or system audio", "Sample a window or display on an interval. Returns frame ids and either a contact sheet of changed frames or individual saved PNGs. Audio records system playback only to a new WAV and requires operator opt-in.", record, false, false, false),
@@ -549,4 +572,111 @@ pub fn definitions() -> Value {
     ];
     definitions.extend(crate::browser::tools::definitions());
     json!(definitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::plan::parse_run_args_for, policy::Takeover};
+    use std::collections::BTreeSet;
+
+    fn check_fields(properties: &Value, fields: impl IntoIterator<Item = impl AsRef<str>>) {
+        for field in fields {
+            let field = field.as_ref();
+            assert!(properties.get(field).is_some(), "missing property {field:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_run_schema_names_parser_operations_and_fields() {
+        let schema = run_schema();
+        let defs = &schema["$defs"];
+        let props = &defs["step"]["properties"];
+        let condition = json!({"target":{"role":"checkbox","name":"Box","contains":"ox","value":"0","nth":0},"state":"checked"});
+        let point = json!({"x":1,"y":2,"frame":"f1"});
+        let gesture = json!([
+            {"op":"down","at":point,"button":"left"},
+            {"op":"move","dx":10,"dy":2,"durationMs":5},
+            {"op":"scroll","target":"e1","dx":1,"dy":2},
+            {"op":"scroll","at":point,"pages":1},
+            {"op":"keyDown","key":"shift"}, {"op":"keyUp","key":"shift"},
+            {"op":"buttonDown","button":"middle"}, {"op":"buttonUp","button":"middle"},
+            {"op":"wait","ms":1}, {"op":"screenshot","as":"frame"}, {"op":"up"}
+        ]);
+        let steps = json!([
+            {"op":"press","name":"Box","role":"checkbox","contains":"ox","nth":0,"menu":["One"],"background":true,"optional":true},
+            {"op":"perform","ref":"e1","action":"increment","menu":["One"],"takeover":true},
+            {"op":"focus","target":{"ref":"e1"}},
+            {"op":"setValue","target":"e1","value":"note"},
+            {"op":"insertText","target":"e1","text":"note","at":"selection"},
+            {"op":"selectText","target":"e1","text":"note","prefix":"a","suffix":"b","place":"after"},
+            {"op":"selectText","target":"e1","start":0,"end":1},
+            {"op":"selectText","target":"e1","all":true},
+            {"op":"wait","ms":1,"until":condition,"timeoutMs":2},
+            {"op":"click","at":point,"button":"right","count":1,"modifiers":["ctrl"],"keys":["a"],"holdMs":10,"menu":["One"],"background":true},
+            {"op":"move","target":"e1","takeover":true},
+            {"op":"gesture","takeover":true,"steps":gesture},
+            {"op":"drag","from":point,"to":{"ref":"e1"},"button":"middle","modifiers":["shift"],"keys":["a"],"durationMs":10,"takeover":true},
+            {"op":"drag","path":[point,{"ref":"e1"}],"background":true},
+            {"op":"scroll","at":point,"dx":1,"dy":2,"modifiers":["ctrl"],"takeover":true},
+            {"op":"key","target":"e1","key":"return","holdMs":5,"takeover":true},
+            {"op":"key","keys":["a","b"],"background":true},
+            {"op":"type","target":"e1","text":"note","takeover":true},
+            {"op":"paste","target":"e1","content":"note","format":"text","takeover":true},
+            {"op":"activate","takeover":true}, {"op":"bringHere","takeover":true},
+            {"op":"menu","path":["One","Two"]},
+            {"op":"window","app":"Editor","titlePattern":"Document","timeoutMs":1},
+            {"op":"window","title":"Document"},
+            {"op":"read","target":"e1","as":"before"},
+            {"op":"if","when":{"ref":"e1","equals":"on"},"then":[{"op":"wait","ms":1}],"else":[],"timeoutMs":3},
+            {"op":"repeat","times":2,"steps":[{"op":"wait","ms":1}]},
+            {"op":"repeat","until":{"ref":"e1","value":true},"maxTimes":3,"steps":[{"op":"wait","ms":1}]},
+            {"op":"repeat","whilst":{"ref":"e1","pattern":"on"},"steps":[{"op":"wait","ms":1}]},
+            {"op":"forEach","in":{"find":{"role":"checkbox","name":"Box","contains":"ox","value":"0"},"limit":2},"as":"box","steps":[{"op":"press","target":{"var":"box"}}]},
+            {"op":"set","as":"part","target":"e1","pattern":"(a)"}
+        ]);
+        let item = json!({
+            "id":"document","steps":steps, "expect":{"window":{"app":"Editor","title":"Document"},"state":"exists"}
+        });
+        let args = json!({
+            "window":"w1","items":[item],"vars":{"note":"text"},"settleMs":2,"showCursor":true,
+            "waitForIdleMs":1,"idleTimeoutMs":10,"observe":"diff","stopOnMismatch":true,"unordered":false
+        });
+        parse_run_args_for(&args, Takeover::Explicit).unwrap();
+
+        // Compare to the parser's own exhaustive operation list, not just to
+        // the operations present in the examples.
+        let error = parse_run_args_for(
+            &json!({"app":"Editor","items":[{"steps":[{"op":"missing"}]}]}),
+            Takeover::Explicit,
+        ).expect_err("unknown operation must be rejected");
+        let accepted: BTreeSet<_> = error.rsplit_once("(expected ").unwrap().1
+            .trim_end_matches(')').split(", ").collect();
+        let advertised: BTreeSet<_> = props["op"]["enum"].as_array().unwrap().iter()
+            .map(|op| op.as_str().unwrap()).collect();
+        assert_eq!(advertised, accepted);
+        assert_eq!(steps.as_array().unwrap().iter().map(|step| step["op"].as_str().unwrap()).collect::<BTreeSet<_>>(), accepted);
+        for step in steps.as_array().unwrap() {
+            let op = &step["op"];
+            let branch = defs["step"]["oneOf"].as_array().unwrap().iter()
+                .find(|branch| branch["properties"]["op"]["const"] == *op).unwrap();
+            for field in step.as_object().unwrap().keys() {
+                check_fields(props, [field]);
+                assert!(branch["propertyNames"]["enum"].as_array().unwrap().contains(&json!(field)), "{op} omits {field}");
+            }
+        }
+        for step in gesture.as_array().unwrap() {
+            let branch = defs["gestureSteps"]["items"]["oneOf"].as_array().unwrap().iter()
+                .find(|branch| branch["properties"]["op"]["const"] == step["op"]).unwrap();
+            check_fields(&branch["properties"], step.as_object().unwrap().keys());
+        }
+        check_fields(&schema["properties"], args.as_object().unwrap().keys());
+        check_fields(&schema["properties"], ["app", "display", "plan", "saveAs"]);
+        check_fields(&schema["properties"]["items"]["items"]["properties"], item.as_object().unwrap().keys());
+        check_fields(&defs["condition"]["properties"], ["target", "ref", "role", "name", "contains", "nth", "state", "window", "equals", "value", "pattern"]);
+        check_fields(&defs["condition"]["properties"]["window"]["properties"], ["app", "title", "titlePattern"]);
+        check_fields(&defs["targetObject"]["properties"], ["ref", "var", "role", "name", "contains", "value", "nth"]);
+        check_fields(&defs["point"]["properties"], point.as_object().unwrap().keys());
+        check_fields(&props["in"]["oneOf"][1]["properties"]["find"]["properties"], ["role", "name", "contains", "value"]);
+    }
 }

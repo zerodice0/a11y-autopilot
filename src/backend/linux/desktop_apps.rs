@@ -12,11 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
+use zbus::address::transport::{Transport, UnixSocket};
 use zbus::blocking::connection::Builder;
-use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::{OwnedObjectPath, Value};
 
-use super::{process_names, wake::JavaLaunch};
+use super::{noctalia::Noctalia, process_names, wake::JavaLaunch};
 use crate::backend::x11_logic::{session_kind, SessionKind};
 use crate::backend::{
     AppInfo, BackendError, BackendResult, ErrorKind, InstalledApp, OpenRequest, Opened,
@@ -1282,6 +1283,9 @@ fn inhibit_idle() -> Option<IdleGuard> {
 }
 
 pub fn screen_locked() -> Option<bool> {
+    if let Some(status) = Noctalia::detect().and_then(|shell| shell.status()) {
+        return Some(status.locked);
+    }
     let timeout = Duration::from_millis(150);
     if let Ok(conn) = session_connection(timeout) {
         for path in SCREENSAVER_PATHS {
@@ -1294,37 +1298,60 @@ pub fn screen_locked() -> Option<bool> {
             }
         }
     }
-    let id = env::var("XDG_SESSION_ID").ok()?;
-    let conn = Builder::system()
-        .ok()?
-        .method_timeout(timeout)
-        .build()
-        .ok()?;
-    let path: OwnedObjectPath = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            Some("org.freedesktop.login1.Manager"),
-            "GetSession",
-            &(id,),
+    logind_locked()
+}
+
+pub(super) fn logind_locked() -> Option<bool> {
+    const LOGIN: &str = "org.freedesktop.login1";
+    let uid = unsafe { libc::geteuid() };
+    let login_bus = zbus::Address::session().is_ok_and(|address| {
+        matches!(
+            address.transport(),
+            Transport::Unix(unix) if matches!(
+                unix.path(), UnixSocket::File(path)
+                    if path == Path::new(&format!("/run/user/{uid}/bus"))
+            )
         )
-        .ok()?
-        .body()
-        .deserialize()
-        .ok()?;
-    let value: OwnedValue = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            path.as_str(),
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.login1.Session", "LockedHint"),
-        )
-        .ok()?
-        .body()
-        .deserialize()
-        .ok()?;
-    value.downcast_ref().ok()
+    });
+    let session = env::var("XDG_SESSION_ID").ok().filter(|id| !id.is_empty());
+    if session.is_none() && !login_bus {
+        return None;
+    }
+    let conn = Builder::system().ok()?.method_timeout(Duration::from_millis(150)).build().ok()?;
+    let manager = Proxy::new(
+        &conn,
+        LOGIN,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    ).ok()?;
+    let read_graphical_session = |path: OwnedObjectPath| {
+        let session = Proxy::new(&conn, LOGIN, path, "org.freedesktop.login1.Session").ok()?;
+        let kind: String = session.get_property("Type").ok()?;
+        if !matches!(kind.as_str(), "wayland" | "x11") {
+            return None;
+        }
+        let (seat, _): (String, OwnedObjectPath) = session.get_property("Seat").ok()?;
+        if seat.is_empty() {
+            return None;
+        }
+        session.get_property::<bool>("LockedHint").ok()
+    };
+    if let Some(locked) = session.and_then(|id| {
+        read_graphical_session(manager.call("GetSession", &(id,)).ok()?)
+    }) {
+        return Some(locked);
+    }
+    // An isolated desktop must not report the host user's primary session.
+    if !login_bus {
+        return None;
+    }
+    let user_path: OwnedObjectPath = manager.call("GetUser", &(uid,)).ok()?;
+    let user = Proxy::new(&conn, LOGIN, user_path, "org.freedesktop.login1.User").ok()?;
+    let (id, path): (String, OwnedObjectPath) = user.get_property("Display").ok()?;
+    if id.is_empty() {
+        return None;
+    }
+    read_graphical_session(path)
 }
 
 #[cfg(test)]

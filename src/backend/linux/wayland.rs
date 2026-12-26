@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use super::atspi::{self, AtspiRef, Bus};
 use super::native::{self, NativeWindow};
+use super::noctalia::{self, Noctalia};
 use super::x11::XWaylandText;
 use super::{portal, SCREENSHOT_WAIT};
 use crate::backend::takeover::{GestureKey, KeyTransaction, TextTransaction};
@@ -602,6 +603,8 @@ pub fn begin(
     held: bool,
 ) -> Result<Box<dyn InputSession>, TakeoverError> {
     let desktop = Desktop::connect();
+    let noctalia = Noctalia::detect();
+    let shell = checked_shell(noctalia.as_ref(), &desktop)?;
     if matches!((&desktop, &target), (Desktop::Generic, SessionTarget::Window(_))) {
         return Err(TakeoverError::unavailable("this compositor does not expose verified window geometry and activation; use a display plan"));
     }
@@ -612,6 +615,9 @@ pub fn begin(
                 return Err(TakeoverError::new(Kind::Obstructed, reason));
             }
             let snapshot = desktop.snapshot().map_err(activation)?;
+            if let Some(active) = snapshot.active_window() {
+                shell_surface(active, shell)?;
+            }
             let matched = snapshot.pick(window).map_err(|e| activation(e.message))?;
             window_safety(matched)?;
             let id = matched.id.clone();
@@ -726,6 +732,8 @@ pub fn begin(
     let ime_may_grab = matches!(desktop, Desktop::Umbriel);
     let session = Takeover {
         desktop,
+        noctalia,
+        panel_recipient: true,
         bus,
         target,
         input,
@@ -754,6 +762,7 @@ pub fn begin(
         if matches!(session.desktop, Desktop::Umbriel)
             || session.previous_active.as_deref() != Some(target.id.as_str())
         {
+            checked_shell(session.noctalia.as_ref(), &session.desktop)?;
             let restored = session
                 .desktop
                 .activate(&target.id, session.previous_active.as_deref())
@@ -794,6 +803,8 @@ struct Target {
 
 struct Takeover {
     desktop: Desktop,
+    noctalia: Option<Noctalia>,
+    panel_recipient: bool,
     bus: Arc<Bus>,
     input: Input,
     generic_displays: Option<Vec<DisplayInfo>>,
@@ -822,6 +833,37 @@ struct Takeover {
 fn same_point(a: (f64, f64), b: (f64, f64)) -> bool {
     // KWin exposes an integer cursor position, even on a fractional-scale output.
     (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+}
+
+fn check_shell(state: Option<noctalia::Status>, panel_recipient: bool) -> Outcome {
+    match noctalia::refusal(state, panel_recipient) {
+        Some(reason) => Err(TakeoverError::new(Kind::Obstructed, reason)),
+        None => Ok(()),
+    }
+}
+
+fn checked_shell(
+    shell: Option<&Noctalia>,
+    desktop: &Desktop,
+) -> Result<Option<noctalia::Status>, TakeoverError> {
+    let Some(shell) = shell else { return Ok(None) };
+    let state = shell.input_status();
+    // Without layer metadata an unreadable panel cannot be ruled out.
+    check_shell(state, !matches!(desktop, Desktop::Umbriel))?;
+    Ok(state)
+}
+
+fn is_shell_panel(window: &Window) -> bool {
+    !window.toplevel && matches!(
+        window.caption.as_str(),
+        "noctalia-panel" | "noctalia-attached-panel" | "noctalia-panel-click-shield"
+    )
+}
+
+fn shell_surface(window: &Window, state: Option<noctalia::Status>) -> Result<bool, TakeoverError> {
+    let panel = is_shell_panel(window);
+    check_shell(state, panel)?;
+    Ok(panel)
 }
 
 fn window_safety(window: &Window) -> Outcome {
@@ -855,6 +897,13 @@ fn observe_presentation(presented: &mut Option<Rect>, bounds: Option<Rect>) {
 
 impl Takeover {
     fn quiet_input(&mut self, send: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
+        if let Some(shell) = &self.noctalia {
+            check_shell(shell.input_status(), self.panel_recipient)?;
+        }
+        self.quiet_activity(send)
+    }
+
+    fn quiet_activity(&mut self, send: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
         let (clear, quiet) = self.activity.quiet();
         if !clear {
             return Err(TakeoverError::new(
@@ -954,6 +1003,8 @@ impl Takeover {
         commit_text: bool,
         snapshot: Option<Snapshot>,
     ) -> Outcome {
+        self.panel_recipient = true;
+        let shell = checked_shell(self.noctalia.as_ref(), &self.desktop)?;
         if self.banner.as_mut().is_some_and(|banner| !banner.is_running()) {
             return Err(TakeoverError::new(
                 Kind::Banner,
@@ -1011,6 +1062,10 @@ impl Takeover {
             })?,
         };
         let active = snapshot.active_window();
+        let mut panel_recipient = false;
+        if let Some(active) = active.filter(|_| keyboard) {
+            panel_recipient |= shell_surface(active, shell)?;
+        }
         if let Some(target) = &self.target {
             if active.is_none_or(|active| {
                 active.id != target.id || !active.on_desktop || active.minimized
@@ -1057,6 +1112,7 @@ impl Takeover {
                     for other in candidates {
                         // Surface input regions are not exposed. A transparent
                         // hole can still pass through to a protected surface.
+                        panel_recipient |= shell_surface(other, shell)?;
                         window_safety(other)?;
                         let covers = if matches!(self.desktop, Desktop::Sway(_)) {
                             other.id != target.id && other.stack >= target.stack
@@ -1077,10 +1133,12 @@ impl Takeover {
                     // Screen input has no known raise order. Check every
                     // candidate that could receive the event.
                     for window in candidates {
+                        panel_recipient |= shell_surface(window, shell)?;
                         window_safety(window)?;
                     }
                 }
             } else if let Some(window) = candidates.max_by_key(|window| window.stack) {
+                panel_recipient |= shell_surface(window, shell)?;
                 window_safety(window)?;
                 if self.target.is_some() && active.is_some_and(|active| active.pid != window.pid) {
                     return Err(TakeoverError::new(
@@ -1119,6 +1177,9 @@ impl Takeover {
                 ));
             }
             let current = self.desktop.snapshot().map_err(TakeoverError::failed)?;
+            if let Some(active) = current.active_window() {
+                panel_recipient |= shell_surface(active, shell)?;
+            }
             if current.active.as_deref() != Some(active.id.as_str()) {
                 return Err(TakeoverError::new(Kind::FocusLost, "the focused window changed while checking for a password field; no key was sent"));
             }
@@ -1126,6 +1187,7 @@ impl Takeover {
                 sway.check_keyboard_focus(&active.id)?;
             }
         }
+        self.panel_recipient = panel_recipient || !matches!(self.desktop, Desktop::Umbriel);
         Ok(())
     }
 
@@ -1331,7 +1393,7 @@ impl Takeover {
         let (_, event) = self.gesture[index];
         // A cancellation or an external click may prevent a normal send. Only
         // the release travels on the unguarded route; nothing else may follow it.
-        let sent = self.quiet_input(|session| session.send(event, false));
+        let sent = self.quiet_activity(|session| session.send(event, false));
         if sent.is_err() {
             self.send_raw(event, false)?;
         }
@@ -1350,12 +1412,41 @@ impl Takeover {
         if !armed {
             return outcome;
         }
-        let release = self.quiet_input(|session| session.send(event, false));
+        // A release unwinds an input already sent; shell IPC cannot veto it.
+        let release = self.quiet_activity(|session| session.send(event, false));
         if release.is_err() && self.send_raw(event, false).is_err() {
             // Closing the portal session drops all emulated devices and keys.
             self.input.close();
         }
         outcome.and(release)
+    }
+
+    fn pause_held(
+        &self,
+        duration: Duration,
+        point: Option<(f64, f64)>,
+        stop: &mut StopCheck<'_>,
+    ) -> Outcome {
+        if self.noctalia.is_none() || duration <= POLL {
+            return pause(duration, stop);
+        }
+        let deadline = Instant::now() + duration;
+        loop {
+            stopped(stop)?;
+            if checked_shell(self.noctalia.as_ref(), &self.desktop)?.is_none() {
+                let snapshot = self.desktop.snapshot().map_err(TakeoverError::failed)?;
+                let panel = match point {
+                    Some((x, y)) => snapshot.at(x, y).any(is_shell_panel),
+                    None => snapshot.active_window().is_some_and(is_shell_panel),
+                };
+                check_shell(None, panel)?;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(POLL.min(left));
+        }
     }
 
     fn with_keys(&mut self, keys: &[i32], action: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
@@ -1525,8 +1616,8 @@ impl InputSession for Takeover {
                     session.ready_to_press((x, y), !keys.is_empty(), None)?;
                     stopped(stop)?;
                 }
-                session.held(Hold::Button(button_code(opts.button)), |_| {
-                    pause(opts.hold.max(POLL), stop)
+                session.held(Hold::Button(button_code(opts.button)), |session| {
+                    session.pause_held(opts.hold.max(POLL), point, stop)
                 })?;
             }
             Ok(())
@@ -1615,7 +1706,7 @@ impl InputSession for Takeover {
         stopped(stop)?;
         self.ready(None, true)?;
         self.with_keys(&keys, |session| {
-            session.held(Hold::Key(key), |_| pause(hold.max(POLL), stop))
+            session.held(Hold::Key(key), |session| session.pause_held(hold.max(POLL), None, stop))
         })
     }
 
@@ -1628,7 +1719,7 @@ impl InputSession for Takeover {
         }
         stopped(stop)?;
         self.ready(None, true)?;
-        self.with_keys(&keys, |_| pause(hold.max(POLL), stop))
+        self.with_keys(&keys, |session| session.pause_held(hold.max(POLL), None, stop))
     }
 
     fn gesture_check(&mut self) -> Outcome {
@@ -1674,7 +1765,7 @@ impl InputSession for Takeover {
     fn gesture_release(&mut self) -> Outcome {
         let mut failure = None;
         for (_, event) in std::mem::take(&mut self.gesture).into_iter().rev() {
-            if self.quiet_input(|session| session.send(event, false)).is_err() {
+            if self.quiet_activity(|session| session.send(event, false)).is_err() {
                 if let Err(err) = self.send_raw(event, false) {
                     failure.get_or_insert(err);
                 }
@@ -1960,7 +2051,12 @@ impl InputSession for Takeover {
             }
         }
         let keep_session;
-        if self.banner.as_mut().is_some_and(|banner| !banner.is_running()) {
+        let shell_block = self.noctalia.as_ref()
+            .and_then(|shell| check_shell(shell.input_status(), true).err());
+        if let Some(error) = shell_block {
+            keep_session = false;
+            warnings.push(format!("did not restore the pointer or previous window: {error}"));
+        } else if self.banner.as_mut().is_some_and(|banner| !banner.is_running()) {
             keep_session = false;
             warnings
                 .push("the Wayland takeover banner closed before input could be restored".into());

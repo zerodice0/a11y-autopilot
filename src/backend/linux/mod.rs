@@ -12,6 +12,7 @@ pub use clipboard::run_clipboard_provider;
 mod desktop_apps;
 mod exported_menu;
 mod native;
+mod noctalia;
 mod password;
 pub mod permission_store;
 pub mod portal;

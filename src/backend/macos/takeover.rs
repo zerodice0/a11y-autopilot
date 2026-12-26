@@ -935,10 +935,13 @@ mod tests {
     #[test]
     fn a_window_that_does_not_become_key_is_reported_as_it_was_last_seen() {
         let raised = Cell::new(0);
-        let reading =
-            wait_for_key_window(SHORT, RAISE_EVERY, scripted(vec![KeyWindow::Other]), || {
-                raised.set(raised.get() + 1)
-            });
+        // No interval: one late wakeup must not use up the limit before a raise.
+        let reading = wait_for_key_window(
+            SHORT,
+            Duration::ZERO,
+            scripted(vec![KeyWindow::Other]),
+            || raised.set(raised.get() + 1),
+        );
         assert_eq!(reading, KeyWindow::Other);
         assert!(raised.get() >= 1, "the window was not raised");
     }

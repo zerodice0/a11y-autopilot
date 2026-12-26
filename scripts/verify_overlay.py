@@ -435,28 +435,17 @@ def main():
             mac_display_only(binary)
         else:
             exercise(binary, args.no_input, args.edits_only, args.capture_repeats)
-    elif os.environ.get("A11Y_OVERLAY_PROBE_CHILD") == "1":
-        if args.umbriel:
-            exercise_(args, binary)
-        else:
+    elif args.umbriel:
+        if os.environ.get("A11Y_OVERLAY_PROBE_CHILD") != "1":
+            sys.exit(wayland.launch_umbriel_probe(__file__, "A11Y_OVERLAY_PROBE_CHILD"))
+        with wayland.umbriel_session(args.umbriel.resolve(strict=True), wayland.UMBRIEL_CONFIG):
             exercise(binary, args.no_input, args.edits_only, args.capture_repeats)
+    elif os.environ.get("A11Y_OVERLAY_PROBE_CHILD") == "1":
+        exercise(binary, args.no_input, args.edits_only, args.capture_repeats)
     else:
         env = dict(os.environ, A11Y_OVERLAY_PROBE_CHILD="1", A11Y_ISOLATED_PORTALS="1")
         launcher = str(HERE / ("isolated_x11.sh" if args.x11 else "isolated_session.sh"))
-        command = [sys.executable, __file__, *sys.argv[1:]]
-        if args.umbriel:
-            env["ATSPI_DBUS_IMPLEMENTATION"] = "dbus-daemon"
-            env["GTK_A11Y"] = "atspi"
-            for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "UMBRIEL_SOCKET", "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE"):
-                env.pop(key, None)
-            os.execvpe("dbus-run-session", ["dbus-run-session", "--", *command], env)
-        os.execve(launcher, [launcher, *command], env)
-
-
-def exercise_(args, binary):
-    # Reuse the existing isolated compositor launcher and fixture window rules.
-    wayland.exercise = lambda path: exercise(path, args.no_input, args.edits_only, args.capture_repeats)
-    wayland.exercise_umbriel(args.umbriel.resolve(strict=True), binary)
+        os.execve(launcher, [launcher, sys.executable, __file__, *sys.argv[1:]], env)
 
 
 if __name__ == "__main__":

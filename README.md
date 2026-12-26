@@ -1372,19 +1372,22 @@ scripts/isolated_session.sh /usr/bin/python3 scripts/benchmark_linux.py --baseli
 /usr/bin/python3 scripts/verify_background_linux.py --session x11                                              # Linux background(wayland, xwayland도 가능)
 /usr/bin/python3 scripts/verify_background_linux.py --session x11 --native                                     # X11의 별도 포인터와 키보드로 보내는 background
 /usr/bin/python3 scripts/verify_private_session.py --bin target/release/a11y-autopilot                         # 비공개 데스크톱
-scripts/isolated_session.sh /usr/bin/python3 scripts/verify_record.py                                          # 프레임 녹화와 오디오 녹음
+scripts/isolated_session.sh /usr/bin/python3 scripts/verify_record.py                                          # 프레임 녹화와 오디오 녹음(KWin)
+/usr/bin/python3 scripts/verify_record.py --umbriel /절대/경로/umbriel                                        # 프레임 녹화와 오디오 녹음(Umbriel)
 /usr/bin/python3 scripts/verify_overlay.py --bin target/debug/a11y-autopilot                                   # 주석과 커서 표시
+/usr/bin/python3 scripts/verify_overlay.py --umbriel /절대/경로/umbriel                                       # 주석과 커서 표시(Umbriel)
 A11Y_ISOLATED_PORTALS=1 scripts/isolated_session.sh python3 scripts/verify_java.py --jdk <JDK 경로>             # Java 접근성(임시 HOME에서 실행)
 ```
 
 - 실제 검증은 모두 서버를 stdio로 실행하는 MCP 클라이언트(`scripts/mcp_client.py`)를 통해 진행합니다. 시험 앱은 검증이 끝나면 종료합니다.
 - `verify_tracking.py`는 GTK 3 시험 앱을 무작위로 바꾸면서(추가, 삭제, 이동, 이름 변경 등) `diff`가 실제 창과 같은지, 이름으로 찾은 결과(`not_found`, `ambiguous` 포함)가 맞는지 확인합니다. `--seed`로 재현하고, `--no-listbox`로 캐시를 한 번에 읽는 경로를 시험합니다.
 - `verify_wayland_input.py`는 격리 세션을 스스로 만들어 GTK 3 시험 앱을 점유로 조작합니다. 요소와 스크린샷 좌표 클릭, 단추 종류, 드래그, 스크롤, 단축키와 누르고 있기, 유니코드 입력, 비밀번호 필드 거절, 다른 창이 앞으로 왔을 때의 중단, 앞에 있던 창의 복원을 확인합니다. Alacritty가 설치되어 있으면 접근성 요소가 없는 창을 스크린샷 좌표로 클릭하고 글자를 입력하는 것도 확인합니다. 사용자의 데스크톱, 클립보드, 포털 권한은 건드리지 않습니다.
+- 격리한 Umbriel 1.1.0에서 점유 입력, 창과 화면 캡처, 녹화·녹음, 주석을 검증했습니다. Noctalia 5.8.0의 패널과 배경이 표시된 상태에서도 패널이 덮지 않은 창에 점유 입력을 보낼 수 있음을 확인했습니다.
 - `verify_wayland_input.py --display-compositor gnome|sway`는 격리한 GNOME이나 sway에서 화면 캡처와 좌표 입력, 포털 승인, 배너와 금지 앱 검사를 확인합니다.
 - `isolated_gnome.sh`와 `isolated_wlroots.sh`는 화면 없는 GNOME과 sway를 `bwrap` 안에서 실행하고 그 안에서 명령을 돌립니다. 컴포지터와 라이브러리는 `A11Y_WAYLAND_ROOT`가 가리키는, 패키지를 풀어 둔 Arch Linux 루트에서 읽습니다. `A11Y_ISOLATED_OUTPUTS`(1 또는 2)로 화면 개수를, `A11Y_ISOLATED_MONITOR`로 GNOME 화면의 크기를, `A11Y_ISOLATED_SCALE`(1 또는 2)로 sway 화면의 배율을 정합니다. 홈 폴더와 데스크톱 소켓은 이어받지 않습니다.
 - `isolated_x11.sh`는 Xvfb(1280×800)와 Openbox, 별도 버스로 X11 세션을 만듭니다. `Xvfb`, `openbox`, `xauth`, `xprop`, `dbus-run-session`, `setsid`, `timeout`, `pidwait`가 필요하며, 설치하지 않고 풀어 둔 패키지 폴더를 쓰려면 `A11Y_X11_ROOT`로 지정합니다.
 - `isolated_session.sh`는 가상 KWin 세션을 만듭니다. `A11Y_ISOLATED_PORTALS=1`이면 PipeWire와 KDE 포털도 그 안에서 실행하고, 이때 `A11Y_ISOLATED_SCALE`과 `A11Y_ISOLATED_OUTPUTS`로 화면 배율과 개수를 정합니다.
-- `verify_record.py`는 X11에서는 `isolated_x11.sh` 안에서, Umbriel에서는 `dbus-run-session` 안에서 `--umbriel <경로> --work-dir <절대 경로>`로, macOS에서는 `--work-dir <절대 경로>`로 실행합니다. `verify_overlay.py`는 격리 세션을 스스로 만들며, `--x11`이나 `--umbriel <경로>`로 환경을 고릅니다. macOS에서는 사용자의 데스크톱에서 직접 실행합니다. `verify_private_session.py`는 `--compositor`로 `kwin`, `umbriel`, `Xvfb`를 고르고, `--idle`로 60초 뒤의 종료까지 확인합니다.
+- `verify_record.py`는 X11에서는 `isolated_x11.sh` 안에서, macOS에서는 `--work-dir <절대 경로>`로 실행합니다. `verify_overlay.py`는 격리 세션을 스스로 만들며, `--x11`이나 `--umbriel <경로>`로 환경을 고릅니다. macOS에서는 사용자의 데스크톱에서 직접 실행합니다. 세 스크립트에 `--umbriel <경로>`를 지정하면 스크립트가 전용 런타임 디렉터리와 세션 버스를 만듭니다. 별도로 `dbus-run-session`을 실행하지 않습니다. `verify_private_session.py`는 `--compositor`로 `kwin`, `umbriel`, `Xvfb`를 고르고, `--idle`로 60초 뒤의 종료까지 확인합니다.
 - `compare_computer.py --platform mac|x11|kwin`은 같은 작업을 omp의 `computer`와 이 서버로 실행해 시간을 비교합니다. `bun`과 omp SDK가 필요하며, 준비 방법은 파일 머리의 설명에 있습니다.
 - `survey_apps.py --out <경로>`는 설치된 앱이 접근성 요소를 얼마나 내놓는지와 캡처가 되는지를 조사합니다. 컨트롤은 조작하지 않습니다. `--running-only`는 실행 중인 앱만, `--launch`는 앱을 하나씩 열어 조사합니다. Linux에서는 `isolated_session.sh` 안에서 임시 `HOME`과 XDG 폴더로 실행합니다.
 - `guard` 시나리오는 계산기와 시험 앱을 잠깐 맨 앞으로 가져온 뒤 원래 앱을 복원하므로 기본 실행에 포함하지 않습니다.

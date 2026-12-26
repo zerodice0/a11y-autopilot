@@ -2,7 +2,7 @@
 """Verify desktop_record with an isolated Linux desktop or Mac Studio's desk lock.
 
 Linux: scripts/isolated_{session,x11}.sh /usr/bin/python3 scripts/verify_record.py
-Umbriel: dbus-run-session -- /usr/bin/python3 scripts/verify_record.py --umbriel /path/to/umbriel --work-dir /short/absolute/agent-work/path
+Umbriel: /usr/bin/python3 scripts/verify_record.py --umbriel /path/to/umbriel
 macOS: desk python3 scripts/verify_record.py --work-dir /absolute/agent-work/path
 """
 
@@ -21,6 +21,7 @@ import wave
 from contextlib import ExitStack
 
 from mcp_client import McpClient
+from verify_wayland_input import launch_umbriel_probe, umbriel_runtime, umbriel_session
 
 HERE = Path(__file__).resolve().parent
 TITLE = "A11y recording fixture"
@@ -341,26 +342,6 @@ def audio(binary, directory, stack):
     print(f"audio: {FREQUENCY} Hz magnitude={center:.2f}, side max={side:.2f}, peak={result['peak']:.6f}, {result['bytes']} bytes / 900 ms; opt-in, no overwrite and cancellation verified", flush=True)
 
 
-def umbriel_session(program, directory, stack):
-    runtime = directory / "desktop"
-    runtime.mkdir(mode=0o700)
-    os.environ.update(
-        XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(runtime / "config"),
-        XDG_DATA_HOME=str(runtime / "data"), XDG_STATE_HOME=str(runtime / "state"),
-        XDG_CACHE_HOME=str(runtime / "cache"), XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="umbriel",
-        WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER_ALLOW_SOFTWARE="1",
-        GDK_BACKEND="wayland", GTK_A11Y="atspi", ATSPI_DBUS_IMPLEMENTATION="dbus-daemon",
-    )
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS", "UMBRIEL_SOCKET"):
-        os.environ.pop(key, None)
-    config = runtime / "settings.toml"
-    config.write_text('[general]\nshow_cheatsheet = false\n', encoding="utf-8")
-    log = stack.enter_context((directory / "umbriel.log").open("w"))
-    child(stack, [program, "-c", str(config)], stdout=log, stderr=log)
-    display = until(lambda: next((p.name for p in runtime.glob("wayland-*") if p.is_socket() and (runtime / f"umbriel-{p.name}.sock").is_socket()), None))
-    os.environ["WAYLAND_DISPLAY"] = display
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=HERE.parent / "target/debug/a11y-autopilot")
@@ -373,17 +354,24 @@ def main():
         return gtk_fixture(args.gtk_fixture)
     binary = str(args.bin.resolve(strict=True))
     mac = sys.platform == "darwin"
-    if not mac and not args.umbriel:
-        assert Path(os.environ.get("XDG_RUNTIME_DIR", "")).name.startswith(("a11y-iso.", "a11y-x11.")), "run in the isolated KWin or X11 session"
     if args.umbriel:
-        assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "launch Umbriel with dbus-run-session"
-    work = args.work_dir or (Path(os.environ["XDG_RUNTIME_DIR"]) if not mac and not args.umbriel else HERE.parent / "target")
+        if sys.platform != "linux":
+            parser.error("--umbriel requires Linux")
+        if os.environ.get("A11Y_RECORD_PROBE_CHILD") != "1":
+            sys.exit(launch_umbriel_probe(__file__, "A11Y_RECORD_PROBE_CHILD"))
+        runtime = umbriel_runtime()
+    elif mac:
+        runtime = HERE.parent / "target"
+    else:
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+        assert runtime.name.startswith(("a11y-iso.", "a11y-x11.")), "run in the isolated KWin or X11 session"
+    work = args.work_dir or runtime
     work.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="record-probe-", dir=work) as directory:
         directory = Path(directory)
         with ExitStack() as stack:
             if args.umbriel:
-                umbriel_session(str(args.umbriel.resolve(strict=True)), directory, stack)
+                stack.enter_context(umbriel_session(args.umbriel.resolve(strict=True), '[general]\nshow_cheatsheet = false\n'))
             if mac:
                 swift = directory / "fixture.swift"
                 swift.write_text(MAC_FIXTURE, encoding="utf-8")

@@ -15,13 +15,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from mcp_client import McpClient
@@ -625,38 +628,116 @@ def exercise(binary, idle_repeat=0):
             stop(proc)
 
 
-def exercise_umbriel(umbriel, binary, idle_repeat=0):
-    with tempfile.TemporaryDirectory(prefix="umbriel-probe-") as directory:
-        runtime = Path(directory)
-        os.environ.update(
-            XDG_RUNTIME_DIR=directory,
-            XDG_CONFIG_HOME=str(runtime / "config"),
-            XDG_DATA_HOME=str(runtime / "data"),
-            XDG_STATE_HOME=str(runtime / "state"),
-            XDG_CACHE_HOME=str(runtime / "cache"),
-            XDG_SESSION_TYPE="wayland",
-            XDG_CURRENT_DESKTOP="umbriel",
-            WLR_BACKENDS="headless",
-            WLR_HEADLESS_OUTPUTS="1",
-            WLR_RENDERER_ALLOW_SOFTWARE="1",
-            GDK_BACKEND="wayland",
-            ATSPI_DBUS_IMPLEMENTATION="dbus-daemon",
-            A11Y_AUTOPILOT_LOCK_FILE=str(runtime / "input.lock"),
-            A11Y_WAYLAND_PROBE_UMBRIEL="1",
+def launch_umbriel_probe(script, child_flag):
+    # AT-SPI uses the D-Bus daemon's activation environment. Both the
+    # runtime directory and bus address must be private before it starts.
+    runtime = Path(tempfile.mkdtemp(prefix="a11y-umbriel.", dir=f"/run/user/{os.getuid()}"))
+    env = dict(os.environ)
+    for key in (
+        "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SESSION_BUS_PID", "DBUS_SESSION_BUS_WINDOWID", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE",
+        "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE", "SESSION_MANAGER", "UMBRIEL_SOCKET", "LIBEI_SOCKET",
+        "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE", "PULSE_SERVER", "XDG_ACTIVATION_TOKEN",
+        "A11Y_AUTOPILOT_NATIVE_HOSTS_DIR", "A11Y_AUTOPILOT_RELAY_SOCKET",
+        "WLR_WL_OUTPUTS", "WLR_DRM_DEVICES",
+    ):
+        env.pop(key, None)
+    env.update(
+        XDG_RUNTIME_DIR=str(runtime), TMPDIR=str(runtime),
+        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",
+        XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="umbriel",
+        WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1",
+        WLR_RENDERER_ALLOW_SOFTWARE="1", GDK_BACKEND="wayland", GTK_A11Y="atspi",
+        ATSPI_DBUS_IMPLEMENTATION="dbus-daemon", A11Y_AUTOPILOT_LOCK_FILE=str(runtime / "input.lock"),
+        A11Y_WAYLAND_PROBE_UMBRIEL="1",
+    )
+    env[child_flag] = "1"
+
+    def interrupted(signum, _):
+        raise SystemExit(128 + signum)
+
+    handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    proc = None
+    try:
+        for key, name in [("CONFIG", "config"), ("DATA", "data"), ("STATE", "state"), ("CACHE", "cache")]:
+            path = runtime / name
+            path.mkdir()
+            env[f"XDG_{key}_HOME"] = str(path)
+        config = runtime / "session.conf"
+        config.write_text(
+            f"<busconfig><type>session</type><listen>unix:path={runtime}/bus</listen>"
+            "<standard_session_servicedirs/><policy context='default'>"
+            "<allow send_destination='*'/><allow receive_sender='*'/><allow own='*'/>"
+            "</policy></busconfig>", encoding="utf-8",
         )
-        config = runtime / "umbriel.toml"
-        config.write_text(UMBRIEL_CONFIG, encoding="utf-8")
-        with (runtime / "umbriel.log").open("w") as log:
-            proc = subprocess.Popen([str(umbriel), "-c", str(config)], stdout=log, stderr=log)
-            try:
-                display = until(lambda: next((
+        proc = subprocess.Popen(
+            ["dbus-run-session", f"--config-file={config}", "--", sys.executable, script, *sys.argv[1:]],
+            env=env, start_new_session=True,
+        )
+        status = proc.wait()
+    finally:
+        for sig in handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            doc = runtime / "doc"
+            for name in ("fusermount3", "fusermount"):
+                command = shutil.which(name)
+                if command and subprocess.run(
+                    [command, "-uz", "--", doc], stderr=subprocess.DEVNULL,
+                ).returncode == 0:
+                    break
+            # A stale FUSE mount can reject stat(), but still appears here.
+            with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+                if any(line.split(" ", 5)[4] == str(doc) for line in mounts):
+                    raise RuntimeError(f"could not unmount {doc}; keeping {runtime}")
+            shutil.rmtree(runtime)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    return status if status >= 0 else 128 - status
+
+
+def umbriel_runtime():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", "/")).resolve()
+    bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").partition(",")[0]
+    error = "refusing to run Umbriel probe without a private runtime and session bus"
+    if (runtime.parent != Path(f"/run/user/{os.getuid()}")
+            or not runtime.name.startswith("a11y-umbriel.")
+            or bus != f"unix:path={runtime}/bus" or not (runtime / "bus").is_socket()):
+        raise RuntimeError(error)
+    info = runtime.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise RuntimeError(error)
+    return runtime
+
+
+@contextmanager
+def umbriel_session(umbriel, settings):
+    runtime = umbriel_runtime()
+    config = runtime / "umbriel.toml"
+    config.write_text(settings, encoding="utf-8")
+    log_path = runtime / "umbriel.log"
+    with log_path.open("w") as log:
+        proc = subprocess.Popen([str(umbriel), "-c", str(config)], stdout=log, stderr=log)
+        try:
+            def socket_name():
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Umbriel exited: {log_path.read_text()}")
+                return next((
                     path.name for path in runtime.glob("wayland-*")
                     if path.is_socket() and (runtime / f"umbriel-{path.name}.sock").is_socket()
-                ), None))
-                os.environ["WAYLAND_DISPLAY"] = display
-                exercise(binary, idle_repeat)
-            finally:
-                stop(proc)
+                ), None)
+
+            os.environ["WAYLAND_DISPLAY"] = until(socket_name)
+            yield
+        finally:
+            stop(proc)
 
 
 def display_fixture(state_path, monitor_index):
@@ -1123,16 +1204,12 @@ def main():
             os.execve(launcher, [str(launcher), "python3", __file__, *sys.argv[1:]], env)
     elif os.environ.get("A11Y_WAYLAND_PROBE_CHILD") == "1":
         if args.umbriel:
-            exercise_umbriel(args.umbriel.resolve(strict=True), binary, args.idle_repeat)
+            with umbriel_session(args.umbriel.resolve(strict=True), UMBRIEL_CONFIG):
+                exercise(binary, args.idle_repeat)
         else:
             exercise(binary, args.idle_repeat)
     elif args.umbriel:
-        env = dict(os.environ, A11Y_WAYLAND_PROBE_CHILD="1", ATSPI_DBUS_IMPLEMENTATION="dbus-daemon")
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
-                    "UMBRIEL_SOCKET", "AT_SPI_BUS_ADDRESS"):
-            env.pop(key, None)
-        os.execvpe("dbus-run-session",
-                   ["dbus-run-session", "--", sys.executable, __file__, *sys.argv[1:]], env)
+        sys.exit(launch_umbriel_probe(__file__, "A11Y_WAYLAND_PROBE_CHILD"))
     else:
         env = dict(os.environ, A11Y_ISOLATED_PORTALS="1", A11Y_WAYLAND_PROBE_CHILD="1",
                    KWIN_XKB_DEFAULT_KEYMAP="1", XKB_DEFAULT_LAYOUT="de")

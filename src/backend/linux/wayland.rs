@@ -1960,6 +1960,7 @@ impl InputSession for Takeover {
             }
         }
         let mut remaining = text;
+        let literal_ascii = matches!(self.desktop, Desktop::Umbriel) && self.ime_may_grab;
         while !remaining.is_empty() {
             let mut symbols = ['\0'; umbriel::TEXT_SLOTS];
             let mut count = 0;
@@ -1976,29 +1977,31 @@ impl InputSession for Takeover {
                 count += 1;
             }
             let (batch, rest) = remaining.split_at(end);
-            let mut prepare_map = count != 0;
+            let mut prepare_map = literal_ascii || count != 0;
             for c in batch.chars() {
                 let key = match text_event(c)? {
                     TextKey::Physical(code, shifted) => Ok((code, shifted)),
                     TextKey::Symbol(symbol) => Err(symbol),
                 };
-                if prepare_map {
-                    self.input.deliver(
-                        |_| unreachable!("Umbriel text is not portal input"),
-                        |input| input.text_map(&symbols[..count]),
-                    )?;
-                    prepare_map = false;
-                }
-                self.ready(None, true)?;
                 if let Ok((code @ (15 | 28), _)) = key {
                     // Tab and Return can change the keyboard target.
+                    self.ready(None, true)?;
                     self.held(Hold::Key(code), |_| {
                         thread::sleep(POLL);
                         Ok(())
                     })?;
                     self.after_typed_key()?;
+                    prepare_map |= literal_ascii;
                     continue;
                 }
+                if prepare_map {
+                    self.input.deliver(
+                        |_| unreachable!("Umbriel text is not portal input"),
+                        |input| input.text_map(&symbols[..count], literal_ascii),
+                    )?;
+                    prepare_map = false;
+                }
+                self.ready(None, true)?;
                 let outcome = self.quiet_input(|session| {
                     session.track_key_replay(true, |session| match &mut session.input {
                         Input::Umbriel(Some(input)) => {

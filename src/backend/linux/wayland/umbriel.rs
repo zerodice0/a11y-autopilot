@@ -438,6 +438,7 @@ pub struct Input {
     modifiers: u32,
     text_symbols: [char; TEXT_SLOTS],
     text_symbol_count: usize,
+    literal_ascii: bool,
     width: u32,
     height: u32,
     units: f64,
@@ -489,6 +490,7 @@ impl Input {
             modifiers: 0,
             text_symbols: ['\0'; TEXT_SLOTS],
             text_symbol_count: 0,
+            literal_ascii: false,
             x: left,
             y: top,
             width: ((right - left) * units) as u32,
@@ -496,7 +498,7 @@ impl Input {
             units,
             displays,
         };
-        input.upload_keymap(&[])?;
+        input.upload_keymap(&[], false)?;
         Ok(input)
     }
 
@@ -531,9 +533,34 @@ impl Input {
         (time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000) as u32
     }
 
-    fn upload_keymap(&mut self, symbols: &[char]) -> Result<(), String> {
+    fn upload_keymap(&mut self, symbols: &[char], literal_ascii: bool) -> Result<(), String> {
         use std::fmt::Write as _;
         let mut override_keys = String::new();
+        if literal_ascii {
+            // Fcitx Hangul composes legacy ASCII keysyms. Use the numeric
+            // Unicode form, which denotes the same text without triggering
+            // Hangul composition (U0061 would be parsed as the legacy 'a').
+            for (row, plain, shifted) in [
+                ("AE", &b"1234567890-="[..], &b"!@#$%^&*()_+"[..]),
+                ("AD", b"qwertyuiop[]", b"QWERTYUIOP{}"),
+                ("AC", b"asdfghjkl;'", b"ASDFGHJKL:\""),
+                ("AB", b"zxcvbnm,./", b"ZXCVBNM<>?"),
+            ] {
+                for (i, (&plain, &shifted)) in plain.iter().zip(shifted).enumerate() {
+                    write!(
+                        override_keys,
+                        "replace key <{row}{:02}> {{ [ 0x010000{plain:02X}, 0x010000{shifted:02X} ] }};",
+                        i + 1
+                    )
+                    .expect("writing to a String");
+                }
+            }
+            override_keys.push_str(concat!(
+                "replace key <TLDE> { [ 0x01000060, 0x0100007E ] };",
+                "replace key <BKSL> { [ 0x0100005C, 0x0100007C ] };",
+                "replace key <SPCE> { [ 0x01000020 ] };",
+            ));
+        }
         for (i, &symbol) in symbols.iter().enumerate() {
             write!(
                 override_keys,
@@ -559,6 +586,7 @@ impl Input {
         self.sync()?;
         self.text_symbols[..symbols.len()].copy_from_slice(symbols);
         self.text_symbol_count = symbols.len();
+        self.literal_ascii = literal_ascii;
         Ok(())
     }
 
@@ -583,13 +611,18 @@ impl Input {
     }
 
     pub fn keycode(&mut self, code: i32, down: bool) -> Result<(), String> {
+        if self.literal_ascii {
+            self.upload_keymap(&[], false)?;
+        }
         self.queue_keycode(code, down);
         self.sync()
     }
 
-    pub(super) fn text_map(&mut self, symbols: &[char]) -> Result<(), String> {
-        if !symbols.is_empty() && self.text_symbols[..self.text_symbol_count] != *symbols {
-            self.upload_keymap(symbols)?;
+    pub(super) fn text_map(&mut self, symbols: &[char], literal_ascii: bool) -> Result<(), String> {
+        if self.literal_ascii != literal_ascii
+            || (!symbols.is_empty() && self.text_symbols[..self.text_symbol_count] != *symbols)
+        {
+            self.upload_keymap(symbols, literal_ascii)?;
         }
         Ok(())
     }

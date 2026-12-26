@@ -34,8 +34,10 @@ Commands:
               at the next login (JVMs will print Picked up JAVA_TOOL_OPTIONS).
   uninstall   Linux: remove what install created. --java removes only the Java bridge.
               macOS: nothing to remove.
-  status      Show what install sets up and whether it is in place. Exits with status 1 when
-              required desktop setup is missing. --java reports only on the Java bridge.
+  status      Show what install sets up and whether it is in place. On Linux, also check
+              the accessibility bus. Exit with status 1 when required desktop setup is
+              missing or the accessibility bus is unavailable.
+              --java reports only on the Java bridge.
   native-host The browser relay: the process Chrome starts for the a11y-autopilot extension.
               Chrome runs it; there is no need to run it by hand. install and uninstall also
               register and remove it with Chrome (the native messaging host manifest).

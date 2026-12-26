@@ -21,7 +21,7 @@ use zbus::Connection;
 use super::Command;
 use crate::backend::linux::permission_store::{self, Access};
 use crate::backend::linux::portal::{self, Registration};
-use crate::backend::linux::APP_ID;
+use crate::backend::linux::{check_accessibility_bus, APP_ID};
 
 /// How long one D-Bus exchange may take before the command gives up on it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -401,9 +401,19 @@ fn status() -> Result<bool, String> {
     let conn = match connect() {
         Ok(conn) => conn,
         Err(e) => {
-            report("session bus", &e);
+            report("accessibility bus", format_args!("not ready: {e}"));
             println!("not ready: the stored permission and the portal could not be checked.");
             return Ok(false);
+        }
+    };
+    let accessibility_ready = match block_on(check_accessibility_bus(&conn)) {
+        Ok(()) => {
+            report("accessibility bus", "ready");
+            true
+        }
+        Err(e) => {
+            report("accessibility bus", format_args!("not ready: {}", e.message));
+            false
         }
     };
     let access = timed(
@@ -430,21 +440,21 @@ fn status() -> Result<bool, String> {
     let registration = register(&conn);
     report("portal", describe_registration(&registration));
 
-    let ready = match &registration {
+    let screenshots_ready = match &registration {
         // Nothing to register with: the setup has no effect on this portal.
         Ok(Registration::Unavailable) => true,
         Ok(Registration::Registered) => entry_present && access == Ok(Access::Allowed),
         _ => false,
     };
-    if ready {
-        println!("ready: screenshots need no confirmation prompt.");
-    } else {
+    if !screenshots_ready {
         if entry_present && matches!(registration, Ok(Registration::Refused(_))) {
             println!("{REFUSED_DESPITE_ENTRY}");
         }
         println!("not ready: run `a11y-autopilot install`.");
+    } else if accessibility_ready {
+        println!("ready: screenshots need no confirmation prompt.");
     }
-    Ok(ready)
+    Ok(screenshots_ready && accessibility_ready)
 }
 
 #[cfg(test)]

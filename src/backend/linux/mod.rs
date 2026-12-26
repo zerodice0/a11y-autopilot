@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use futures_lite::future::block_on;
 
 use atspi::{backend_error, state, value_f64, value_i32, AtspiRef, Bus};
+pub(crate) use atspi::check_accessibility_bus;
 pub(crate) use desktop_apps::shares_java_launch_group;
 
 use crate::backend::x11_logic::{session_kind, SessionKind};
@@ -1191,7 +1192,7 @@ impl Backend for LinuxBackend {
                 _ => Ok(()),
             },
             takeover: self.takeover_support().map_err(|e| e.message),
-            background: background::support(kind, || self.bus().is_ok()),
+            background: background::support(kind, || self.bus()),
             clipboard: clipboard::support(),
             user_input_watch: match kind {
                 SessionKind::X11 => x11::input_watch_support(),
@@ -1342,7 +1343,7 @@ impl Backend for LinuxBackend {
         &self,
         window: &WindowInfo<AtspiRef>,
     ) -> Result<Box<dyn InputSession>, TakeoverError> {
-        background::begin(window, self.bus().ok(), Arc::clone(&self.background_target))
+        background::begin(window, || self.bus(), Arc::clone(&self.background_target))
     }
 
     fn click_point(

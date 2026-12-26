@@ -12,14 +12,17 @@ mod tools;
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::io::ErrorKind as IoErrorKind;
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use futures_lite::future::block_on;
-use zbus::blocking::connection::Builder;
+use zbus::address::transport::{Transport, UnixSocket};
 use zbus::blocking::Connection;
+use zbus::connection::Builder;
 use zbus::zvariant::{DynamicType, OwnedValue, Value};
 
 use crate::backend::{BackendError, ErrorKind};
@@ -339,38 +342,90 @@ fn a_late_reply_does_not_discard_the_other_results() {
     assert_eq!(replies, [Some(0), None, Some(2)]);
 }
 
+/// Diagnose only a refused connection to a socket that is still on disk.
+fn refused_filesystem_socket(error: &zbus::Error) -> bool {
+    let zbus::Error::Connection(io, address) = error else {
+        return false;
+    };
+    if io.kind() != IoErrorKind::ConnectionRefused {
+        return false;
+    }
+    match address.transport() {
+        Transport::Unix(unix) => match unix.path() {
+            UnixSocket::File(path) => path.metadata().is_ok_and(|m| m.file_type().is_socket()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+async fn connect_address(address: &str) -> Result<zbus::Connection, BackendError> {
+    let connect = async {
+        Builder::address(address)?
+            .method_timeout(CALL_TIMEOUT)
+            .build()
+            .await
+    };
+    connect.await.map_err(|e| {
+        let advice = if refused_filesystem_socket(&e) {
+            ". Another desktop session probably replaced this socket and has since ended. \
+             Run `systemctl --user restart at-spi-dbus-bus.service`. \
+             Running apps may need to be reopened."
+        } else {
+            ""
+        };
+        BackendError::failed(format!(
+            "cannot connect to the accessibility bus at {address}: {e}{advice}"
+        ))
+    })
+}
+
+async fn connect_accessibility(session: &zbus::Connection) -> Result<zbus::Connection, BackendError> {
+    let reply = session
+        .call_method(
+            Some("org.a11y.Bus"),
+            "/org/a11y/bus",
+            Some("org.a11y.Bus"),
+            "GetAddress",
+            &(),
+        )
+        .await
+        .map_err(|e| {
+            backend_error(
+                &e,
+                "asking the session bus for the accessibility bus address",
+            )
+        })?;
+    let body = reply.body();
+    let address: &str = body.deserialize().map_err(|e| {
+        BackendError::failed(format!("unexpected accessibility bus address reply: {e}"))
+    })?;
+    connect_address(address).await
+}
+
+/// Check the announced bus without enabling desktop accessibility.
+pub(crate) async fn check_accessibility_bus(session: &zbus::Connection) -> Result<(), BackendError> {
+    before(Instant::now() + CALL_TIMEOUT, connect_accessibility(session))
+        .await
+        .ok_or_else(|| {
+            BackendError::new(ErrorKind::Busy, "timed out checking the accessibility bus")
+        })?
+        .map(drop)
+}
+
 impl Bus {
     /// Connects to the accessibility bus announced on the session bus.
     pub fn connect() -> Result<Bus, BackendError> {
-        let session = Builder::session()
-            .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
-            .map_err(|e| {
-                BackendError::failed(format!("cannot connect to the D-Bus session bus: {e}"))
-            })?;
-        let reply = session
-            .call_method(
-                Some("org.a11y.Bus"),
-                "/org/a11y/bus",
-                Some("org.a11y.Bus"),
-                "GetAddress",
-                &(),
-            )
-            .map_err(|e| {
-                backend_error(
-                    &e,
-                    "asking the session bus for the accessibility bus address",
-                )
-            })?;
-        let address: String = reply.body().deserialize().map_err(|e| {
-            BackendError::failed(format!("unexpected accessibility bus address reply: {e}"))
+        let connect_session = async {
+            Builder::session()?
+                .method_timeout(CALL_TIMEOUT)
+                .build()
+                .await
+        };
+        let session = block_on(connect_session).map_err(|e| {
+            BackendError::failed(format!("cannot connect to the D-Bus session bus: {e}"))
         })?;
-        let conn = Builder::address(address.as_str())
-            .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
-            .map_err(|e| {
-                BackendError::failed(format!(
-                    "cannot connect to the accessibility bus at {address}: {e}"
-                ))
-            })?;
+        let conn = block_on(connect_accessibility(&session))?.into();
         if let Err(error) = super::wake::enable_desktop() {
             eprintln!("a11y-autopilot: cannot enable desktop accessibility: {error}");
         }
@@ -833,6 +888,7 @@ pub fn value_f64(v: &OwnedValue) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread;
@@ -840,6 +896,76 @@ mod tests {
     use super::super::test_peer::run;
     use super::state::*;
     use super::*;
+
+    const RESTART_BUS: &str = "systemctl --user restart at-spi-dbus-bus.service";
+
+    #[test]
+    fn a_refused_accessibility_socket_has_recovery_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bus");
+        drop(UnixListener::bind(&socket).unwrap());
+
+        let error = run(connect_address(&format!("unix:path={}", socket.display()))).unwrap_err();
+        assert!(error.message.contains("Connection refused"), "{error:?}");
+        assert!(error.message.contains("probably replaced"), "{error:?}");
+        assert!(error.message.contains(RESTART_BUS), "{error:?}");
+        assert!(error.message.contains("may need to be reopened"), "{error:?}");
+    }
+
+    #[test]
+    fn a_missing_accessibility_socket_does_not_get_recovery_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = format!("unix:path={}/bus", dir.path().display());
+
+        let error = run(connect_address(&address)).unwrap_err();
+        assert!(error.message.contains("No such file or directory"), "{error:?}");
+        assert!(!error.message.contains(RESTART_BUS), "{error:?}");
+    }
+
+    #[test]
+    fn a_regular_file_refuses_connections_but_is_not_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bus");
+        std::fs::File::create(&path).unwrap();
+
+        let error = run(connect_address(&format!("unix:path={}", path.display()))).unwrap_err();
+        assert!(error.message.contains("Connection refused"), "{error:?}");
+        assert!(!error.message.contains(RESTART_BUS), "{error:?}");
+    }
+
+    #[test]
+    fn a_healthy_accessibility_socket_completes_the_bus_handshake() {
+        struct TestBus;
+
+        #[zbus::interface(name = "org.freedesktop.DBus")]
+        impl TestBus {
+            fn hello(&self) -> &str {
+                ":1.42"
+            }
+        }
+
+        run(async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("bus");
+            let listener = async_io::Async::<UnixListener>::bind(&socket).unwrap();
+            let address = format!("unix:path={}", socket.display());
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                Builder::async_io_unix_stream(stream.into_inner().unwrap())
+                    .server(zbus::Guid::generate())
+                    .unwrap()
+                    .p2p()
+                    .serve_at("/org/freedesktop/DBus", TestBus)
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap()
+            };
+            let (_server, conn) = futures_lite::future::zip(server, connect_address(&address)).await;
+            let conn = conn.unwrap();
+            assert_eq!(conn.unique_name().unwrap().as_str(), ":1.42");
+        });
+    }
 
     #[test]
     fn batch_polls_only_woken_futures_and_keeps_input_order() {

@@ -13,8 +13,8 @@ use super::{desktop_apps, native, process_names, wayland, x11};
 use crate::backend::takeover::TextTransaction;
 use crate::backend::x11_logic::{session_kind, SessionKind};
 use crate::backend::{
-    Button, ClickOpts, DragOpts, InputSession, StopCheck, TakeoverError, TakeoverErrorKind as Kind,
-    WindowInfo,
+    BackendResult, Button, ClickOpts, DragOpts, InputSession, StopCheck, TakeoverError,
+    TakeoverErrorKind as Kind, WindowInfo,
 };
 use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::safety;
@@ -32,22 +32,19 @@ pub(super) fn not_sent(reason: impl Into<String>) -> TakeoverError {
     )
 }
 
-pub(super) fn support(kind: SessionKind, atspi: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn support(
+    kind: SessionKind,
+    atspi: impl FnOnce() -> BackendResult<Arc<Bus>>,
+) -> Result<(), String> {
     match kind {
         SessionKind::Headless => Err(super::NO_DISPLAY.into()),
-        SessionKind::X11 | SessionKind::Wayland => {
-            if atspi() {
-                Ok(())
-            } else {
-                Err("the desktop accessibility bus is not available for background input".into())
-            }
-        }
+        SessionKind::X11 | SessionKind::Wayland => atspi().map(drop).map_err(|e| e.message),
     }
 }
 
 pub(super) fn begin(
     window: &WindowInfo<AtspiRef>,
-    bus: Option<Arc<Bus>>,
+    bus: impl FnOnce() -> BackendResult<Arc<Bus>>,
     target: Target,
 ) -> Result<Box<dyn InputSession>, TakeoverError> {
     let kind = session_kind();
@@ -61,13 +58,16 @@ pub(super) fn begin(
         ));
     }
     *target.lock().unwrap() = None;
-    if kind == SessionKind::X11 && native::window_id(&window.element).is_some() {
-        return x11::background::Mpx::new(window, None).map(|s| Box::new(s) as Box<dyn InputSession>);
+    if native::window_id(&window.element).is_some() {
+        if kind == SessionKind::X11 {
+            return x11::background::Mpx::new(window, None)
+                .map(|s| Box::new(s) as Box<dyn InputSession>);
+        }
+        return Err(not_sent(
+            "the window has no accessible controls or verified X11 input route",
+        ));
     }
-    let bus = bus.filter(|_| native::window_id(&window.element).is_none())
-        .ok_or_else(|| {
-            not_sent("the window has no accessible controls or verified X11 input route")
-        })?;
+    let bus = bus().map_err(|e| not_sent(e.message))?;
     let (toolkit, version) = bus.background_toolkit(&window.element);
     let gtk3 = matches!(toolkit.as_str(), "gtk" | "gail") && version.starts_with("3.");
     let gtk4 = toolkit == "gtk" && version.starts_with("4.");

@@ -53,9 +53,8 @@ pub fn run(command: Command, allow_input: bool) -> ExitCode {
     println!();
     println!("Browser relay (Chrome extension):");
     let relay = browser::run(command);
-    // The browser relay is optional, so `status` reports on it without failing for it;
-    // the exit status of `status` stays about the desktop permissions. `install` and
-    // `uninstall` do fail when they cannot do their part of the work.
+    // The browser relay is optional, so `status` reports on it without failing for it.
+    // `install` and `uninstall` do fail when they cannot do their part of the work.
     let relay_ok = relay || command == Command::Status;
     #[cfg(target_os = "linux")]
     let java_ok = command == Command::Install || java::run(command, false) == ExitCode::SUCCESS;

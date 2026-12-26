@@ -931,10 +931,12 @@ Linux X11은 X 서버를 직접 쓰고 Umbriel과 sway는 컴포지터의 프로
 ```sh
 a11y-autopilot install     # 등록합니다. 다시 실행해도 결과가 같습니다.
 a11y-autopilot install --allow-input   # 스크린샷과 함께 키보드·포인터 제어도 미리 허용합니다(KDE).
-a11y-autopilot status      # 등록 상태와 저장된 권한 값을 보여 줍니다. 빠진 것이 있으면 종료 코드가 1입니다.
+a11y-autopilot status      # 등록 상태, 저장된 권한, 접근성 버스에 연결할 수 있는지 확인합니다.
 a11y-autopilot uninstall   # install이 만든 것을 모두 지웁니다. 이미 없어도 오류가 아닙니다.
 a11y-autopilot install --java   # Java Swing·AWT 앱의 접근성만 설치합니다(아래). status와 uninstall에도 붙일 수 있습니다.
 ```
+
+Linux에서 `status`는 `accessibility bus` 줄에 연결할 수 있는지 표시합니다. 접근성 버스에 연결할 수 없거나 필요한 데스크톱 설정이 빠져 있으면 종료 코드가 1입니다.
 
 `install`은 두 가지를 만듭니다.
 
@@ -1186,6 +1188,7 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 - 입력은 `LIBEI_SOCKET`이 가리키는 EIS, RemoteDesktop 포털, 가상 키보드·포인터 프로토콜 순서로 쓸 수 있는 것을 고릅니다(KWin과 Umbriel 제외). `LIBEI_SOCKET`으로 하는 입력은 실제로 확인하지 않았습니다.
 - 프레임 녹화와 제스처는 Wayland에서 KWin과 Umbriel만 지원합니다.
 - Java Swing 앱의 탭, 표, 트리 항목은 `perform`의 `select` 동작으로 고릅니다. `java.library.path`를 직접 제한하는 앱에서는 `install --java`가 동작하지 않을 수 있습니다. APT 계열에서의 설치는 확인하지 않았습니다.
+- 접근성 버스가 알린 소켓 파일이 남아 있는데 연결을 거부하면, 다른 데스크톱 세션이 소켓을 교체한 뒤 종료했을 가능성이 있다고 안내합니다. `desktop_info`의 `capabilities.background`와 `a11y-autopilot status`에서도 같은 이유를 볼 수 있습니다. 데스크톱 세션에서 `systemctl --user restart at-spi-dbus-bus.service`를 실행한 뒤 `status`로 다시 확인하세요. 이미 실행 중인 앱은 접근성 트리에 다시 표시되도록 종료 후 다시 열어야 할 수 있습니다. 서버가 서비스를 자동으로 재시작하지는 않습니다.
 - 서버가 접근성 버스에 연결하면 세션의 접근성(`org.a11y.Status`의 `IsEnabled`)을 켜고, 끝날 때 되돌리지 않습니다. 이미 실행 중인 앱이 트리를 내놓지 않으면 다음과 같이 다시 실행합니다.
   - Qt 앱: 환경 변수 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`을 주고 실행합니다.
   - Chromium과 Electron 앱: 앱을 종료한 뒤 `desktop_open`으로 열거나 `--force-renderer-accessibility` 옵션으로 실행합니다.

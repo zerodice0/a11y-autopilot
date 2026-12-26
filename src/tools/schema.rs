@@ -18,7 +18,7 @@ fn object(properties: Value) -> Value {
 
 fn select_window(mut properties: Value, display: bool) -> Value {
     properties["window"] = property("string", "Window id (wN or pNwM) from desktop_windows.");
-    properties["app"] = property("string", "Select the app's only window without listing first. On ambiguity use a returned window id.");
+    properties["app"] = property("string", "App name, not a window title: selects its only window without listing first. On ambiguity use a returned window id.");
     let mut selectors = vec![json!({"required":["window"]}), json!({"required":["app"]})];
     if display {
         properties["display"] = property(
@@ -398,7 +398,17 @@ fn run_schema() -> Value {
         }),
         true,
     );
-    schema["required"] = json!(["items"]);
+    schema["properties"]["plan"] = property("string", "Run the saved plan of this name instead of items. Other arguments override the saved ones.");
+    schema["properties"]["vars"] = json!({"type":"object","additionalProperties":entry,
+        "description":"Values for ${name} in the steps. A saved plan keeps them as defaults."});
+    schema["properties"]["saveAs"] = property("string", "Save this plan under a name if every item passes. Put what changes between runs in vars.");
+    schema["oneOf"].as_array_mut().unwrap().push(json!({
+        "required":["plan"], "not":required_any(&["window","app","display"]),
+    }));
+    schema["anyOf"] = json!([
+        {"required":["items"], "not":key("plan")},
+        {"required":["plan"], "not":required_any(&["items","saveAs"])},
+    ]);
     schema["description"] = json!("Plan with at most 8 nested bodies and 10,000 executed steps. Use ${name} or ${name.field} in text, value, name, contains, equals, pattern, path, key and title; regex substitutions are literal. Use $${ to escape.");
     schema["allOf"] = json!([
         {"if":key("display"), "then":{"properties":{"items":{"items":{"properties":{"steps":{"items":{
@@ -527,7 +537,7 @@ pub fn definitions() -> Value {
         tool("desktop_find", "Find elements", "Find controls within a window or app. Use focused: true without a window for system focus, or display with at for hit testing; both return the associated window and element.", find, true, false, true),
         tool("desktop_inspect", "Inspect an element", "Use a ref from observe or find to read live value, states, actions, screen bounds, extra attributes, parent ref and child count without rereading the tree.", inspect, true, false, true),
         tool("desktop_menu", "List menu commands", "Discover accessible menu-bar paths without opening menus. Omit path for top-level menus; supply it to list up to 150 descendants depth-first. Rows identify enabled, checked and submenu items and available shortcuts. On macOS the target becomes key within its own app while reading, without deliberate foreground activation.", select_window(json!({"path":menu_path()}),false), !cfg!(target_os = "macos"), false, true),
-        tool("desktop_run", "Run a plan", "Batch actions and checks. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, both, or a server-owner delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
+        tool("desktop_run", "Run a plan", "Batch actions and checks. To repeat a saved plan pass only plan and vars; saveAs keeps this one for next time. Each item's expect is polled for up to settleMs. Prefer accessibility; pointer/key/text input needs background, takeover, both, or a server-owner delivery policy. Takeover shows a banner and stops on user input or Esc twice. Display plans use takeover and pixel points until a window step selects a window. Returns counts, failed items, named reads, warnings and final target. Never replay uncertain input blindly.", run_schema(), false, true, false),
         tool("desktop_gesture", "Hold input across calls", "Start a takeover on one window, advance it, or finish it. Capture an image with screenshot:true while input remains held. Idle, 120 s total, or intervention releases input. Always finish in cleanup.", gesture_schema(run_schema()["$defs"].clone()), false, true, false),
         tool("desktop_control", "Reserve desktop input", "Acquire, release or inspect the input lock. Desktop runs on this connection reuse it. The visible banner and lock expire automatically. Double Escape cancels control on macOS and X11; any user input cancels it on Wayland.", control_schema(), false, true, false),
         tool("desktop_screenshot", "Capture a window or display", "Returns a PNG and a frame id for coordinate input. Use display: all for the virtual desktop. Region takes pixels of an earlier frame without replacing the default frame. saveTo writes a new PNG; image: false returns metadata only.", select_window(json!({"region":frame_schema(true),"maxWidth":range(1,3840,1280),"maxHeight":range(1,2400,896),"saveTo":property("string","Absolute path to a new .png file."),"image":{"type":"boolean","default":true}}),true), false, false, false),

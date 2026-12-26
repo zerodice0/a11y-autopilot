@@ -781,6 +781,7 @@ impl<B: Backend> Engine<B> {
             .map(Duration::from_millis)
             .unwrap_or(self.cfg.default_settle);
         let mut ctx = RunCtx::new(current, cancel, guard, reads_only, settle);
+        ctx.flow.bind_values(&args.vars);
         ctx.show_cursor = self.overlay.cursor_requested(args.show_cursor);
         ctx.watch_focus = args.items.iter().flat_map(|item| &item.steps).any(|step| step.any(&|step| {
             match &step.op {

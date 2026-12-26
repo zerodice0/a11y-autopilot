@@ -40,6 +40,8 @@ use tree::{redacted, render};
 
 /// Most per-app problems listed in a `desktop_windows` result.
 const MAX_WARNINGS: usize = 5;
+/// Windows named in the error about an app that has none.
+const MAX_OPEN_WINDOWS: usize = 12;
 
 /// Screenshots are scaled down to this size unless the caller asks for more:
 /// larger images are scaled by some clients, and then a pixel the model names is
@@ -114,6 +116,8 @@ impl From<BackendError> for ToolError {
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub lock_path: std::path::PathBuf,
+    /// Directory of the plans that `desktop_run` saves.
+    pub plans_dir: std::path::PathBuf,
     /// How long `desktop_run` waits for another process to release the input lock.
     pub lock_timeout: Duration,
     /// Node limit of `desktop_observe`.
@@ -132,6 +136,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             lock_path: InputLock::default_path(),
+            plans_dir: crate::plans::default_dir(),
             lock_timeout: Duration::from_secs(5),
             max_nodes: 800,
             snapshot_max_nodes: 4000,
@@ -403,6 +408,18 @@ impl<B: Backend> Engine<B> {
                 if !report.warnings.is_empty() {
                     message.push_str(&format!(" ({})", report.warnings.join("; ")));
                 }
+                let open = self.scan_windows(&WindowFilter::default(), None)?;
+                if !open.is_empty() {
+                    let rows: Vec<String> = open
+                        .iter()
+                        .take(MAX_OPEN_WINDOWS)
+                        .map(|(id, w)| format!("{} {:?} ({})", format_window_id(*id), w.title, w.app.name))
+                        .collect();
+                    message.push_str(&format!("; app is an app name, not a window title. Open windows: {}", rows.join(", ")));
+                    if open.len() > rows.len() {
+                        message.push_str(&format!(" and {} more", open.len() - rows.len()));
+                    }
+                }
                 Err(ToolError::new("no_window", message))
             }
             rows => {
@@ -422,6 +439,21 @@ impl<B: Backend> Engine<B> {
                 ))
             }
         }
+    }
+
+    /// How many elements of the window share each role and name.
+    pub(crate) fn name_counts(&self, window: u32) -> Result<HashMap<(String, String), u32>, ToolError> {
+        let (_, win) = self.resolve_window(&format_window_id(window))?;
+        let read = self.collect_tree(
+            &win.element, usize::MAX, self.cfg.max_nodes, ReadOpts::IDENTITY, &|| false,
+        )?;
+        let mut counts = HashMap::new();
+        for node in read.tree.nodes {
+            if let Some(name) = node.info.name {
+                *counts.entry((node.info.role, name)).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
     }
 
     pub(crate) fn ref_entry(

@@ -16,7 +16,18 @@
 //! messaging host manifest, which tells Chrome it may start this program for the
 //! a11y-autopilot extension.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// The absolute directory in `key`, by default `default` below the home directory.
+pub(crate) fn xdg_home(key: &str, default: &str) -> Option<PathBuf> {
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    absolute(key).or_else(|| absolute("HOME").map(|p| p.join(default)))
+}
 
 mod browser;
 #[cfg(target_os = "linux")]

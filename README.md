@@ -38,7 +38,7 @@ cargo clippy --all-targets -- -D warnings
 
 `Cargo.toml`에는 `rust-version = "1.85"`를 선언했습니다. 실제로 빌드하고 시험한 도구 모음은 macOS의 Rust 1.100과 Linux의 Rust 1.99입니다.
 
-서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 권한과 Java 접근성을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다. `banner`는 서버가 점유 중에 띄우는 배너용 내부 하위 명령이므로 손으로 실행하지 않습니다.
+서버는 인자 없이 실행하면 stdin과 stdout으로 MCP(JSON-RPC 2.0, 메시지마다 한 줄)를 주고받습니다. `--version`과 `--help`, 저장한 계획을 다루는 `run`·`plans`(아래 「계획 저장과 재실행」), 권한과 Java 접근성을 다루는 `install`·`uninstall`·`status`만 따로 처리합니다(아래 「필요한 권한」). 로그는 stderr로만 나갑니다. `banner`는 서버가 점유 중에 띄우는 배너용 내부 하위 명령이므로 손으로 실행하지 않습니다.
 
 Chrome은 확장의 네이티브 호스트로 이 바이너리를 `a11y-autopilot chrome-extension://<확장 id>/`처럼 실행합니다. 이때는 MCP 서버가 아니라 브라우저 릴레이 호스트로 동작합니다(`native-host [origin]`으로도 실행할 수 있습니다. 아래 「브라우저 릴레이」).
 
@@ -48,6 +48,7 @@ Chrome은 확장의 네이티브 호스트로 이 바이너리를 `a11y-autopilo
 2. `desktop_observe`로 창의 접근성 트리와 `[ref=eN]` 핸들을 읽습니다. 찾는 요소가 정해져 있으면 `desktop_find`로 그 요소만 찾습니다. 요소 이름을 이미 알고 있으면 건너뛸 수 있습니다.
 3. `desktop_run`으로 계획 전체를 한 번에 실행하고, 실패한 항목만 돌려받습니다. 결과의 `window`에는 계획이 끝난 창의 id가 들어 있어서 이후 호출에 그대로 쓸 수 있습니다.
 4. 접근성 트리에 필요한 요소가 없으면 `desktop_screenshot`으로 이미지를 받고, 그 픽셀 좌표를 `desktop_run`의 `at`에 줍니다. GNOME에서는 창 대신 화면(`display`)을 찍고 같은 `display`로 실행합니다.
+5. 다시 할 작업이면 `desktop_run`에 `saveAs`를 주어 계획을 저장합니다. 다음부터는 관찰하지 않고 `plan` 이름으로 실행하거나, 모델 없이 `a11y-autopilot run <이름>`으로 실행합니다.
 
 ## 도구 계약
 
@@ -63,6 +64,7 @@ Chrome은 확장의 네이티브 호스트로 이 바이너리를 `a11y-autopilo
 - `displays`는 화면마다 `id`, `name`, `x`, `y`, `width`, `height`, `scale`, `primary`를 담습니다. 이 `id`를 다른 도구의 `display`에 씁니다.
 - `capabilities`는 `capture`, `frames`(프레임 녹화), `audio`(시스템 오디오 녹음), `takeover`, `background`, `clipboard`, `userInputWatch`를 담습니다. 쓸 수 있으면 `true`이고, 쓸 수 없으면 이유를 적은 글자입니다. 서버가 비밀번호 필드 입력을 허용하면 `secureFieldInput: true`가 더 나옵니다.
 - 서버에 입력 정책을 정했으면 `takeoverPolicy`에 그 값이 나옵니다(아래 「서버의 입력 정책」).
+- 저장한 계획이 있으면 `plans`에 이름이 나옵니다(아래 「계획 저장과 재실행」).
 - `focusedWindow`는 포커스가 있는 창이며 형식은 `desktop_windows`의 행과 같습니다. 화면 잠금(`screenLocked`), 화면 절전(`displayAsleep`, macOS), 보안 입력(`secureInput`, macOS)은 알 수 있을 때만 나옵니다. 읽지 못한 것이 있으면 `warnings`에 이유를 적습니다.
 
 ### `desktop_windows {app?, title?, titlePattern?, waitMs?}`
@@ -188,7 +190,7 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 
 쓰면 그 데스크톱의 클립보드에 있던 내용이 사라지며, 서버는 이전 내용을 되돌리지 않습니다. Wayland에서는 컴포지터가 `ext-data-control-v1`이나 `wlr-data-control` 프로토콜을 지원해야 합니다.
 
-### `desktop_run {window | app | display, items, settleMs?, stopOnMismatch?, unordered?, observe?, showCursor?, waitForIdleMs?, idleTimeoutMs?}`
+### `desktop_run {window | app | display, items | plan, vars?, saveAs?, settleMs?, stopOnMismatch?, unordered?, observe?, showCursor?, waitForIdleMs?, idleTimeoutMs?}`
 
 계획 전체를 서버 안에서 실행합니다. 대상은 `window`, `app`, `display` 중 정확히 하나로 지정합니다. 둘 이상 주거나 모두 생략하면 아무것도 실행하지 않고 `invalid_arguments`를 돌려줍니다.
 
@@ -223,6 +225,9 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `items[].id` | 실패 보고에 그대로 돌려줍니다. 생략하면 항목의 순번입니다. |
 | `items[].steps` | 순서대로 실행할 단계입니다. 아래 표를 참고하세요. |
 | `items[].expect` | 단계를 모두 마친 뒤 확인할 조건입니다. |
+| `vars` | 계획에서 `${이름}`으로 쓸 값입니다(예: `{"note": "7월"}`). 값은 글자, 숫자, 불리언이나 한 단계 객체입니다. `unordered`와는 함께 쓸 수 없습니다. |
+| `saveAs` | 모든 항목이 성공하면 이 이름으로 계획을 저장합니다. |
+| `plan` | `items` 대신 저장한 계획을 이름으로 실행합니다. |
 | `settleMs` | `expect`가 참이 될 때까지 기다리는 최대 시간입니다. 기본값은 1000 ms이고 60000 ms까지 쓸 수 있으며, 10 ms 간격으로 다시 읽습니다. |
 | `stopOnMismatch` | `true`이면 처음 실패한 항목에서 멈춥니다. 기본값은 `false`입니다. `unordered`와 함께 쓰면 새 항목을 시작하지 않을 뿐, 이미 시작한 항목은 끝까지 실행될 수 있습니다. |
 | `unordered` | `true`이면 서로 독립인 항목을 최대 12개까지 동시에 실행합니다. 항목 안에서는 단계와 `expect`의 순서를 지킵니다. 대상은 `window`나 `app`이어야 하고 단계는 `menu`가 없는 접근성 `press`와 `setValue`만 쓸 수 있으며, 변수와 `optional: true`는 쓸 수 없습니다. 어기면 `invalid_arguments`입니다. 실패는 항목 순서로 보고합니다. 기본값은 `false`입니다. |
@@ -230,6 +235,40 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | `showCursor` | `true`이면 포인터 단계와 접근성 `press`의 위치에 실제 포인터와 별개인 커서를 보여 줍니다. 클릭은 이 커서를 통과하고, 서버가 찍는 이미지에는 나오지 않습니다. 환경 변수 `A11Y_AUTOPILOT_CURSOR=1`로 항상 켤 수 있습니다. 기본값은 `false`입니다. 모양과 동작은 아래 `desktop_annotate`의 「커서 표시」를 참고하세요. |
 | `waitForIdleMs` | 점유를 시작하기 전에 사용자의 입력이 이 시간 동안 없었는지 확인합니다. 기본값은 0(기다리지 않음)이고 60000까지 쓸 수 있습니다. 아래 「점유의 시작과 종료」를 참고하세요. |
 | `idleTimeoutMs` | `waitForIdleMs`의 조건을 기다리는 최대 시간입니다. 기본값은 30000이고 60000까지 쓸 수 있습니다. |
+
+#### 계획 저장과 재실행
+
+반복하는 작업은 계획을 한 번 저장해 두고 이름으로 실행합니다. 모델이 창을 관찰하고 계획을 다시 쓰는 시간이 없어집니다.
+
+```json
+{"app": "정산", "vars": {"note": "6월"}, "saveAs": "월말 정산", "items": [
+  {"steps": [{"op": "if", "when": {"target": {"role": "checkbox", "name": "마감"}, "state": "unchecked"},
+              "then": [{"op": "press", "target": {"role": "checkbox", "name": "마감"}}]},
+             {"op": "setValue", "target": {"name": "메모"}, "value": "${note}"}],
+   "expect": {"target": {"name": "메모"}, "equals": "${note}"}}
+]}
+```
+
+```json
+{"plan": "월말 정산", "vars": {"note": "7월"}}
+```
+
+모델 없이 터미널, 단축키나 예약 작업에서도 실행할 수 있습니다.
+
+```sh
+a11y-autopilot run "월말 정산" note=7월      # 결과를 JSON으로 출력합니다. 모든 항목이 성공했을 때만 종료 상태가 0입니다
+a11y-autopilot plans                         # 저장한 계획과 변수의 기본값
+a11y-autopilot plans delete "월말 정산"
+```
+
+- 저장되면 결과에 `saved`가, 저장되지 않으면 `notSaved`에 이유가 나옵니다. 저장하지 못해도 계획 자체는 실행합니다. 같은 이름의 계획은 새 계획으로 바뀝니다.
+- 다른 서버 프로세스에서도 쓸 수 있도록 `window`는 앱 이름으로, `ref`는 역할과 이름으로 바꾸어 저장합니다. 그래서 역할과 이름이 하나뿐이 아닌 ref나 스크린샷 좌표가 들어 있는 계획, 비공개 데스크톱에서 실행한 계획은 저장하지 않습니다.
+- `vars`에 준 값은 기본값으로 저장됩니다. 실행할 때는 바꿀 변수만 줍니다. 저장한 계획에 없는 변수를 주면 아무것도 실행하지 않고 `invalid_arguments`를 돌려줍니다. 명령줄에서 준 값은 글자로 전달됩니다.
+- `plan`과 함께 `window`나 `app`, `settleMs` 등을 주면 저장된 값 대신 씁니다. `items`와 `saveAs`는 함께 줄 수 없습니다.
+- 재실행도 처음과 같은 안전 장치와 `expect` 검사를 거칩니다. 화면이 바뀌어 요소를 찾지 못하면 그 항목이 실패로 나옵니다.
+- 반복할 계획에서 체크박스는 위 예시처럼 `if`로 꺼져 있을 때만 `press`합니다. 조건 없이 `press`하면 이미 켜져 있을 때 꺼집니다. Linux에서는 `setValue`에 `true`를 주어도 되지만 macOS의 AppKit 체크박스는 `setValue`를 받지 않습니다.
+- 계획은 `$XDG_DATA_HOME/a11y-autopilot/plans`(기본 `~/.local/share` 아래)에 사용자만 읽을 수 있는 JSON 파일로 저장합니다. 입력한 글자가 그대로 들어가므로 비밀 값이 있는 계획은 저장하지 않습니다. `A11Y_AUTOPILOT_ALLOW_SECURE_INPUT=1`이면 서버가 저장을 거절합니다.
+- `run`은 실행한 프로그램의 데스크톱 세션과 권한을 씁니다. macOS에서는 터미널처럼 명령을 실행하는 앱에 손쉬운 사용 권한이 있어야 합니다.
 
 접근성으로 하는 단계의 `op`는 다음과 같습니다. 물음표가 붙은 필드는 생략할 수 있습니다. 모든 단계에는 `optional: true`를 붙일 수 있습니다(아래 「분기, 반복과 변수」).
 
@@ -329,7 +368,8 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 | 오류 | 의미 |
 | --- | --- |
 | `invalid_arguments` | 대상을 둘 이상 주었거나 모두 생략했거나, 계획의 형식이 맞지 않습니다. 빈 문자열도 거절합니다. |
-| `no_window` | `app`에 맞는 창이 없습니다. 예: `no window found for app 'Calc'`. |
+| `no_window` | `app`에 맞는 창이 없습니다. 메시지에 열려 있는 창의 id, 제목, 앱 이름이 12개까지 들어 있으므로 `desktop_windows`를 부르지 않고 바로 고쳐서 호출할 수 있습니다. |
+| `unknown_plan` | `plan`에 맞는 저장된 계획이 없습니다. 메시지에 저장된 계획의 이름이 들어 있습니다. |
 | `ambiguous_window` | `app`에 맞는 창이 둘 이상입니다. 메시지에 후보 창의 id와 제목이 들어 있으므로, 그 id를 `window`로 주고 다시 호출합니다. 예: `app 'Calculator' matches 2 windows: w1 "Calculator" (Calculator), w3 "Scientific" (Calculator); nothing was run, call again with window set to one of these ids`. |
 | `forbidden_app` | `app`이 안전 정책이 거절하는 앱입니다. |
 | `unknown_display`, `no_display` | `display`에 맞는 화면이 없습니다. |
@@ -832,6 +872,12 @@ omp는 `~/.omp/agent/mcp.json`의 `mcpServers`에 등록합니다(기존 항목�
 }
 ```
 
+omp 19.8.14는 도구 정의를 저장해 두고 30일 동안 씁니다. 그래서 바이너리를 새로 설치해도 다음 세션의 첫 턴에는 옛 정의가 보입니다. 저장한 정의는 `env`가 바뀌면 다시 읽으므로, 다음처럼 바이너리의 체크섬을 넣어 두면 새로 설치한 뒤 첫 세션부터 새 정의를 씁니다. 서버는 이 변수를 읽지 않습니다.
+
+```json
+"env": {"A11Y_AUTOPILOT_BUILD": "!cksum < /절대/경로/a11y-autopilot"}
+```
+
 pi는 MCP 클라이언트를 내장하지 않으므로 MCP 어댑터 확장이 필요합니다. 어댑터가 읽는 설정 파일의 위치와 키 이름은 어댑터마다 다를 수 있어서 이 저장소에서는 확인하지 않았습니다. 일반적인 `mcpServers` 형식은 위 예시와 같습니다.
 
 KDE Wayland에서 `desktop_screenshot`을 쓰려면 등록한 바이너리로 `a11y-autopilot install`을 한 번 실행합니다. 점유를 처음 쓸 때 데스크톱이 묻는 창까지 없애려면 `--allow-input`을 붙입니다(아래 「필요한 권한」).
@@ -1146,6 +1192,21 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 
 ## 측정 결과
 
+### 모델을 포함한 전체 시간
+
+GTK 3 시험 앱에서 체크박스 10개를 켜고 입력란 하나를 채운 뒤 결과를 확인하는 작업입니다. 사용자가 지시한 때부터 답을 받을 때까지의 시간이며, rogallyx의 격리 KWin 세션에서 쟀습니다. 에이전트는 omp 19.8.14의 Sonnet 5.5 low입니다. 매번 앱의 상태 파일로 결과를 확인했습니다.
+
+| 방식 | 중앙값 | 범위 | 횟수 | 배율 |
+| --- | ---: | ---: | ---: | ---: |
+| 에이전트가 처음부터 계획(이전 버전 `39b1fe6`) | 18.3초 | 11.8~61.6초 | 5 | 1배 |
+| 에이전트가 처음부터 계획(오류 메시지에 창 목록 추가) | 13.6초 | 11.6~14.9초 | 5 | 1.3배 |
+| 에이전트가 저장한 계획을 `plan`으로 실행 | 7.0초 | 5.1~10.9초 | 5 | 2.6배 |
+| 모델 없이 `a11y-autopilot run` | 0.032초 | 0.026~0.089초 | 20 | 570배 |
+
+macOS에서는 저장한 계획의 실행이 더 오래 걸립니다. Mac Studio의 AppKit 시험 앱에서 같은 종류의 작업(체크박스 10개를 `if`와 `press`로 켜고 입력란 하나를 채움)을 `a11y-autopilot run`으로 실행하면 중앙값 1.7초(1.7~1.9초, 5회)였습니다. macOS에서 에이전트가 처음부터 하는 시간은 재지 않았습니다.
+
+에이전트를 거치면 모델이 답을 만드는 시간이 대부분입니다. 저장한 계획의 실행 자체는 MCP 호출 한 번에 11~15 ms였습니다. 횟수가 적고 모델 응답 시간의 편차가 크므로 1.3배는 참고값입니다. 이전 버전의 61.6초에는 에이전트가 홈 폴더 전체에서 파일을 찾느라 쓴 47초가 들어 있습니다.
+
 ### omp `computer`와 비교
 
 같은 시험 앱에서 같은 작업을 omp 19.8.14의 `computer`와 이 서버로 번갈아 실행했습니다(`scripts/compare_computer.py`). `computer`는 모델 없이 JS Eval 안에서 바로 실행했고, 이 서버는 MCP 왕복 시간을 쟀습니다. macOS는 Mac Studio의 실제 데스크톱, X11(Openbox)과 KWin은 격리 세션입니다. 항목마다 7회(macOS에서 점유하는 항목과 시험 창을 앞에 두는 항목은 5회)씩 실행했습니다. 값은 성공한 실행의 중앙값(ms, `computer` → 이 서버)이고, 일부만 성공했으면 성공한 횟수를 괄호에 적었습니다.
@@ -1315,6 +1376,8 @@ src/
   main.rs                 진입점(--version, --help, stdio 서버)
   lib.rs
   mcp.rs                  MCP stdio: JSON-RPC, 취소 알림, 종료 처리
+  plans.rs, plans/        desktop_run 계획의 저장과 재실행
+  cli.rs                  모델 없이 저장한 계획을 다루는 `run`, `plans`
   tools.rs                도구 목록과 호출, 결과 포장
   tools/
     schema.rs             tools/list에 싣는 설명과 JSON Schema

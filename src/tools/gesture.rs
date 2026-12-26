@@ -8,8 +8,9 @@ use super::{Content, ToolOutput};
 use crate::backend::Backend;
 use crate::cancel::CancelToken;
 use crate::engine::held::{ControlCommand, GestureCommand, Held};
-use crate::engine::plan::{parse_gesture_steps, parse_run_args, WindowRef};
+use crate::engine::plan::{parse_gesture_steps, WindowRef};
 use crate::engine::{Engine, GestureScreenshot, RunReport, ToolError};
+use crate::plans::{self, Draft};
 
 type Result = std::result::Result<ToolOutput, ToolError>;
 
@@ -20,8 +21,9 @@ pub(crate) fn call_session<B: Backend>(
     cancel: &CancelToken,
 ) -> Option<ToolOutput> {
     let result = match name {
-        "desktop_run" => parse_run_args(value).map_err(invalid)
-            .and_then(|args| Held::run(engine, args, cancel)).map(run_output),
+        "desktop_run" => plans::prepare(engine, value).and_then(|(args, draft)| {
+            Held::run(engine, args, cancel).map(|report| run_output(report, draft))
+        }),
         "desktop_gesture" => gesture(engine, value, cancel),
         "desktop_control" => control(engine, value, cancel),
         _ => return super::desktop::call(engine, name, value, cancel),
@@ -29,8 +31,11 @@ pub(crate) fn call_session<B: Backend>(
     Some(result.unwrap_or_else(|err| ToolOutput::error(&err)))
 }
 
-pub(super) fn run_output(mut report: RunReport) -> ToolOutput {
-    let value = report.to_json();
+pub(super) fn run_output(mut report: RunReport, draft: Option<Draft>) -> ToolOutput {
+    let mut value = report.to_json();
+    if let Some(draft) = draft {
+        draft.finish(&report, &mut value);
+    }
     image_output(value, std::mem::take(&mut report.screenshots), report.stopped.is_some())
 }
 

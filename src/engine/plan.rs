@@ -14,6 +14,8 @@ use crate::keys::{Key, KeyCombo, Modifiers};
 mod flow;
 mod gesture;
 
+use std::collections::BTreeMap;
+
 pub(crate) use flow::{MAX_STEPS, parse_find};
 pub use flow::{Assignment, FlowOp, Keys, Predicate, Repeat, Source, Template};
 pub use gesture::{parse_gesture_steps, GestureMove, GestureStep};
@@ -350,6 +352,8 @@ pub enum RunObserve {
 #[derive(Debug, Clone)]
 pub struct RunArgs {
     pub window: WindowRef,
+    /// Variables that have a value before the first step.
+    pub vars: BTreeMap<String, Value>,
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
@@ -1093,7 +1097,10 @@ pub(crate) fn parse_run_args_for(v: &Value, takeover: crate::policy::Takeover) -
         (None, None, Some(d)) => WindowRef::Display(d),
         _ => return Err("window/app/display: give exactly one of window (e.g. w1), app, or display (a display id or active)".into()),
     };
-    let mut parser = flow::Parser::new(matches!(window, WindowRef::Display(_)), automatic_delivery);
+    let vars = optional(o, "vars", |v| flow::variables(v, "vars"))?.unwrap_or_default();
+    let mut parser = flow::Parser::new(
+        matches!(window, WindowRef::Display(_)), automatic_delivery, vars.keys().cloned().collect(),
+    );
     let items = o
         .get("items")
         .and_then(Value::as_array)
@@ -1132,6 +1139,7 @@ pub(crate) fn parse_run_args_for(v: &Value, takeover: crate::policy::Takeover) -
     };
     Ok(RunArgs {
         window,
+        vars,
         items,
         settle_ms,
         stop_on_mismatch,

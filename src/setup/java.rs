@@ -8,6 +8,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
 
+use super::xdg_home;
+
 const WRAPPER: &str = "java-atk-wrapper.jar";
 const NATIVE: &str = "libatk-wrapper.so";
 const AGENT: &str = "java-access.jar";
@@ -19,15 +21,6 @@ const LIBRARIES: &str = "LD_LIBRARY_PATH";
 const ENV_FILE: &str = "80-a11y-autopilot-java.conf";
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
-
-fn xdg_home(key: &str, default: &str) -> Option<PathBuf> {
-    let absolute = |key| {
-        env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    absolute(key).or_else(|| absolute("HOME").map(|p| p.join(default)))
-}
 
 fn bridge_dir() -> Option<PathBuf> {
     Some(xdg_home("XDG_DATA_HOME", ".local/share")?.join("a11y-autopilot/java"))

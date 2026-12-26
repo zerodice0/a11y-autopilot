@@ -362,8 +362,8 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub(super) fn new(display: bool, automatic_delivery: bool) -> Self {
-        Self { display, automatic_delivery, maybe_window: !display, names: HashSet::new() }
+    pub(super) fn new(display: bool, automatic_delivery: bool, names: HashSet<String>) -> Self {
+        Self { display, automatic_delivery, maybe_window: !display, names }
     }
 
     pub(super) fn predicate(&self, v: &Value, p: &str) -> Result<Predicate, String> {
@@ -524,6 +524,21 @@ fn binding(o: &Obj, p: &str) -> Result<String, String> {
         return Err(format!("{p}.as: expected a variable name (letters, digits or underscore; not starting with a digit)"));
     }
     Ok(name.into())
+}
+
+pub(super) fn variables(v: &Value, p: &str) -> Result<BTreeMap<String, Value>, String> {
+    object(v, p)?
+        .iter()
+        .map(|(name, value)| {
+            if !identifier(name) {
+                return Err(format!("{p}.{name}: expected a variable name (letters, digits or underscore; not starting with a digit)"));
+            }
+            if !flat_value(value) {
+                return Err(format!("{p}.{name}: expected a scalar or a flat object"));
+            }
+            Ok((name.clone(), value.clone()))
+        })
+        .collect()
 }
 
 fn flat_value(v: &Value) -> bool {

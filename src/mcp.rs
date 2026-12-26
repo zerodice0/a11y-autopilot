@@ -34,6 +34,7 @@ const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(2);
 const INSTRUCTIONS: &str = "Operate desktop apps through accessibility first. If the target app has one window, name it directly; otherwise use desktop_windows and pass the window id. \
 Use desktop_observe for the tree, desktop_find for particular controls, and desktop_run to batch actions and verify their results. \
 When a control is not exposed, use desktop_screenshot and pass pixels of its frame to desktop_run. Real pointer and keyboard input always requires an explicit delivery mode. \
+When a task will be repeated, pass saveAs to desktop_run with the changing values in vars; next time pass only plan and vars, without observing first. desktop_info lists saved plans. \
 Use desktop_record to sample changes over time, or to record system playback if enabled by the server operator. \
 Password managers, system security prompts and secure field values are off limits.";
 

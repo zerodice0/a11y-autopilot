@@ -9,7 +9,6 @@ use super::{Content, ToolOutput};
 use crate::backend::{wait_for_window_change, Backend, WindowInfo, WindowWatch};
 use crate::cancel::CancelToken;
 use crate::engine::find::{ElementSearch, WindowFilter};
-use crate::engine::plan::parse_run_args;
 use crate::engine::{
     rect_json, Engine, ObserveOptions, Screenshot, ToolError, WindowRow, DEFAULT_IMAGE_SIZE,
 };
@@ -234,6 +233,11 @@ fn info<B: Backend>(engine: &Engine<B>, args: &Args<'_>) -> ToolResult {
     if let Some(secure) = capabilities.secure_input {
         value["secureInput"] = json!(secure);
     }
+    match crate::plans::Store::new(&engine.cfg.plans_dir).names() {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => value["plans"] = json!(names),
+        Err(e) => warnings.push(e.message),
+    }
     if !warnings.is_empty() {
         value["warnings"] = json!(warnings);
     }
@@ -395,9 +399,9 @@ fn menu<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -
 }
 
 fn run<B: Backend>(engine: &Engine<B>, args: &Value, cancel: &CancelToken) -> ToolResult {
-    let plan = parse_run_args(args).map_err(invalid)?;
+    let (plan, draft) = crate::plans::prepare(engine, args)?;
     let report = engine.run(&plan, cancel)?;
-    Ok(super::gesture::run_output(report))
+    Ok(super::gesture::run_output(report, draft))
 }
 
 fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelToken) -> ToolResult {

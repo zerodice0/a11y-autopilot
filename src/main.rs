@@ -12,12 +12,16 @@ use a11y_autopilot::setup::{self, Command};
 const USAGE: &str =
     "a11y-autopilot: MCP server (stdio) that drives desktop apps through accessibility APIs.
 
-Usage: a11y-autopilot [install [--allow-input | --java [--all-apps]] | uninstall [--java] | status [--java] | native-host | banner | --help | --version]
+Usage: a11y-autopilot [install [--allow-input | --java [--all-apps]] | uninstall [--java] | status [--java] | native-host | run <plan> [variable=value ...] | plans [delete <plan>] | banner | --help | --version]
 
 Without arguments the server speaks MCP (JSON-RPC 2.0, one message per line) on
 stdin/stdout. Register it in an MCP client as a stdio server; see README.md.
 
 Commands:
+  run         Run a plan that desktop_run saved with saveAs, without a model. variable=value
+              replaces a default of the plan. Prints the result as JSON; exits with status 0
+              only when every item passed.
+  plans       List the saved plans and their variables, or delete one.
   install     Linux: let the desktop portal recognize this server and allow it to take
               screenshots without a confirmation prompt (a desktop entry and a stored
               permission). macOS: show which permissions this process inherited and where
@@ -77,6 +81,8 @@ fn main() -> ExitCode {
         Some(origin) if origin.starts_with("chrome-extension://") => {
             return browser::host::run(Some(origin));
         }
+        Some("run") => return a11y_autopilot::cli::run(args),
+        Some("plans") => return a11y_autopilot::cli::plans(args),
         Some("install") => Some(Command::Install),
         Some("uninstall") => Some(Command::Uninstall),
         Some("status") => Some(Command::Status),

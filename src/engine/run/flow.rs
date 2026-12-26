@@ -51,6 +51,10 @@ impl<E> Default for PlanFlow<E> {
 }
 
 impl<E> PlanFlow<E> {
+    pub(super) fn bind_values(&mut self, values: &BTreeMap<String, Value>) {
+        self.bindings.extend(values.iter().map(|(name, value)| (name.clone(), Binding::Literal(value.clone()))));
+    }
+
     pub(super) fn bind_read(&mut self, name: String) {
         self.bindings.insert(name, Binding::Read);
     }

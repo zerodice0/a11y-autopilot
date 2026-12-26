@@ -13,6 +13,7 @@ pub mod backend;
 pub mod banner;
 pub mod browser;
 pub mod cancel;
+pub mod cli;
 pub mod engine;
 pub mod image;
 pub mod keys;
@@ -20,6 +21,7 @@ pub mod lock;
 pub mod mcp;
 #[doc(hidden)]
 pub mod overlay;
+mod plans;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod private;

@@ -2390,6 +2390,7 @@ fn run_by_app_without_a_matching_window_fails() {
         let err = e.run(&args, &CancelToken::new()).unwrap_err();
         assert_eq!(err.code, "no_window", "{app}");
         assert!(err.message.contains(app), "{}", err.message);
+        assert!(err.message.contains("w1 \"Calculator\" (Calculator)"), "{}", err.message);
     }
     assert!(e.backend.log().is_empty());
 }

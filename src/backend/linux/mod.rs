@@ -15,6 +15,7 @@ mod native;
 mod password;
 pub mod permission_store;
 pub mod portal;
+pub mod session_env;
 mod stream;
 #[cfg(test)]
 mod test_peer;
@@ -70,7 +71,7 @@ pub const APP_ID: &str = "io.github.zerodice0.A11yAutopilot";
 /// Longest text read from a text element, in characters.
 const MAX_TEXT_CHARS: i32 = 4096;
 const NO_DISPLAY: &str =
-    "no display is set (WAYLAND_DISPLAY or DISPLAY), so there is no desktop to work with";
+    "no display is set (WAYLAND_DISPLAY or DISPLAY) and none was found when the server started, so there is no desktop to work with; if one is running now, restart the server";
 /// How long to wait for the screenshot portal before giving up.
 const SCREENSHOT_WAIT: Duration = Duration::from_secs(15);
 

@@ -1164,7 +1164,8 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 
 ### Linux
 
-- 세션의 종류는 환경 변수로 정합니다. `WAYLAND_DISPLAY`가 있으면 `DISPLAY`(XWayland)가 있어도 Wayland로 봅니다. 둘 다 없으면 접근성 도구만 쓸 수 있습니다.
+- 세션의 종류는 환경 변수로 정합니다. `WAYLAND_DISPLAY`가 있으면 `DISPLAY`(XWayland)가 있어도 Wayland로 봅니다.
+- 둘 다 없으면 서버와 `run` 명령은 시작할 때 systemd 사용자 관리자에 등록된 화면 변수를 한 번 읽어 씁니다. 그래서 컴포지터보다 먼저 뜬 서비스, SSH, 예약 작업에서 실행해도 지금 떠 있는 데스크톱을 조작합니다. 화면의 소켓에 실제로 연결될 때만 쓰며, 세션 버스에 systemd가 없는 격리 환경에서는 쓰지 않습니다. 찾지 못하면 접근성 도구만 쓸 수 있습니다. 서버가 시작된 뒤에 로그인한 데스크톱은 서버를 다시 시작해야 쓸 수 있습니다. gamescope처럼 화면 변수를 systemd에 등록하지 않는 세션에서는 `DISPLAY`를 직접 줍니다.
 - `background` 입력은 Wayland에서는 접근성 동작으로 바꿀 수 있는 것만 되고, X11에서는 Openbox와 일부 툴킷에서만 그 밖의 입력도 됩니다(위 「background 입력(Linux)」). Qt에 별도 장치로 입력을 보내면 사용자의 포커스가 바뀌고 X 서버가 비정상 종료한 시험 결과가 있어서, Qt 창에는 보내지 않습니다.
 - Wayland에서는 전역 입력 감시가 불가능해서 점유가 아닌 실행 중에는 사용자의 입력을 감지하지 못하고, Esc 두 번으로도 멈출 수 없습니다. X11의 감지에는 XInput2가 필요합니다.
 - 콤보 상자를 `press`로 열면 사용자의 키보드를 가로챌 수 있으므로 거절합니다(Chromium 제외). `setValue`에 옵션 이름을 주거나 `press`에 `menu: ["옵션"]`을 붙이면 열지 않고 고릅니다. GTK 4와 Qt의 닫힌 콤보 상자는 이 방법으로도 고를 수 없어 거절합니다.
@@ -1439,6 +1440,7 @@ src/
       exported_menu.rs    D-Bus로 내보낸 메뉴(KDE, GTK)
       stream.rs, audio.rs, overlay.rs  프레임 녹화, 시스템 오디오, 주석과 커서 창
       wake.rs             세션의 접근성 켜기
+      session_env.rs      화면 변수 없이 시작했을 때 사용자의 데스크톱 찾기
       native.rs           접근성에 없는 창을 찾아 접근성 창과 맞추기
       password.rs         비밀번호 필드 찾기
       portal.rs, permission_store.rs  스크린샷 포털과 앱 ID 등록, 포털 권한 저장소

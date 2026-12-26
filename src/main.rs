@@ -61,10 +61,20 @@ fn private_generation(value: Option<String>) -> Option<u64> {
         .map(std::num::NonZeroU64::get)
 }
 
+/// Only for the commands that drive the user's desktop. The internal ones are
+/// started by a server and work with the environment it gives them.
+fn adopt_desktop_session() {
+    #[cfg(target_os = "linux")]
+    a11y_autopilot::backend::linux::session_env::adopt();
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = match args.next().as_deref() {
-        None => None,
+        None => {
+            adopt_desktop_session();
+            None
+        }
         Some("--version" | "-V") => {
             println!("{} {}", mcp::SERVER_NAME, mcp::SERVER_VERSION);
             return ExitCode::SUCCESS;
@@ -81,7 +91,10 @@ fn main() -> ExitCode {
         Some(origin) if origin.starts_with("chrome-extension://") => {
             return browser::host::run(Some(origin));
         }
-        Some("run") => return a11y_autopilot::cli::run(args),
+        Some("run") => {
+            adopt_desktop_session();
+            return a11y_autopilot::cli::run(args);
+        }
         Some("plans") => return a11y_autopilot::cli::plans(args),
         Some("install") => Some(Command::Install),
         Some("uninstall") => Some(Command::Uninstall),

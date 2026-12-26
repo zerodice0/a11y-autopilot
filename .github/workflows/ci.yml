@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            rust: '1.99.1'
+          - name: macOS
+            os: macos-15
+            rust: '1.100.1'
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          # The Wayland keymap test loads libxkbcommon and uses its xkb-data dependency.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon0
+
+      - name: Install Rust and Clippy
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+            XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/a11y-runtime.XXXXXX")
+            export XDG_RUNTIME_DIR
+            trap 'rmdir -- "$XDG_RUNTIME_DIR"' EXIT
+          fi
+          cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings

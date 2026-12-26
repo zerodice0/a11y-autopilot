@@ -1338,6 +1338,8 @@ Mac Studio의 AppKit 시험 앱에서 `if`와 `press`로 체크박스 10개를 �
 
 ## 검증 방법
 
+GitHub Actions는 `main`에 푸시하거나 풀 리퀘스트를 열거나 갱신하면 Linux(Rust 1.99)와 macOS(Rust 1.100)에서 `cargo test --locked`와 `cargo clippy --locked --all-targets -- -D warnings`를 실행합니다. 실제 데스크톱이나 접근성 권한이 필요한 테스트는 실행하지 않습니다.
+
 기본 `cargo test`는 GUI 없이 가짜 백엔드로 엔진을 검증합니다. 기대값 불일치, `stale_ref`, 취소, 입력 잠금 대기, 금지 앱, 비밀번호 필드, ref 유지, diff, 프로토콜 처리를 다룹니다. 실제 데스크톱이 필요한 검증은 기본 실행에서 빠져 있습니다.
 
 ```sh

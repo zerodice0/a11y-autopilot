@@ -338,21 +338,37 @@ pub fn running_apps() -> Vec<AppInfo> {
                 seen.insert(app.pid);
             })
             .collect();
-        for app in &NSWorkspace::sharedWorkspace().runningApplications() {
-            let pid = app.processIdentifier() as u32;
-            if seen.contains(&pid) || pid == std::process::id() {
-                continue;
-            }
-            if app.activationPolicy() != NSApplicationActivationPolicy::Prohibited
-                || app.bundleIdentifier().is_some_and(|id| {
-                    let id = id.to_string();
-                    id.eq_ignore_ascii_case("com.apple.UserNotificationCenter")
-                        || id.eq_ignore_ascii_case("com.apple.coreservices.uiagent")
+        let workspace_only: Vec<_> = NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|app| {
+                let pid = app.processIdentifier() as u32;
+                !seen.contains(&pid) && pid != std::process::id()
+            })
+            .collect();
+        // Launch Services metadata is relatively expensive in a cold process.
+        // Keep the full workspace pass: some apps expose AX windows without a
+        // corresponding Quartz surface. Preserve the original app order.
+        let workspace_apps = super::ordered_queries(
+            &workspace_only,
+            (workspace_only.len() / 8).min(8),
+            |app| {
+                autoreleasepool(|_| {
+                    if app.activationPolicy() != NSApplicationActivationPolicy::Prohibited
+                        || app.bundleIdentifier().is_some_and(|id| {
+                            let id = id.to_string();
+                            id.eq_ignore_ascii_case("com.apple.UserNotificationCenter")
+                                || id.eq_ignore_ascii_case("com.apple.coreservices.uiagent")
+                        })
+                    {
+                        running_info(app)
+                    } else {
+                        None
+                    }
                 })
-            {
-                result.extend(running_info(&app));
-            }
-        }
+            },
+        );
+        result.extend(workspace_apps.into_iter().flatten());
         result
     })
 }

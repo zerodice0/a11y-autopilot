@@ -510,8 +510,7 @@ fn woken_content_ready(window: AxElement, wait_for_web_area: bool, deadline: Ins
     false
 }
 
-/// Use a bounded number of AX clients and preserve caller order. AX replies
-/// can overlap even when one application's handler runs on its main thread.
+/// Overlap independent requests to macOS while preserving caller order.
 fn ordered_queries<I: Sync, O: Send>(
     input: &[I],
     workers: usize,

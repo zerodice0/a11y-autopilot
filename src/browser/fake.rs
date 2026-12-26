@@ -87,6 +87,8 @@ impl PageNode {
 
 /// The fixture page of the live checks, as an in-memory model.
 pub struct FakePage {
+    pub tab: i64,
+    pub url: String,
     pub nodes: Vec<PageNode>,
     /// One entry per request: `snapshot`, `read:<backend>`, `act:<op>:<backend or ->`, ...
     pub log: Vec<String>,
@@ -128,6 +130,8 @@ pub fn page() -> FakePage {
     nodes[9].disabled = true;
     nodes[10].checked = Some(Tri::Off);
     FakePage {
+        tab: TAB,
+        url: "http://127.0.0.1:8765/".into(),
         nodes,
         log: Vec::new(),
         events: VecDeque::new(),
@@ -207,6 +211,9 @@ impl FakePage {
         if n.disabled {
             return Err(RemoteError::new("disabled", "disabled"));
         }
+        if n.secure && matches!(op.as_str(), "fill" | "type") {
+            return Err(RemoteError::new("secure_field", "the element is a password field"));
+        }
         match op.as_str() {
             "click" => {
                 if let Some(p) = n.pressed {
@@ -236,13 +243,13 @@ impl FakePage {
     /// Answers a request the way the extension does.
     pub fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RemoteError> {
         if method != "tabs" {
-            assert_eq!(params["tab"], TAB, "every request names the tab");
+            assert_eq!(params["tab"], self.tab, "every request names the tab");
         }
         match method {
             "tabs" => {
                 let mut tabs = vec![json!({
-                    "tab": TAB, "window": 1, "title": "Media tester",
-                    "url": "http://127.0.0.1:8765/", "active": true
+                    "tab": self.tab, "window": 1, "title": "Media tester",
+                    "url": self.url, "active": true
                 })];
                 tabs.extend(self.other_tabs.iter().cloned());
                 Ok(json!({ "tabs": tabs }))
@@ -254,9 +261,7 @@ impl FakePage {
             "snapshot" => {
                 self.log.push("snapshot".into());
                 let nodes: Vec<Value> = self.nodes.iter().map(|n| n.to_json(true)).collect();
-                Ok(
-                    json!({"url": "http://127.0.0.1:8765/", "title": "Media tester", "nodes": nodes}),
-                )
+                Ok(json!({"url": self.url, "title": "Media tester", "nodes": nodes}))
             }
             "read" => {
                 let backend = params["backend"].as_i64().unwrap();
@@ -297,7 +302,7 @@ impl FakePage {
                 {
                     let (_, reason) = self.detach_after_acts.take().unwrap();
                     self.events
-                        .push_back(RelayEvent::Detached { tab: TAB, reason });
+                        .push_back(RelayEvent::Detached { tab: self.tab, reason });
                 }
                 result
             }

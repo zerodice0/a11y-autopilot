@@ -180,6 +180,53 @@ fn template_parts(s: &str, regex: bool) -> Vec<Part> {
     parts
 }
 
+fn render_parts<'a>(
+    parts: &[Part],
+    regex: bool,
+    lookup: &mut impl FnMut(&str, Option<&str>) -> Option<Cow<'a, str>>,
+) -> Result<String, String> {
+    let mut expanded = String::new();
+    for part in parts {
+        match part {
+            Part::Text(s) => expanded.push_str(s),
+            Part::Var(name, field) => {
+                let item = lookup(name, field.as_deref()).ok_or_else(|| {
+                    field.as_ref().map_or_else(|| name.clone(), |f| format!("{name}.{f}"))
+                })?;
+                if regex {
+                    expanded.push_str(&regex::escape(&item));
+                } else {
+                    expanded.push_str(&item);
+                }
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+/// Expand a static variable template, borrowing text that has no template.
+pub(crate) fn interpolate<'a>(
+    text: &'a str,
+    vars: &Obj,
+    regex: bool,
+) -> Result<Cow<'a, str>, String> {
+    let parts = template_parts(text, regex);
+    if parts.is_empty() {
+        return Ok(Cow::Borrowed(text));
+    }
+    render_parts(&parts, regex, &mut |name, field| {
+        let value = vars.get(name)?;
+        match field.map_or(Some(value), |field| value.get(field))? {
+            Value::String(s) => Some(Cow::Borrowed(s)),
+            Value::Number(n) => Some(Cow::Owned(n.to_string())),
+            Value::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+            Value::Null => Some(Cow::Borrowed("null")),
+            _ => None,
+        }
+    })
+    .map(Cow::Owned)
+}
+
 impl Template {
     fn mentions_field(&self, name: &str, field: &str) -> bool {
         self.slots.iter().flat_map(|slot| &slot.parts).any(|part| {
@@ -193,22 +240,7 @@ impl Template {
     ) -> Result<Value, String> {
         let mut value = self.input.clone();
         for slot in &self.slots {
-            let mut expanded = String::new();
-            for part in &slot.parts {
-                match part {
-                    Part::Text(s) => expanded.push_str(s),
-                    Part::Var(name, field) => {
-                        let item = lookup(name, field.as_deref()).ok_or_else(|| {
-                            field.as_ref().map_or_else(|| name.clone(), |f| format!("{name}.{f}"))
-                        })?;
-                        if slot.regex {
-                            expanded.push_str(&regex::escape(&item));
-                        } else {
-                            expanded.push_str(&item);
-                        }
-                    }
-                }
-            }
+            let expanded = render_parts(&slot.parts, slot.regex, &mut lookup)?;
             *value.pointer_mut(&slot.pointer).expect("template slot") = Value::String(expanded);
         }
         Ok(value)
@@ -526,19 +558,21 @@ fn binding(o: &Obj, p: &str) -> Result<String, String> {
     Ok(name.into())
 }
 
+pub(crate) fn validate_vars<'a>(v: &'a Value, p: &str) -> Result<&'a Obj, String> {
+    let vars = object(v, p)?;
+    for (name, value) in vars {
+        if !identifier(name) {
+            return Err(format!("{p}.{name}: expected a variable name (letters, digits or underscore; not starting with a digit)"));
+        }
+        if !flat_value(value) {
+            return Err(format!("{p}.{name}: expected a scalar or a flat object"));
+        }
+    }
+    Ok(vars)
+}
+
 pub(super) fn variables(v: &Value, p: &str) -> Result<BTreeMap<String, Value>, String> {
-    object(v, p)?
-        .iter()
-        .map(|(name, value)| {
-            if !identifier(name) {
-                return Err(format!("{p}.{name}: expected a variable name (letters, digits or underscore; not starting with a digit)"));
-            }
-            if !flat_value(value) {
-                return Err(format!("{p}.{name}: expected a scalar or a flat object"));
-            }
-            Ok((name.clone(), value.clone()))
-        })
-        .collect()
+    Ok(validate_vars(v, p)?.iter().map(|(name, value)| (name.clone(), value.clone())).collect())
 }
 
 fn flat_value(v: &Value) -> bool {

@@ -172,6 +172,25 @@ fn wrong_names_and_variables_send_nothing() {
 }
 
 #[test]
+fn a_legacy_desktop_plan_runs_but_a_browser_plan_points_to_its_own_tool() {
+    let d = desk(None);
+    let dir = d.files.path().join("plans");
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = json!({"app": "Ledger", "items": write_note("legacy")});
+    std::fs::write(dir.join("old.json"), legacy.to_string()).unwrap();
+    let played = d.run(json!({"plan": "old"}));
+    assert_eq!(played["done"], 1, "{played}");
+    assert_eq!(d.notes(), "legacy");
+
+    let browser = json!({"kind": "browser", "tab": "https://example.test/", "items": []});
+    std::fs::write(dir.join("browser.json"), browser.to_string()).unwrap();
+    let error = d.run(json!({"plan": "browser"}));
+    assert_eq!(error["error"], "invalid_arguments", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("use browser_run"), "{error}");
+    assert_eq!(d.notes(), "legacy");
+}
+
+#[test]
 fn a_plan_is_private_to_the_user_and_replaced_as_a_whole() {
     use std::os::unix::fs::PermissionsExt;
     let d = desk(None);

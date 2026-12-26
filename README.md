@@ -238,7 +238,7 @@ macOS에서는 메뉴를 읽는 동안 입력 잠금을 쓰고 대상 창을 그
 
 #### 계획 저장과 재실행
 
-반복하는 작업은 계획을 한 번 저장해 두고 이름으로 실행합니다. 모델이 창을 관찰하고 계획을 다시 쓰는 시간이 없어집니다.
+`desktop_run`과 `browser_run`으로 반복하는 작업은 계획을 한 번 저장해 두고 이름으로 실행합니다. 모델이 창이나 탭을 관찰하고 계획을 다시 작성할 필요가 없습니다.
 
 ```json
 {"app": "정산", "vars": {"note": "6월"}, "saveAs": "월말 정산", "items": [
@@ -262,13 +262,13 @@ a11y-autopilot plans delete "월말 정산"
 ```
 
 - 저장되면 결과에 `saved`가, 저장되지 않으면 `notSaved`에 이유가 나옵니다. 저장하지 못해도 계획 자체는 실행합니다. 같은 이름의 계획은 새 계획으로 바뀝니다.
-- 다른 서버 프로세스에서도 쓸 수 있도록 `window`는 앱 이름으로, `ref`는 역할과 이름으로 바꾸어 저장합니다. 그래서 역할과 이름이 하나뿐이 아닌 ref나 스크린샷 좌표가 들어 있는 계획, 비공개 데스크톱에서 실행한 계획은 저장하지 않습니다.
+- 다른 프로세스에서도 실행할 수 있도록 데스크톱 계획의 `window`는 앱 이름으로, 브라우저 계획의 `tab`은 페이지 주소로 바꾸어 저장합니다. `ref`는 해당 역할과 이름을 가진 요소가 하나뿐일 때만 바꾸어 저장합니다. 데스크톱에서는 스크린샷 좌표를 쓰거나 비공개 데스크톱에서 실행한 계획도 저장하지 않습니다.
 - `vars`에 준 값은 기본값으로 저장됩니다. 실행할 때는 바꿀 변수만 줍니다. 저장한 계획에 없는 변수를 주면 아무것도 실행하지 않고 `invalid_arguments`를 돌려줍니다. 명령줄에서 준 값은 글자로 전달됩니다.
-- `plan`과 함께 `window`나 `app`, `settleMs` 등을 주면 저장된 값 대신 씁니다. `items`와 `saveAs`는 함께 줄 수 없습니다.
+- 저장한 계획은 원래 도구에서 `plan`으로 실행합니다. 명령줄의 `run`은 계획의 종류에 맞는 도구를 알아서 선택합니다. `plan`과 함께 `settleMs` 등을 주면 저장된 값 대신 씁니다. 데스크톱의 `window`나 `app`은 바꿀 수 있지만, 브라우저의 `tab`은 바꿀 수 없습니다. `items`와 `saveAs`는 `plan`과 함께 줄 수 없습니다.
 - 재실행도 처음과 같은 안전 장치와 `expect` 검사를 거칩니다. 화면이 바뀌어 요소를 찾지 못하면 그 항목이 실패로 나옵니다.
 - 반복할 계획에서 체크박스는 위 예시처럼 `if`로 꺼져 있을 때만 `press`합니다. 조건 없이 `press`하면 이미 켜져 있을 때 꺼집니다. Linux에서는 `setValue`에 `true`를 주어도 되지만 macOS의 AppKit 체크박스는 `setValue`를 받지 않습니다.
 - 계획은 `$XDG_DATA_HOME/a11y-autopilot/plans`(기본 `~/.local/share` 아래)에 사용자만 읽을 수 있는 JSON 파일로 저장합니다. 입력한 글자가 그대로 들어가므로 비밀 값이 있는 계획은 저장하지 않습니다. `A11Y_AUTOPILOT_ALLOW_SECURE_INPUT=1`이면 서버가 저장을 거절합니다.
-- `run`은 실행한 프로그램의 데스크톱 세션과 권한을 씁니다. macOS에서는 터미널처럼 명령을 실행하는 앱에 손쉬운 사용 권한이 있어야 합니다.
+- 데스크톱 계획을 실행할 때 `run`은 명령을 실행한 프로그램의 데스크톱 세션과 권한을 씁니다. macOS에서는 터미널처럼 명령을 실행하는 앱에 손쉬운 사용 권한이 있어야 합니다. 브라우저 계획은 Chrome 확장과 중계 호스트가 연결되어 있으면 MCP 서버가 없어도 실행할 수 있습니다.
 
 접근성으로 하는 단계의 `op`는 다음과 같습니다. 물음표가 붙은 필드는 생략할 수 있습니다. 모든 단계에는 `optional: true`를 붙일 수 있습니다(아래 「분기, 반복과 변수」).
 
@@ -1041,26 +1041,32 @@ tab 1140900116 "Media tester" · url http://127.0.0.1:52309/browser_page.html ·
 - 비밀번호 입력란은 역할이 `securetextfield`이고 값이 없습니다.
 - `<iframe>` 안의 내용은 읽지 못합니다.
 
-#### `browser_run {tab, items, settleMs?, stopOnMismatch?}`
+#### `browser_run {tab, items, vars?, saveAs?, settleMs?, stopOnMismatch?}` 또는 `browser_run {plan, vars?, settleMs?, stopOnMismatch?}`
 
 계획 전체를 한 번에 실행하고 실패한 항목만 돌려받습니다. 항목, `expect`, `settleMs`, `stopOnMismatch`는 `desktop_run`과 같고, 단계의 `op`와 대상이 다릅니다. 사내 웹앱에서 파일을 열고, 미리보기 모드를 바꾸고, 재생 시각을 정하는 작업은 이렇게 한 번에 실행합니다.
 
 ```json
 {
   "tab": "Media tester",
+  "vars": {"seconds": 12},
+  "saveAs": "제거 결과 미리보기",
   "items": [
     {
-      "id": "제거 결과 12초",
+      "id": "제거 결과 미리보기",
       "steps": [
         {"op": "setFiles", "target": {"role": "button", "name": "이미지·영상 열기"}, "files": "~/Downloads/clip.mp4"},
         {"op": "click", "target": {"role": "button", "name": "제거 결과"}},
-        {"op": "fill", "target": {"role": "spinbutton", "name": "재생 시각(초)"}, "value": 12}
+        {"op": "fill", "target": {"role": "spinbutton", "name": "재생 시각(초)"}, "value": "${seconds}"}
       ],
-      "expect": {"target": {"role": "spinbutton", "name": "재생 시각(초)"}, "equals": "12"}
+      "expect": {"target": {"role": "spinbutton", "name": "재생 시각(초)"}, "equals": "${seconds}"}
     }
   ]
 }
 ```
+
+`{"plan": "제거 결과 미리보기", "vars": {"seconds": 30}}`이나 `a11y-autopilot run "제거 결과 미리보기" seconds=30`으로 다시 실행합니다. `${name}`은 입력할 텍스트, 키, 파일 경로, 요소 이름이나 CSS 선택자, `expect`와 `until`의 비교값에 쓸 수 있습니다. 글자 그대로 `${name}`을 넣으려면 `$${name}`으로 씁니다.
+
+저장할 때 HTTP(S) 탭의 주소에서 쿼리 문자열과 프래그먼트(`#` 뒤)를 제외하고 스킴, 호스트, 포트, 경로를 기록합니다. 주소에 사용자 이름이나 비밀번호가 포함되어 있으면 저장하지 않습니다. 재실행할 때는 같은 주소의 탭이 정확히 하나 열려 있어야 합니다. 제목으로는 찾지 않으며, 쿼리나 프래그먼트만 다른 탭도 같은 페이지로 봅니다. 탭을 찾지 못하거나 여러 개가 일치하면 후보를 알려 주고 아무것도 실행하지 않습니다. `ref`의 역할과 이름이 중복되어 `notSaved`가 나오면 해당 요소만 가리키는 CSS 선택자를 쓰면 됩니다.
 
 단계의 `op`는 다음과 같습니다.
 

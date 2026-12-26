@@ -17,9 +17,12 @@ use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
 use super::plan::{parse_run_args, parse_tab, TabRef, MAX_WAIT_MS};
 use super::policy;
 use super::protocol::TabInfo;
-use super::run::{self, RunConfig, RunReport};
+use super::run::{self, RunConfig};
+use super::saved;
 use crate::cancel::CancelToken;
 use crate::engine::ToolError;
+use crate::plans::{self, Kind, Store};
+use crate::policy::Policy;
 use crate::tools::{Content, ToolOutput};
 
 /// Nodes `browser_observe` prints at most.
@@ -143,9 +146,11 @@ pub fn definitions() -> Vec<Value> {
                         }
                     },
                     "settleMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "How long an expect may take to become true (default 1000)." },
-                    "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." }
-                },
-                "required": ["tab", "items"]
+                    "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." },
+                    "vars": { "type": "object", "description": "Values for ${name} templates." },
+                    "saveAs": { "type": "string", "description": "Save a successful plan by name, or report notSaved." },
+                    "plan": { "type": "string", "description": "Run a saved plan on its unique open page, instead of tab and items (otherwise both are required)." }
+                }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
         }),
@@ -280,7 +285,10 @@ pub fn resolve_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo
 
 /// The tab a call names, if Chrome lets an extension work on it.
 fn operable_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo, ToolError> {
-    let tab = resolve_tab(tabs, spec)?;
+    allowed_tab(resolve_tab(tabs, spec)?)
+}
+
+fn allowed_tab(tab: &TabInfo) -> Result<&TabInfo, ToolError> {
     match policy::restricted_reason(&tab.url) {
         Some(reason) => Err(ToolError::new(
             "restricted_tab",
@@ -292,13 +300,29 @@ fn operable_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo, T
 
 /// Takes the tab's lease, waiting at most `lock_wait` for it, and puts the
 /// debugger on the tab.
-fn open_tab(conn: &mut Conn, tab: &TabInfo, lock_wait: Duration) -> Result<(), ToolError> {
+fn open_tab(
+    conn: &mut Conn,
+    tab: &TabInfo,
+    lock_wait: Duration,
+    page: Option<&str>,
+) -> Result<(), ToolError> {
     conn.call(
         "lock",
         json!({ "tab": tab.tab, "timeoutMs": lock_wait.as_millis() as u64 }),
         lock_wait + SHORT_CALL,
     )
     .map_err(tool_error)?;
+    if let Some(page) = page {
+        // A previous run may have held the lease while tabs changed.
+        let tabs = list_tabs(conn)?;
+        let current = allowed_tab(saved::resolve_page(&tabs, page)?)?;
+        if current.tab != tab.tab {
+            return Err(ToolError::new(
+                "no_tab",
+                format!("tab {} no longer matches saved page {page:?}; tab {} now matches; nothing was done", tab.tab, current.tab),
+            ));
+        }
+    }
     conn.call("attach", json!({ "tab": tab.tab }), SHORT_CALL)
         .map_err(tool_error)?;
     Ok(())
@@ -310,6 +334,8 @@ pub struct Browser {
     observed: Mutex<HashMap<i64, Observed>>,
     cfg: RunConfig,
     lock_wait: Duration,
+    plans_dir: PathBuf,
+    policy: Policy,
 }
 
 impl Browser {
@@ -320,6 +346,8 @@ impl Browser {
             observed: Mutex::new(HashMap::new()),
             cfg: RunConfig::default(),
             lock_wait: LOCK_WAIT,
+            plans_dir: plans::default_dir(),
+            policy: Policy::server(),
         }
     }
 
@@ -386,7 +414,7 @@ impl Browser {
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
         let tabs = list_tabs(&mut conn)?;
         let tab = operable_tab(&tabs, &spec)?;
-        open_tab(&mut conn, tab, self.lock_wait)?;
+        open_tab(&mut conn, tab, self.lock_wait, None)?;
         let answer = conn
             .call(
                 "snapshot",
@@ -466,22 +494,44 @@ pass a smaller maxDepth for the outline, or target elements by role and name\n"
 
     fn run(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let plan = match parse_run_args(args, home.as_deref()) {
-            Ok(p) => p,
-            Err(m) => return Ok(ToolOutput::invalid(m)),
-        };
+        let store = Store::new(&self.plans_dir);
+        let replay = store.recall(args, Kind::Browser)?;
+        let page = replay.as_ref().map(|args| {
+            args["tab"].as_str().ok_or_else(|| {
+                ToolError::new("plan_storage", "the saved plan has no valid page URL")
+            })
+        }).transpose()?;
+        let plan = parse_run_args(replay.as_ref().unwrap_or(args), home.as_deref())
+            .map_err(|message| ToolError::new("invalid_arguments", message))?;
+        let save = store.request_save(args, Kind::Browser)?;
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
         let tabs = list_tabs(&mut conn)?;
-        let tab = operable_tab(&tabs, &plan.tab)?;
-        if plan.items.is_empty() {
-            return Ok(json_output(RunReport::new(tab.tab, 0).to_json(), false));
+        let tab = match page {
+            Some(page) => allowed_tab(saved::resolve_page(&tabs, page)?)?,
+            None => operable_tab(&tabs, &plan.tab)?,
+        };
+        if !plan.items.is_empty() {
+            open_tab(&mut conn, tab, self.lock_wait, page)?;
         }
-        open_tab(&mut conn, tab, self.lock_wait)?;
+        let draft = save.map(|request| request.draft(self.policy, || {
+            saved::portable(args, tab, &self.refs, || {
+                let answer = conn.call(
+                    "snapshot",
+                    json!({ "tab": tab.tab, "maxNodes": self.cfg.snapshot_max_nodes }),
+                    self.cfg.call_timeout,
+                ).map_err(|e| tool_error(e).message)?;
+                Snapshot::from_json(&answer).map_err(|e| format!("unreadable snapshot: {e}"))
+            })
+        }));
         let report = run::run(&mut conn, &self.refs, tab.tab, &plan, cancel, &self.cfg);
         // Closing the connection gives the tab back and takes the debugger off it.
         drop(conn);
+        let mut result = report.to_json();
+        if let Some(draft) = draft {
+            draft.finish_run(report.total, report.done, report.stopped.is_some(), &mut result);
+        }
         // A halted run did not do what was asked: flag it as an error result.
-        Ok(json_output(report.to_json(), report.stopped.is_some()))
+        Ok(json_output(result, report.stopped.is_some()))
     }
 }
 

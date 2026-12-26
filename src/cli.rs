@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::backend::PlatformBackend;
 use crate::cancel::CancelToken;
 use crate::engine::{Engine, EngineConfig, ToolError};
-use crate::plans::Store;
+use crate::plans::{Kind, Store};
 use crate::tools;
 
 const USAGE: u8 = 2;
@@ -37,12 +37,28 @@ pub fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
         };
         vars.insert(name.into(), json!(value));
     }
-    let engine = Arc::new(Engine::new(PlatformBackend::new(), EngineConfig::default()));
+    let cfg = EngineConfig::default();
+    let store = Store::new(&cfg.plans_dir);
+    let saved = match store.load(&plan) {
+        Ok(saved) => saved,
+        Err(e) => {
+            println!("{}", json!({"error": e.code, "message": e.message}));
+            return ExitCode::FAILURE;
+        }
+    };
     let call = json!({ "plan": plan, "vars": vars });
-    let result = tools::call_session(&engine, "desktop_run", &call, &CancelToken::new())
-        .and_then(|output| output.structured)
-        .expect("desktop_run returns a structured result");
-    engine.held.shutdown();
+    let cancel = CancelToken::new();
+    let tool = saved.kind.tool();
+    let output = match saved.kind {
+        Kind::Desktop => {
+            let engine = Arc::new(Engine::new(PlatformBackend::new(), cfg));
+            let output = tools::call_session(&engine, tool, &call, &cancel);
+            engine.held.shutdown();
+            output
+        }
+        Kind::Browser => crate::browser::tools::call(tool, &call, &cancel),
+    };
+    let result = output.and_then(|output| output.structured).expect("plan result is structured");
     println!("{result}");
     if result["total"].is_u64() && result["done"] == result["total"] && result.get("stopped").is_none() {
         ExitCode::SUCCESS
@@ -67,7 +83,7 @@ pub fn plans(args: impl Iterator<Item = String>) -> ExitCode {
 fn list(store: &Store) -> Result<(), ToolError> {
     for name in store.names()? {
         let vars = match store.load(&name) {
-            Ok(plan) => plan.get("vars").and_then(Value::as_object).map(|vars| {
+            Ok(plan) => plan.args.get("vars").and_then(Value::as_object).map(|vars| {
                 vars.iter().map(|(name, value)| format!("  {name}={value}")).collect()
             }),
             Err(e) => Some(format!("  ({})", e.message)),

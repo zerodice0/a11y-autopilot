@@ -14,8 +14,8 @@
 //!
 //! * [`host`] is the process Chrome starts. It owns the relay socket and the
 //!   [`hub`] that relays between the extension and the MCP servers.
-//! * [`client`] is the MCP server's side of the socket, and [`tools`] are the
-//!   MCP tools built on it. [`plan`] and [`run`] give `browser_run` the same
+//! * [`client`] connects MCP servers and the saved-plan CLI to the socket.
+//!   [`tools`] are built on it. [`plan`] and [`run`] give `browser_run` the same
 //!   items, steps and expectations as `desktop_run`, and [`ax`] reads and
 //!   prints the page's accessibility tree the way `desktop_observe` does.
 //! * [`policy`] keeps the tools away from tabs that must not be operated.
@@ -37,6 +37,7 @@ pub mod plan;
 pub mod policy;
 pub mod protocol;
 pub mod run;
+mod saved;
 pub mod tools;
 
 /// Where the relay socket is: `$A11Y_AUTOPILOT_RELAY_SOCKET` if set, otherwise

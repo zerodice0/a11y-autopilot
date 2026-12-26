@@ -1,22 +1,22 @@
-//! Named plans: a `desktop_run` that succeeded, kept so that it can run again
-//! without a model writing it a second time.
+//! Named desktop and browser plans, kept so they can run again without a model.
 //!
-//! A plan is stored as the arguments of the call, made independent of the
-//! server process that ran it: a window id becomes its app and an element ref
-//! becomes the role and name it was read with. Running it again goes through
-//! the same parser, safety checks and expectations as the first run.
+//! Saved arguments name windows by app, tabs by page and elements by role and
+//! name rather than by process-local IDs. Replay uses the original tool's
+//! parser, safety checks and expectations.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
 use crate::backend::Backend;
 use crate::engine::plan::{parse_run_args, RunArgs, WindowRef};
 use crate::engine::{handles, Engine, RunReport, ToolError};
+use crate::policy::Policy;
 
 const MAX_NAME_CHARS: usize = 64;
 const SELECTORS: [&str; 3] = ["window", "app", "display"];
@@ -34,6 +34,33 @@ fn invalid(message: impl Into<String>) -> ToolError {
 
 fn storage(error: std::io::Error) -> ToolError {
     ToolError::new("plan_storage", format!("cannot use the saved plans: {error}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Desktop,
+    Browser,
+}
+
+impl Kind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Browser => "browser",
+        }
+    }
+
+    pub(crate) fn tool(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop_run",
+            Self::Browser => "browser_run",
+        }
+    }
+}
+
+pub(crate) struct Stored {
+    pub(crate) kind: Kind,
+    pub(crate) args: Map<String, Value>,
 }
 
 /// The plans of one directory, one JSON file each.
@@ -74,15 +101,27 @@ impl Store {
         Ok(names)
     }
 
-    pub fn load(&self, name: &str) -> Result<Map<String, Value>, ToolError> {
+    pub(crate) fn load(&self, name: &str) -> Result<Stored, ToolError> {
         let text = match fs::read_to_string(self.path(name)?) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(self.unknown(name)?),
             Err(e) => return Err(storage(e)),
         };
-        serde_json::from_str(&text).map_err(|e| {
+        let mut args: Map<String, Value> = serde_json::from_str(&text).map_err(|e| {
             ToolError::new("plan_storage", format!("saved plan {name:?} is damaged: {e}"))
-        })
+        })?;
+        let kind = match args.remove("kind") {
+            None => Kind::Desktop,
+            Some(Value::String(kind)) if kind == "desktop" => Kind::Desktop,
+            Some(Value::String(kind)) if kind == "browser" => Kind::Browser,
+            _ => {
+                return Err(ToolError::new(
+                    "plan_storage",
+                    format!("saved plan {name:?} has an unknown kind"),
+                ));
+            }
+        };
+        Ok(Stored { kind, args })
     }
 
     fn unknown(&self, name: &str) -> Result<ToolError, ToolError> {
@@ -96,19 +135,26 @@ impl Store {
 
     /// Replaces the plan in one step, so a reader never sees half a file. Only
     /// the user can read it: a plan can hold text that was typed.
-    fn save(&self, name: &str, plan: &Value) -> Result<(), ToolError> {
+    fn save(&self, name: &str, kind: Kind, mut plan: Map<String, Value>) -> Result<(), ToolError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = self.path(name)?;
+        plan.insert("kind".into(), json!(kind.marker()));
         let write = || {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
-            let partial = self.dir.join(format!(".{}.tmp", std::process::id()));
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let partial = self.dir.join(format!(".{}-{id}.tmp", std::process::id()));
             let mut file = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&partial)?;
-            file.write_all(plan.to_string().as_bytes())?;
-            fs::rename(&partial, path)
+            let result = file
+                .write_all(Value::Object(plan).to_string().as_bytes())
+                .and_then(|()| fs::rename(&partial, path));
+            if result.is_err() {
+                let _ = fs::remove_file(partial);
+            }
+            result
         };
         write().map_err(storage)
     }
@@ -122,14 +168,23 @@ impl Store {
     }
 
     /// The full arguments of a call that names a saved plan.
-    fn recall(&self, name: &Value, call: &Map<String, Value>) -> Result<Value, ToolError> {
+    pub(crate) fn recall(&self, call: &Value, kind: Kind) -> Result<Option<Value>, ToolError> {
+        let Some(name) = call.get("plan").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
         let name = name.as_str().ok_or_else(|| invalid("plan: expected a string"))?;
+        let call = call.as_object().expect("plan field");
         let given = || call.iter().filter(|(key, value)| *key != "plan" && !value.is_null());
-        if let Some((key, _)) = given().find(|(key, _)| matches!(key.as_str(), "items" | "saveAs")) {
+        if let Some((key, _)) = given().find(|(key, _)| {
+            matches!(key.as_str(), "items" | "saveAs") || (kind == Kind::Browser && key.as_str() == "tab")
+        }) {
             return Err(invalid(format!("{key}: not allowed together with plan")));
         }
-        let mut args = self.load(name)?;
-        if given().any(|(key, _)| SELECTORS.contains(&key.as_str())) {
+        let Stored { kind: saved_kind, mut args } = self.load(name)?;
+        if kind != saved_kind {
+            return Err(invalid(format!("saved plan {name:?}: use {}", saved_kind.tool())));
+        }
+        if kind == Kind::Desktop && given().any(|(key, _)| SELECTORS.contains(&key.as_str())) {
             for key in SELECTORS {
                 args.remove(key);
             }
@@ -141,7 +196,16 @@ impl Store {
                 args.insert(key.clone(), value.clone());
             }
         }
-        Ok(Value::Object(args))
+        Ok(Some(Value::Object(args)))
+    }
+
+    pub(crate) fn request_save(self, call: &Value, kind: Kind) -> Result<Option<SaveRequest>, ToolError> {
+        let Some(name) = call.get("saveAs").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let name = name.as_str().ok_or_else(|| invalid("saveAs: expected a string"))?;
+        self.path(name)?;
+        Ok(Some(SaveRequest { store: self, name: name.into(), kind }))
     }
 }
 
@@ -162,25 +226,49 @@ fn set_vars(args: &mut Map<String, Value>, new: &Value) -> Result<(), ToolError>
     Ok(())
 }
 
-/// A plan that is saved if its run succeeds.
-pub(crate) struct Draft {
+pub(crate) struct SaveRequest {
     store: Store,
     name: String,
+    kind: Kind,
+}
+
+impl SaveRequest {
+    pub(crate) fn draft(
+        self,
+        policy: Policy,
+        portable: impl FnOnce() -> Result<Map<String, Value>, String>,
+    ) -> Draft {
+        let plan = if policy.allow_secure_input {
+            Err("plans are not saved while password input is allowed; they could hold a password".into())
+        } else {
+            portable()
+        };
+        Draft { request: self, plan }
+    }
+}
+
+/// A plan that is saved if its run succeeds.
+pub(crate) struct Draft {
+    request: SaveRequest,
     /// Why the plan cannot be repeated by another server process, otherwise.
-    plan: Result<Value, String>,
+    plan: Result<Map<String, Value>, String>,
 }
 
 impl Draft {
-    /// Adds `saved` or `notSaved` with the reason to the result of the run.
     pub(crate) fn finish(self, report: &RunReport, result: &mut Value) {
-        let complete = report.stopped.is_none() && report.total > 0 && report.done == report.total;
-        let saved = if complete {
-            self.plan.and_then(|plan| self.store.save(&self.name, &plan).map_err(|e| e.message))
+        self.finish_run(report.total, report.done, report.stopped.is_some(), result);
+    }
+
+    /// Adds `saved` or `notSaved` with the reason to the result of the run.
+    pub(crate) fn finish_run(self, total: usize, done: usize, stopped: bool, result: &mut Value) {
+        let SaveRequest { store, name, kind } = self.request;
+        let saved = if !stopped && total > 0 && done == total {
+            self.plan.and_then(|plan| store.save(&name, kind, plan).map_err(|e| e.message))
         } else {
             Err("only a plan whose items all pass is saved".into())
         };
         match saved {
-            Ok(()) => result["saved"] = json!(self.name),
+            Ok(()) => result["saved"] = json!(name),
             Err(reason) => result["notSaved"] = json!(reason),
         }
     }
@@ -192,28 +280,20 @@ pub(crate) fn prepare<B: Backend>(
     engine: &Engine<B>,
     call: &Value,
 ) -> Result<(RunArgs, Option<Draft>), ToolError> {
-    let given = |key| call.get(key).filter(|value| !value.is_null());
     let store = Store::new(&engine.cfg.plans_dir);
-    if let (Some(name), Some(call)) = (given("plan"), call.as_object()) {
-        let args = parse_run_args(&store.recall(name, call)?).map_err(invalid)?;
-        return Ok((args, None));
+    if let Some(saved) = store.recall(call, Kind::Desktop)? {
+        return Ok((parse_run_args(&saved).map_err(invalid)?, None));
     }
     let args = parse_run_args(call).map_err(invalid)?;
-    let Some(name) = given("saveAs") else {
-        return Ok((args, None));
-    };
-    let name = name.as_str().ok_or_else(|| invalid("saveAs: expected a string"))?;
-    store.path(name)?;
-    let plan = portable(engine, call, &args);
-    Ok((args, Some(Draft { store, name: name.into(), plan })))
+    let draft = store
+        .request_save(call, Kind::Desktop)?
+        .map(|request| request.draft(engine.policy, || portable(engine, call, &args)));
+    Ok((args, draft))
 }
 
-fn portable<B: Backend>(engine: &Engine<B>, call: &Value, args: &RunArgs) -> Result<Value, String> {
+fn portable<B: Backend>(engine: &Engine<B>, call: &Value, args: &RunArgs) -> Result<Map<String, Value>, String> {
     if handles::is_private() {
         return Err("a plan on a private desktop cannot be saved; its windows end with the session".into());
-    }
-    if engine.policy.allow_secure_input {
-        return Err("plans are not saved while password input is allowed; they could hold a password".into());
     }
     let mut plan = call.as_object().expect("parsed arguments").clone();
     plan.remove("saveAs");
@@ -234,15 +314,15 @@ fn portable<B: Backend>(engine: &Engine<B>, call: &Value, args: &RunArgs) -> Res
             if identity.1.is_empty() || windows[&entry.window].get(&identity) != Some(&1) {
                 return Err(format!("{reference} has no role and name of its own; target it with role, name and nth"));
             }
-            // The name is text here, not a template.
-            Ok((identity.0, identity.1.replace("${", "$${")))
+            Ok(identity)
         })?;
     }
-    Ok(Value::Object(plan))
+    Ok(plan)
 }
 
 /// Replaces element refs by role and name in everything but literal values.
-fn name_elements(
+/// Names returned by `identify` are text, not templates.
+pub(crate) fn name_elements(
     value: &mut Value,
     identify: &mut impl FnMut(&str) -> Result<(String, String), String>,
 ) -> Result<(), String> {
@@ -260,7 +340,7 @@ fn name_elements(
                 let (role, name) = identify(reference)?;
                 fields.remove("ref");
                 fields.insert("role".into(), json!(role));
-                fields.insert("name".into(), json!(name));
+                fields.insert("name".into(), json!(name.replace("${", "$${")));
             }
             fields
                 .iter_mut()

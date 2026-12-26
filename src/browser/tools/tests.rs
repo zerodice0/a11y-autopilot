@@ -44,6 +44,8 @@ fn stack(name: &str, page: FakePage) -> Stack {
         }
     });
     let mut browser = Browser::new(Client::new(&socket));
+    browser.plans_dir = dir.join("plans");
+    browser.policy = Policy::default();
     browser.lock_wait = Duration::from_millis(150);
     browser.cfg.default_settle = Duration::from_millis(200);
     browser.cfg.poll_interval = Duration::from_millis(5);
@@ -119,7 +121,6 @@ fn three_browser_tools_are_defined_with_object_schemas() {
         assert_eq!(d["inputSchema"]["type"], "object");
         assert!(d["description"].as_str().unwrap().len() > 100);
     }
-    assert_eq!(defs[2]["inputSchema"]["required"], json!(["tab", "items"]));
 }
 
 #[test]
@@ -403,6 +404,167 @@ fn refs_from_observe_work_in_a_later_run() {
         1,
         "refs need no new read of the page"
     );
+}
+
+fn browser_run(stack: &Stack, args: Value) -> Value {
+    structured(&stack.call("browser_run", args))
+}
+
+#[test]
+fn a_saved_browser_plan_resolves_new_tab_and_element_ids_with_new_values() {
+    let mut old = page();
+    old.url.push_str("media?token=private#private-fragment");
+    old.named("재생 시각(초)").name = "Seconds ${literal}".into();
+    let first = stack("save", old);
+    let tree = text(&first.call("browser_observe", json!({"tab": 5})));
+    let reference = tree.lines().find(|l| l.contains("Seconds"))
+        .unwrap().split_once("[ref=").unwrap().1.split_once(']').unwrap().0;
+    let saved = browser_run(&first, json!({
+        "tab": "token=private", "saveAs": "media", "vars": {"seconds": 12},
+        "items": [{"steps": [
+            {"op": "fill", "target": reference, "value": "${seconds}"},
+            {"op": "wait", "until": {"ref": reference, "pattern": "^${seconds}$"}}
+        ], "expect": {"target": {"ref": reference}, "equals": "${seconds}"}}]
+    }));
+    assert_eq!(saved["saved"], "media", "{saved}");
+    assert_eq!(first.page().named("Seconds ${literal}").value.as_deref(), Some("12"));
+    let json = std::fs::read_to_string(first.browser.plans_dir.join("media.json")).unwrap();
+    assert!(!json.contains("private"), "{json}");
+    let stored: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(stored["tab"], "http://127.0.0.1:8765/media");
+    assert_eq!(stored["items"][0]["steps"][0]["target"], json!({
+        "role": "spinbutton", "name": "Seconds $${literal}",
+    }));
+
+    let mut new = page();
+    new.url.push_str("media?token=different#other");
+    new.tab = 9;
+    new.redraw();
+    new.named("재생 시각(초)").name = "Seconds ${literal}".into();
+    let mut later = stack("replay", new);
+    later.browser.plans_dir.clone_from(&first.browser.plans_dir);
+    let replay = browser_run(&later, json!({"plan": "media", "vars": {"seconds": "a["}}));
+    assert_eq!(replay["tab"], 9, "{replay}");
+    assert_eq!(replay["done"], 1, "{replay}");
+    assert_eq!(later.page().named("Seconds ${literal}").value.as_deref(), Some("a["));
+    let replay = browser_run(&later, json!({"plan": "media"}));
+    assert_eq!(replay["done"], 1, "{replay}");
+    assert_eq!(later.page().named("Seconds ${literal}").value.as_deref(), Some("12"));
+}
+
+#[test]
+fn browser_replay_rejects_a_tab_override_and_still_checks_password_fields() {
+    let stack = stack("replay-secure", page());
+    let saved = browser_run(&stack, json!({
+        "tab": 5, "saveAs": "field", "vars": {"field": "#t"},
+        "items": [{"steps": [{"op": "fill", "target": {"selector": "${field}"}, "value": "12"}]}]
+    }));
+    assert_eq!(saved["saved"], "field", "{saved}");
+    let override_tab = browser_run(&stack, json!({"plan": "field", "tab": 5}));
+    assert_eq!(override_tab["error"], "invalid_arguments", "{override_tab}");
+    let secure = browser_run(&stack, json!({"plan": "field", "vars": {"field": "#pw"}}));
+    assert_eq!(secure["failures"][0]["reason"], "secure_field", "{secure}");
+    assert_eq!(stack.page().named("비밀번호").value, None);
+}
+
+#[test]
+fn a_ref_with_a_non_unique_name_works_once_but_is_not_saved() {
+    let mut p = page();
+    p.nodes.push(crate::browser::fake::node(30, Some(0), "button", "제거  결과", "duplicate"));
+    let stack = stack("dup-ref", p);
+    let tree = text(&stack.call("browser_observe", json!({"tab": 5})));
+    let reference = tree.lines().find(|l| l.contains("\"제거 결과\""))
+        .unwrap().split_once("[ref=").unwrap().1.split_once(']').unwrap().0;
+    let result = browser_run(&stack, json!({"tab": 5, "saveAs": "ambiguous", "items": [
+        {"steps": [{"op": "click", "target": reference}]}
+    ]}));
+    assert_eq!(result["done"], 1, "{result}");
+    assert!(result["notSaved"].as_str().unwrap().contains("no unique role and name"), "{result}");
+    assert_eq!(stack.page().acts, 1);
+    assert!(!stack.browser.plans_dir.exists());
+}
+
+#[test]
+fn an_item_failure_or_password_input_policy_prevents_saving() {
+    let mut stack = stack("no-save", page());
+    let item = json!({"steps": [{"op": "fill", "target": {"selector": "#t"}, "value": "12"}]});
+    let failed = browser_run(&stack, json!({"tab": 5, "saveAs": "failed", "items": [
+        item, {"steps": [{"op": "fill", "target": {"selector": "#pw"}, "value": "secret"}]}
+    ]}));
+    assert_eq!(failed["done"], 1, "{failed}");
+    assert_eq!(failed["failures"][0]["reason"], "secure_field", "{failed}");
+    assert!(failed["notSaved"].as_str().unwrap().contains("all pass"), "{failed}");
+    stack.browser.policy.allow_secure_input = true;
+    let refused = browser_run(&stack, json!({"tab": 5, "saveAs": "secure", "items": [item]}));
+    assert_eq!(refused["done"], 1, "{refused}");
+    assert!(refused["notSaved"].as_str().unwrap().contains("password"), "{refused}");
+    assert!(!stack.browser.plans_dir.exists());
+}
+
+#[test]
+fn an_unmatched_or_ambiguous_saved_page_does_not_attach_to_a_tab() {
+    let stack = stack("page-match", page());
+    let saved = browser_run(&stack, json!({"tab": 5, "saveAs": "match", "items": [
+        {"steps": [{"op": "activate"}]}
+    ]}));
+    assert_eq!(saved["saved"], "match", "{saved}");
+    {
+        let mut p = stack.page();
+        p.url.push_str("elsewhere?q=private");
+        p.other_tabs = vec![other(6, "Prefix only", "http://127.0.0.1:8765/copy")];
+    }
+    let absent = browser_run(&stack, json!({"plan": "match"}));
+    assert_eq!(absent["error"], "no_tab", "{absent}");
+    let message = absent["message"].as_str().unwrap();
+    assert!(message.contains("5 (http://127.0.0.1:8765/elsewhere)") && message.contains("6 ("), "{absent}");
+    assert!(!message.contains("private"), "{absent}");
+    stack.page().other_tabs = vec![
+        other(6, "One", "http://127.0.0.1:8765/?q=private"),
+        other(7, "Two", "http://127.0.0.1:8765/#private"),
+    ];
+    let multiple = browser_run(&stack, json!({"plan": "match"}));
+    assert_eq!(multiple["error"], "ambiguous_tab", "{multiple}");
+    let message = multiple["message"].as_str().unwrap();
+    assert!(message.contains("6 (") && message.contains("7 (") && !message.contains("private"), "{multiple}");
+    let p = stack.page();
+    assert_eq!(p.count("attach"), 1);
+    assert_eq!(p.acts, 1);
+}
+
+#[test]
+fn a_saved_page_cannot_bypass_browser_tab_policy() {
+    let mut p = page();
+    p.other_tabs = vec![
+        other(6, "Vault", "https://vault.bitwarden.com/"),
+        other(7, "Store", "https://chromewebstore.google.com/detail/example"),
+    ];
+    let stack = stack("page-policy", p);
+    std::fs::create_dir_all(&stack.browser.plans_dir).unwrap();
+    for (url, expected) in [
+        ("https://vault.bitwarden.com/", "forbidden_tab"),
+        ("https://chromewebstore.google.com/detail/example", "restricted_tab"),
+    ] {
+        let contents = json!({"kind": "browser", "tab": url, "items": [
+            {"steps": [{"op": "activate"}]}
+        ]});
+        std::fs::write(stack.browser.plans_dir.join("protected.json"), contents.to_string()).unwrap();
+        let result = browser_run(&stack, json!({"plan": "protected"}));
+        assert_eq!(result["error"], expected, "{result}");
+    }
+    let p = stack.page();
+    assert_eq!(p.count("attach"), 0);
+    assert_eq!(p.acts, 0);
+}
+
+#[test]
+fn browser_replay_refuses_a_desktop_plan_before_contacting_the_relay() {
+    let stack = stack("desktop-plan", page());
+    std::fs::create_dir_all(&stack.browser.plans_dir).unwrap();
+    std::fs::write(stack.browser.plans_dir.join("legacy.json"), r#"{"app":"Ledger","items":[]}"#).unwrap();
+    stack.hub.extension_closed();
+    let error = browser_run(&stack, json!({"plan": "legacy"}));
+    assert_eq!(error["error"], "invalid_arguments", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("use desktop_run"), "{error}");
 }
 
 #[test]

@@ -4,10 +4,13 @@
 //! the parser is hand written so that every mistake in a plan produces an error
 //! message that names the offending path (`items[2].steps[0].op`).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde_json::{Map, Value};
+
+use crate::engine::plan::{interpolate, validate_vars};
 
 use super::ax::parse_ref;
 
@@ -322,7 +325,49 @@ fn scalar_text(v: &Value, path: &str) -> Result<String, String> {
     }
 }
 
-pub fn parse_expect(v: &Value, path: &str) -> Result<Expect, String> {
+/// Expands only data fields, not operations, refs or the choice of a tab.
+fn materialize<'a>(
+    v: &'a Value,
+    vars: &Map<String, Value>,
+    path: &str,
+    fields: &[&str],
+) -> Result<Cow<'a, Value>, String> {
+    let expand = |v: &Value, key: &str| -> Result<Option<Value>, String> {
+        let Some(text) = v.as_str() else { return Ok(None) };
+        match interpolate(text, vars, key == "pattern")
+            .map_err(|name| format!("{path}.{key}: variable {name:?} has no value here"))?
+        {
+            Cow::Borrowed(_) => Ok(None),
+            Cow::Owned(text) => Ok(Some(Value::String(text))),
+        }
+    };
+    let mut out = Cow::Borrowed(v);
+    for &key in fields {
+        let Some(field) = v.get(key) else { continue };
+        if let Some(text) = expand(field, key)? {
+            out.to_mut()[key] = text;
+        } else if let Some(files) = field.as_array().filter(|_| key == "files") {
+            for (i, file) in files.iter().enumerate() {
+                if let Some(text) = expand(file, key)? {
+                    out.to_mut()[key][i] = text;
+                }
+            }
+        }
+    }
+    if let Some(target) = v.get("target") {
+        for key in ["name", "selector"] {
+            if let Some(field) = target.get(key) {
+                if let Some(text) = expand(field, key)? {
+                    out.to_mut()["target"][key] = text;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_expect(v: &Value, path: &str, vars: &Map<String, Value>) -> Result<Expect, String> {
+    let v = materialize(v, vars, path, &["name", "selector", "equals", "value", "contains", "text", "pattern"])?;
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{path}: expected an object"))?;
@@ -461,15 +506,26 @@ fn validate_key(spec: &str) -> Result<(), String> {
     ))
 }
 
-fn parse_step(v: &Value, path: &str, home: Option<&Path>) -> Result<Step, String> {
-    let obj = v
+fn parse_step(v: &Value, path: &str, home: Option<&Path>, vars: &Map<String, Value>) -> Result<Step, String> {
+    let op = v
         .as_object()
-        .ok_or_else(|| format!("{path}: expected an object"))?;
-    let op = obj
+        .ok_or_else(|| format!("{path}: expected an object"))?
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("{path}.op: required ({OPS})"))?;
-    match op.to_lowercase().as_str() {
+        .ok_or_else(|| format!("{path}.op: required ({OPS})"))?
+        .to_ascii_lowercase();
+    let fields: &[&str] = match op.as_str() {
+        "click" => &["name", "selector"],
+        "fill" => &["name", "selector", "value"],
+        "type" => &["name", "selector", "text"],
+        "key" => &["name", "selector", "key"],
+        "select" => &["name", "selector", "value", "label"],
+        "setfiles" => &["name", "selector", "files"],
+        _ => &[],
+    };
+    let v = if fields.is_empty() { Cow::Borrowed(v) } else { materialize(v, vars, path, fields)? };
+    let obj = v.as_object().expect("parsed step object");
+    match op.as_str() {
         "activate" => Ok(Step {
             op: Op::Activate,
             target: None,
@@ -570,7 +626,7 @@ fn parse_step(v: &Value, path: &str, home: Option<&Path>) -> Result<Step, String
         }
         "wait" => {
             if let Some(until) = obj.get("until") {
-                let expect = parse_expect(until, &format!("{path}.until"))?;
+                let expect = parse_expect(until, &format!("{path}.until"), vars)?;
                 let timeout = obj
                     .get("timeoutMs")
                     .or_else(|| obj.get("ms"))
@@ -596,7 +652,7 @@ fn parse_step(v: &Value, path: &str, home: Option<&Path>) -> Result<Step, String
     }
 }
 
-fn parse_item(v: &Value, index: usize, home: Option<&Path>) -> Result<Item, String> {
+fn parse_item(v: &Value, index: usize, home: Option<&Path>, vars: &Map<String, Value>) -> Result<Item, String> {
     let path = format!("items[{index}]");
     let obj = v
         .as_object()
@@ -611,13 +667,13 @@ fn parse_item(v: &Value, index: usize, home: Option<&Path>) -> Result<Item, Stri
         Some(Value::Array(a)) => a
             .iter()
             .enumerate()
-            .map(|(i, s)| parse_step(s, &format!("{path}.steps[{i}]"), home))
+            .map(|(i, s)| parse_step(s, &format!("{path}.steps[{i}]"), home, vars))
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(format!("{path}.steps: expected an array")),
     };
     let expect = match obj.get("expect") {
         None | Some(Value::Null) => None,
-        Some(e) => Some(parse_expect(e, &format!("{path}.expect"))?),
+        Some(e) => Some(parse_expect(e, &format!("{path}.expect"), vars)?),
     };
     Ok(Item { id, steps, expect })
 }
@@ -626,13 +682,18 @@ fn parse_item(v: &Value, index: usize, home: Option<&Path>) -> Result<Item, Stri
 pub fn parse_run_args(v: &Value, home: Option<&Path>) -> Result<RunArgs, String> {
     let obj = v.as_object().ok_or("arguments must be an object")?;
     let tab = parse_tab(v)?;
+    let empty = Map::new();
+    let vars = match obj.get("vars") {
+        None | Some(Value::Null) => &empty,
+        Some(vars) => validate_vars(vars, "vars")?,
+    };
     let items = obj
         .get("items")
         .and_then(Value::as_array)
         .ok_or("items: required array")?
         .iter()
         .enumerate()
-        .map(|(i, it)| parse_item(it, i, home))
+        .map(|(i, it)| parse_item(it, i, home, vars))
         .collect::<Result<Vec<_>, _>>()?;
     let settle_ms = match obj.get("settleMs") {
         None | Some(Value::Null) => None,
@@ -883,7 +944,7 @@ mod tests {
     #[test]
     fn the_conditions_of_an_expectation() {
         let cond = |e: Value| {
-            parse_expect(&e, "expect")
+            parse_expect(&e, "expect", &Map::new())
                 .map(|e| e.describe_expected())
                 .unwrap_or_else(|e| e)
         };

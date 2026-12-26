@@ -16,7 +16,7 @@ mod gesture;
 
 use std::collections::BTreeMap;
 
-pub(crate) use flow::{MAX_STEPS, parse_find};
+pub(crate) use flow::{interpolate, parse_find, validate_vars, MAX_STEPS};
 pub use flow::{Assignment, FlowOp, Keys, Predicate, Repeat, Source, Template};
 pub use gesture::{parse_gesture_steps, GestureMove, GestureStep};
 

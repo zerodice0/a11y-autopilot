@@ -14,6 +14,10 @@ use super::client::{Relay, RelayError, RelayEvent};
 use super::frame::{read_json, MAX_NATIVE_FRAME};
 use super::hub::Hub;
 use super::protocol::{RemoteError, PROTOCOL_VERSION};
+use crate::tools::base64_encode;
+
+/// Base64 text of a picture per message.
+const SHOT_PART: usize = 1000;
 
 /// The tab the page lives in.
 pub const TAB: i64 = 5;
@@ -111,6 +115,16 @@ pub struct FakePage {
     pub press_after_reads: Option<usize>,
     /// Tabs besides this one, as `tabs` lists them.
     pub other_tabs: Vec<Value>,
+    /// How Chrome spells the URL that is opened next, when not as it was given.
+    pub canonical: Option<&'static str>,
+    /// What happens to a page once it has been opened in a new tab.
+    pub after_open: Option<fn(&mut FakePage)>,
+    /// Answers to `tabs` that still call the page loading.
+    pub loading: usize,
+    /// An extension from before `open` and `screenshot`.
+    pub old: bool,
+    /// What `screenshot` answers: the PNG, and the fields around it.
+    pub shot: (Vec<u8>, Value),
     pub reads: usize,
     pub acts: usize,
 }
@@ -150,6 +164,11 @@ pub fn page() -> FakePage {
         act_error: None,
         press_after_reads: None,
         other_tabs: Vec::new(),
+        canonical: None,
+        after_open: None,
+        loading: 0,
+        old: false,
+        shot: (Vec::new(), json!({})),
         reads: 0,
         acts: 0,
     }
@@ -251,17 +270,56 @@ impl FakePage {
 
     /// Answers a request the way the extension does.
     pub fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RemoteError> {
-        if method != "tabs" {
+        if self.old && matches!(method, "open" | "screenshot") {
+            return Err(RemoteError::new("unknown_method", method));
+        }
+        if !matches!(method, "tabs" | "open") {
             assert_eq!(params["tab"], self.tab, "every request names the tab");
         }
         match method {
             "tabs" => {
                 let mut tabs = vec![json!({
                     "tab": self.tab, "window": 1, "title": "Media tester",
-                    "url": self.url, "active": true
+                    "url": self.url, "active": self.tab == TAB, "loading": self.loading > 0
                 })];
+                self.loading = self.loading.saturating_sub(1);
                 tabs.extend(self.other_tabs.iter().cloned());
                 Ok(json!({ "tabs": tabs }))
+            }
+            "open" => {
+                let url = params["url"].as_str().unwrap();
+                self.log.push(format!("open:{url}"));
+                if let Some(exact) = self.canonical.filter(|c| *c != url) {
+                    let mut e = RemoteError::new("not_canonical", "spelled differently");
+                    e.detail = Some(json!({ "url": exact }));
+                    return Err(e);
+                }
+                self.other_tabs.push(json!({
+                    "tab": self.tab, "window": 1, "title": "The user's tab", "url": self.url, "active": true
+                }));
+                self.tab += 100;
+                self.url = url.to_string();
+                if let Some(happen) = self.after_open {
+                    happen(self);
+                }
+                Ok(json!({ "tab": self.tab }))
+            }
+            "screenshot" => {
+                self.log.push(format!("screenshot:{params}"));
+                let data = base64_encode(&self.shot.0);
+                let mut answer = self.shot.1.clone();
+                if answer.get("urls").is_none() {
+                    answer["urls"] = json!([self.url, self.url]);
+                }
+                answer["length"] = json!(data.len());
+                answer["data"] = json!(&data[..data.len().min(SHOT_PART)]);
+                Ok(answer)
+            }
+            "screenshotPart" => {
+                self.log.push("part".into());
+                let from = params["from"].as_u64().unwrap() as usize;
+                let data = base64_encode(&self.shot.0);
+                Ok(json!({ "data": &data[from..data.len().min(from + SHOT_PART)] }))
             }
             "attach" | "release" => {
                 self.log.push(method.to_string());

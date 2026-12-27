@@ -4,7 +4,8 @@
 Starts a Chrome for Testing (or Chromium) with a temporary profile, loads the
 extension from `extension/` into it, serves `tests/fixtures/browser_page.html`
 from a local HTTP server and drives that page through the MCP tools
-`browser_tabs`, `browser_observe` and `browser_run` of the built binary.
+`browser_tabs`, `browser_observe`, `browser_run` and `browser_screenshot` of the
+built binary.
 
 It never touches the Chrome of the user: the browser has its own profile
 directory, its native messaging host manifest sits in that profile, and the
@@ -32,12 +33,14 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -154,6 +157,38 @@ class Chrome:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/close/{target_id}", timeout=5):
             pass
 
+    def cdp(self, url, method, **params):
+        """One DevTools command over a WebSocket of its own."""
+        host, _, path = url.removeprefix("ws://").partition("/")
+        with socket.create_connection(("127.0.0.1", self.debug_port), timeout=15) as s, s.makefile("rb") as f:
+            s.sendall(
+                f"GET /{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+            )
+            while f.readline() != b"\r\n":
+                pass
+            body = json.dumps({"id": 1, "method": method, "params": params}).encode()
+            # A masked text frame; a mask of zeros leaves the text as it is.
+            s.sendall(b"\x81\xfe" + struct.pack(">H", len(body)) + bytes(4) + body)
+            while True:
+                length = f.read(2)[1] & 127
+                if length > 125:
+                    length = int.from_bytes(f.read(2 if length == 126 else 8), "big")
+                message = json.loads(f.read(length))
+                if message.get("id") == 1:
+                    return message.get("result", message)
+
+    def evaluate(self, target, expression):
+        return self.cdp(target["webSocketDebuggerUrl"], "Runtime.evaluate", expression=expression, returnByValue=True)["result"].get("value")
+
+    def window_state(self, target, state=None):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/version", timeout=5) as r:
+            browser = json.load(r)["webSocketDebuggerUrl"]
+        window = self.cdp(browser, "Browser.getWindowForTarget", targetId=target["id"])
+        if state:
+            self.cdp(browser, "Browser.setWindowBounds", windowId=window["windowId"], bounds={"windowState": state})
+        return window["bounds"]["windowState"]
+
     def stop(self):
         if self.proc.poll() is None:
             try:
@@ -194,6 +229,40 @@ def with_page(client, name, args):
     result, _ = client.call(name, args, 90)
     texts = [c["text"] for c in result["content"] if c["type"] == "text"]
     return json.loads(texts[0]), texts[1] if len(texts) > 1 else "", result.get("isError", False)
+
+
+def png_pixels(png):
+    """Width, height and a function from (x, y) to the RGB of an 8-bit PNG."""
+    at, data, header = 8, b"", None
+    while at < len(png):
+        length, kind = struct.unpack(">I4s", png[at : at + 8])
+        body = png[at + 8 : at + 8 + length]
+        header = struct.unpack(">IIBB", body[:10]) if kind == b"IHDR" else header
+        data += body if kind == b"IDAT" else b""
+        at += length + 12
+    width, height, _, color = header
+    size = {2: 3, 6: 4}[color]
+    raw, stride, rows, above = zlib.decompress(data), width * size, [], bytes(width * size)
+    for y in range(height):
+        how, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride if how else 0):
+            a, b, c = row[i - size] if i >= size else 0, above[i], above[i - size] if i >= size else 0
+            p = a + b - c
+            paeth = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            row[i] = (row[i] + (0, a, b, (a + b) // 2, paeth)[how]) & 255
+        rows.append(row)
+        above = row
+    return width, height, lambda x, y: tuple(rows[y][x * size : x * size + 3])
+
+
+def picture(client, args):
+    """A screenshot as (width, height, pixel function, text), or its error."""
+    result, _ = client.call("browser_screenshot", args, 90)
+    text = next((c["text"] for c in result["content"] if c["type"] == "text"), "")
+    images = [c["data"] for c in result["content"] if c["type"] == "image"]
+    if result.get("isError") or not images:
+        return None, None, None, text
+    return (*png_pixels(base64.b64decode(images[0])), text)
 
 
 def reasons(report):
@@ -570,6 +639,141 @@ def scenario_big_page(c, client, chrome, base_url):
         pass
 
 
+def scenario_new_tab(c, client, chrome, base_url):
+    front = chrome.open_tab(f"{base_url}/browser_shot_page.html?front")
+    time.sleep(1)
+    chrome.evaluate(front, "seen.length = 0")
+    plan = {"stopOnMismatch": True, "items": [
+        {"id": "1 fill", "steps": [
+            {"op": "wait", "until": {"target": {"selector": "#memo"}, "state": "exists"}, "timeoutMs": 10000},
+            {"op": "fill", "target": {"selector": "#memo"}, "value": "$${name}"}],
+            "expect": {"target": {"selector": "#memo"}, "equals": "$${name}"}},
+        {"id": "2 click", "steps": [
+            {"op": "wait", "until": {"target": {"role": "button", "name": "제거 결과"}, "state": "exists"}, "timeoutMs": 10000},
+            {"op": "click", "target": {"role": "button", "name": "제거 결과"}}],
+            "expect": {"target": {"role": "button", "name": "제거 결과"}, "state": "pressed"}}]}
+    started = time.monotonic()
+    report, page, _ = with_page(client, "browser_run", {"url": f"{base_url}/browser_page.html?new", **plan})
+    log(f"        {time.monotonic() - started:.2f} s from the call to the page after the plan")
+    c.check("a plan with a url opens the page and runs there", report.get("done") == 2 and report.get("url", "").endswith("?new"), json.dumps(report, ensure_ascii=False)[:400])
+    c.check("the new page is listed in full", '- button "원본" [ref=b' in page and "${name}" in page, page[:300])
+    data, _ = tool(client, "browser_tabs", {})
+    active = {t["tab"]: t["active"] for t in data["tabs"]}
+    c.check("the new tab is behind the user's tab", active.get(report.get("tab")) is False, str(data)[:400])
+    c.check("the user's tab kept the focus and saw nothing", chrome.evaluate(front, "document.visibilityState + seen.join()") == "visible", str(chrome.evaluate(front, "seen.join()")))
+    again, _ = run(client, report["tab"], [{"id": "on", "steps": [{"op": "click", "target": {"role": "button", "name": "원본"}}]}])
+    c.check("the next run goes on in the tab the result names", again.get("done") == 1, str(again)[:300])
+
+    report, page, _ = with_page(client, "browser_run", {"url": f"{base_url}/browser_page.html?empty", "items": []})
+    c.check("an empty plan opens and lists the page", report.get("total") == 0 and "[ref=b" in page, f"{report} {page[:200]}")
+    report, page, _ = with_page(client, "browser_run", {"url": f"{base_url}/browser_page.html?fails", "stopOnMismatch": True, "items": [{"id": 1, "steps": [{"op": "click", "target": {"selector": "#nope"}}]}, {"id": 2}]})
+    data, _ = tool(client, "browser_tabs", {"query": "?fails"})
+    c.check("a plan that fails leaves its tab open", reasons(report) == ["not_found"] and [t["tab"] for t in data["tabs"]] == [report["tab"]], f"{report} {data}"[:400])
+    report, page, _ = with_page(client, "browser_run", {"url": "http://127.0.0.1:1/", "items": []})
+    c.check("a page that does not load shows Chrome's error page", "ERR_" in page, f"{report} {page[:400]}")
+
+    count = len(chrome.targets())
+    for url, code in [
+        ("https://vault.bitwarden.com/", "forbidden_tab"),
+        ("https://vault%2Ebitwarden.com/", "forbidden_tab"),
+        ("https://ｖault。bitwarden.com./", "forbidden_tab"),
+        ("https://user:pw@example.com/", "invalid_arguments"),
+        ("https:///user@example.com/", "invalid_arguments"),
+        ("file:///etc/hostname", "invalid_arguments"),
+        ("https://chromewebstore.google.com/", "restricted_tab"),
+    ]:
+        out, is_error = tool(client, "browser_run", {"url": url, "items": []})
+        c.check(f"{url} is refused as {code}", is_error and out.get("error") == code, str(out)[:300])
+    c.check("nothing was opened for a refused url", len(chrome.targets()) == count)
+    out, is_error = tool(client, "browser_run", {"url": f"{base_url}/browser_shot_page.html?vault", "items": [{"steps": [{"op": "wait", "ms": 1500}, {"op": "click", "target": {"selector": "#m-orig"}}]}]})
+    stopped = out.get("error") == "forbidden_tab" or out.get("stopped", {}).get("reason") == "forbidden_tab"
+    c.check("a page that leads to a password manager is not operated", is_error and stopped, str(out)[:300])
+    chrome.close_tab(front["id"])
+
+
+def scenario_screenshot(c, client, chrome, base_url, work):
+    def near(got, want):
+        return got is not None and all(abs(a - b) <= 3 for a, b in zip(got, want))
+
+    behind = chrome.open_tab(f"{base_url}/browser_shot_page.html?behind")
+    front = chrome.open_tab(f"{base_url}/browser_shot_page.html?front")
+    time.sleep(1)
+    chrome.evaluate(front, "seen.length = 0")
+    for name, target in [("a tab behind others", behind), ("the tab in front", front)]:
+        query = "?behind" if target is behind else "?front"
+        size = chrome.evaluate(target, "[innerWidth, innerHeight]")
+        width, height, pixel, text = picture(client, {"tab": query, "maxWidth": 3840, "maxHeight": 2400})
+        # Chrome's "debugging" bar takes some height while the debugger is on the tab.
+        c.check(f"{name}: the picture is what its window shows", width == size[0] and size[1] - 80 <= height <= size[1] and near(pixel(width // 2, height // 2), (0, 0, 255)), f"{width}x{height} of {size}: {text[:300]}")
+    c.check("a picture of either tab is nothing the front page notices", chrome.evaluate(front, "document.visibilityState + seen.join()") == "visible", str(chrome.evaluate(front, "seen.join()")))
+    c.check("the tab behind stays behind", chrome.evaluate(behind, "document.visibilityState") == "hidden")
+
+    slowest, wrong = 0, []
+    for i in range(12):
+        color = (0, 20 * i, 255 - 20 * i)
+        chrome.evaluate(behind, f"document.querySelector('.screen').style.background = 'rgb{color}'")
+        started = time.monotonic()
+        width, height, pixel, text = picture(client, {"tab": "?behind" if i % 3 else "?front"})
+        slowest = max(slowest, time.monotonic() - started)
+        if width is None or not near(pixel(width // 2, height // 2), color if i % 3 else (0, 0, 255)):
+            wrong.append(f"{i}: {text[:120]}")
+    log(f"        {slowest:.2f} s for the slowest of 12 pictures")
+    c.check("pictures of a tab behind others come every time, quickly and up to date", not wrong and slowest < 3, f"{slowest:.1f} s {wrong}")
+    size = chrome.evaluate(behind, "[innerWidth, innerHeight]")
+    started = time.monotonic()
+    width, height, pixel, text = picture(client, {"tab": "?behind", "target": {"role": "button", "name": "빨간 상자"}})
+    log(f"        {time.monotonic() - started:.2f} s for an element")
+    c.check("an element below the window is cut out exactly", (width, height) == (300, 80) and all(near(pixel(*at), (255, 0, 0)) for at in [(0, 0), (299, 0), (0, 79), (299, 79)]), f"{width}x{height} {text[:300]}")
+    width, height, pixel, text = picture(client, {"tab": "?behind", "target": {"selector": "#tall"}, "maxHeight": 2600})
+    c.check("an element larger than the window is drawn whole", (width, height) == (400, 2600) and near(pixel(200, 100), (0, 255, 0)) and near(pixel(200, 2500), (255, 255, 0)), f"{width}x{height} {text[:300]}")
+    path = os.path.join(work, "whole.png")
+    result, _ = client.call("browser_screenshot", {"tab": "?behind", "fullPage": True, "maxHeight": 16384, "saveTo": path, "image": False}, 90)
+    saved = json.loads(result["content"][0]["text"])
+    data = open(path, "rb").read() if os.path.exists(path) else b""
+    page = chrome.evaluate(behind, "[document.documentElement.scrollWidth, document.documentElement.scrollHeight]")
+    c.check("the whole page is saved, though it is larger than one native message", len(data) > 1024 * 1024 and [saved["shows"]["width"], saved["shows"]["height"]] == page and struct.unpack(">II", data[16:24]) == (saved["width"], saved["height"]), f"{len(data)} bytes {saved} {page}"[:300])
+    out, is_error = tool(client, "browser_screenshot", {"tab": "?behind", "saveTo": path})
+    c.check("a file that exists is not replaced", is_error and out.get("error") == "file_exists", str(out)[:300])
+    width, height, _, text = picture(client, {"tab": "?behind", "fullPage": True})
+    c.check("by default a long page is shrunk, and the answer says so", height == 2000 and "shrunk from" in text, f"{width}x{height} {text}")
+    _, _, _, text = picture(client, {"tab": "?behind", "target": {"selector": "#none"}})
+    c.check("an element without a box is not_visible", "not_visible" in text, text[:300])
+    c.check("the page keeps its size", chrome.evaluate(behind, "[innerWidth, innerHeight]") == size)
+
+    holder = threading.Thread(target=run, args=(client, "?behind", [{"steps": [{"op": "wait", "ms": 1500}]}]))
+    holder.start()
+    time.sleep(0.5)
+    started = time.monotonic()
+    width, _, _, text = picture(client, {"tab": "?behind"})
+    c.check("a picture waits for a run in the same tab", width is not None and time.monotonic() - started > 0.5, text[:300])
+    holder.join()
+
+    leaving = chrome.open_tab(f"{base_url}/browser_shot_page.html?leaving")
+    time.sleep(1)
+    tab = next(t["tab"] for t in tool(client, "browser_tabs", {})[0]["tabs"] if t["url"].endswith("?leaving"))
+    chrome.evaluate(leaving, "location.search = '?vault'")
+    pictures, code = 0, ""
+    for _ in range(40):
+        width, _, _, text = picture(client, {"tab": tab})
+        if width is None:
+            code = text
+            break
+        pictures += 1
+    c.check("a tab that moves to a password manager is no longer pictured", '"forbidden_tab"' in code, f"after {pictures}: {code[:200]}")
+
+    chrome.window_state(front, "minimized")
+    time.sleep(1)
+    if chrome.window_state(front) == "minimized":
+        started = time.monotonic()
+        out, is_error = tool(client, "browser_screenshot", {"tab": "?front"})
+        c.check("a minimized window is refused at once, and stays minimized", is_error and out.get("error") == "window_minimized" and time.monotonic() - started < 2 and chrome.window_state(front) == "minimized", str(out)[:300])
+        text = tree(client, "?front")
+        c.check("its page can still be read", "빨간 상자" in text, text[:300])
+        chrome.window_state(front, "normal")
+    for target in (leaving, front, behind):
+        chrome.close_tab(target["id"])
+
+
 def host_pids(binary, ext_id):
     out = subprocess.run(["pgrep", "-f", f"{re.escape(binary)} chrome-extension://{ext_id}/"], capture_output=True, text=True).stdout
     return [int(p) for p in out.split()]
@@ -706,6 +910,10 @@ def main():
             scenario_concurrency(checks, client, tab, second)
             log("a big page")
             scenario_big_page(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
+            log("a page in a new tab")
+            scenario_new_tab(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
+            log("screenshots")
+            scenario_screenshot(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}", work)
             log("tab closed under a run")
             scenario_tab_closed(checks, client, chrome, page_url)
             log("restricted tabs")

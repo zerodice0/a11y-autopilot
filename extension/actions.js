@@ -111,7 +111,7 @@ const FOCUSED_IS_PASSWORD = `(() => {
 })()`;
 
 // Reads the node again and checks it is the one the caller meant.
-async function verified(tabId, params) {
+export async function verified(tabId, params) {
   const node = await readNode(tabId, params.backend);
   if (params.identity) {
     const { role, name } = params.identity;
@@ -122,7 +122,6 @@ async function verified(tabId, params) {
       });
     }
   }
-  if (node.disabled) throw fail('disabled', 'the element is disabled');
   return node;
 }
 
@@ -137,15 +136,19 @@ async function visibleViewport(tabId) {
   }
 }
 
+// The corners of the node's boxes in the window, after scrolling it into view.
+export async function quadsOf(tabId, backend) {
+  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: backend }).catch(() => {});
+  try {
+    return (await send(tabId, 'DOM.getContentQuads', { backendNodeId: backend })).quads;
+  } catch {
+    return []; // An element without a box has no quads.
+  }
+}
+
 // A point inside the visible part of the node's box.
 async function clickPoint(tabId, backend) {
-  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: backend }).catch(() => {});
-  let quads = [];
-  try {
-    ({ quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId: backend }));
-  } catch {
-    // An element without a box has no quads.
-  }
+  const quads = await quadsOf(tabId, backend);
   const viewport = await visibleViewport(tabId);
   for (const quad of quads) {
     const xs = [quad[0], quad[2], quad[4], quad[6]];
@@ -338,6 +341,7 @@ export async function act(tabId, params) {
     return {};
   }
   const node = await verified(tabId, params);
+  if (node.disabled) throw fail('disabled', 'the element is disabled');
   switch (op) {
     case 'click':
       await click(tabId, params.backend);

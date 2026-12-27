@@ -1,6 +1,6 @@
-use std::path::Path;
 use std::time::Duration;
 
+use crate::tools::args::absolute;
 use super::{invalid, Args, Content, Target, ToolOutput, ToolResult};
 use crate::backend::Backend;
 use crate::cancel::CancelToken;
@@ -80,10 +80,3 @@ pub(super) fn call<B: Backend>(
     }
 }
 
-pub(super) fn absolute(path: &str) -> Result<&Path, crate::engine::ToolError> {
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        return Err(invalid("saveTo must be an absolute path"));
-    }
-    Ok(path)
-}

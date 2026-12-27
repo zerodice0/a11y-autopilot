@@ -13,6 +13,8 @@ const lastDetach = new Map();
 const releasing = new Set();
 // Work per tab runs one piece at a time, in the order it arrived.
 const chains = new Map();
+// Something large a tab's client fetches in several messages, until the tab is given back.
+const large = new Map();
 // Listeners for protocol events, per tab.
 const listeners = new Map();
 
@@ -54,6 +56,14 @@ export function restrictedReason(url) {
 
 export function isAttached(tabId) {
   return attached.has(tabId);
+}
+
+export function keep(tabId, value) {
+  large.set(tabId, value);
+}
+
+export function kept(tabId) {
+  return large.get(tabId);
 }
 
 function notAttached(tabId) {
@@ -166,6 +176,7 @@ export async function attach(tabId) {
 export async function release(tabId) {
   lastDetach.delete(tabId);
   listeners.delete(tabId);
+  large.delete(tabId);
   if (!attached.has(tabId)) return;
   releasing.add(tabId);
   attached.delete(tabId);

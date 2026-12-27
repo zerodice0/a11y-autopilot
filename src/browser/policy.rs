@@ -7,6 +7,7 @@
 //! tools refuse password manager apps: a model has no business reading or
 //! operating them. Forbidden tabs are left out of `browser_tabs`.
 
+use crate::engine::ToolError;
 use crate::safety::FORBIDDEN_REASON;
 
 /// Why Chrome cannot attach to a tab with this URL, if it cannot.
@@ -89,7 +90,31 @@ fn split_url(url: &str) -> Option<(&str, &str)> {
     } else {
         host.split(':').next()?
     };
+    // A name with a dot at its end is the same host.
+    let host = host.strip_suffix('.').unwrap_or(host);
     (!host.is_empty()).then_some((host, path))
+}
+
+/// Why a page may not be opened in a new tab, if it may not.
+pub fn check_new_page(url: &str) -> Result<(), ToolError> {
+    let web = |scheme: &str| url.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme));
+    if !web("http://") && !web("https://") {
+        return Err(ToolError::new("invalid_arguments", "url: expected an address that starts with http:// or https://"));
+    }
+    let authority = url.split(['/', '\\', '?', '#']).nth(2).unwrap_or_default();
+    if authority.contains('@') {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "url: must not hold a user name or a password; open the page without them and let the user sign in",
+        ));
+    }
+    if let Some(reason) = forbidden_reason(url) {
+        return Err(ToolError::new("forbidden_tab", format!("url {url:?}: {reason}; nothing was opened")));
+    }
+    match restricted_reason(url) {
+        Some(reason) => Err(ToolError::new("restricted_tab", format!("url {url:?}: {reason}; nothing was opened"))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +153,7 @@ mod tests {
             "https://LastPass.com/",
             "https://user@passwords.google.com:443/",
             "https://pass.proton.me/",
+            "https://vault.bitwarden.com./",
         ] {
             assert!(forbidden_reason(url).is_some(), "{url}");
         }
@@ -142,6 +168,22 @@ mod tests {
         ] {
             assert!(forbidden_reason(url).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn only_web_pages_without_credentials_may_be_opened() {
+        let code = |url| check_new_page(url).err().map(|e| e.code);
+        for url in ["https://example.com/a?mail=me@example.com#x@y", "HTTP://127.0.0.1:8765/", "https://한글.example/"] {
+            assert_eq!(code(url), None, "{url}");
+        }
+        for url in [
+            "", "example.com", "file:///etc/passwd", "javascript:alert(1)", "about:blank", "chrome://settings", "https:/example.com",
+            "https://user@example.com/", "https://user:pass@example.com/", "https://user@example.com",
+        ] {
+            assert_eq!(code(url), Some("invalid_arguments"), "{url}");
+        }
+        assert_eq!(code("https://my.1password.com/"), Some("forbidden_tab"));
+        assert_eq!(code("https://chromewebstore.google.com/detail/x"), Some("restricted_tab"));
     }
 
     #[test]

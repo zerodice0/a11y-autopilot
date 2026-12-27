@@ -22,6 +22,7 @@ use super::policy;
 use super::plan::{Condition, Expect, Item, Op, RunArgs, SelectBy, StateCheck, Step, Target};
 use super::protocol::{RemoteError, TabInfo};
 use crate::cancel::CancelToken;
+use crate::engine::ToolError;
 
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -234,6 +235,16 @@ struct Resolved {
     label: String,
 }
 
+impl Resolved {
+    fn params(&self) -> Value {
+        let mut params = json!({ "backend": self.backend });
+        if let Some((role, name)) = &self.identity {
+            params["identity"] = json!({ "role": role, "name": name });
+        }
+        params
+    }
+}
+
 enum Eval {
     Match,
     Mismatch(String),
@@ -311,6 +322,33 @@ pub fn run<R: Relay>(
     }
     report.ms = started.elapsed().as_millis() as u64;
     report
+}
+
+/// The node a target names in a tab the caller has locked and attached to, as the
+/// parameters that address it: `backend`, and `identity` when there is one to check.
+pub fn find_target<R: Relay>(
+    relay: &mut R,
+    refs: &Mutex<RefTable>,
+    tab: i64,
+    target: &Target,
+    cancel: &CancelToken,
+    cfg: &RunConfig,
+) -> Result<Value, ToolError> {
+    let mut ctx = Ctx {
+        relay,
+        refs,
+        cfg,
+        cancel,
+        tab,
+        snapshot: None,
+        settle: cfg.default_settle,
+        step: None,
+    };
+    match ctx.resolve(target, false) {
+        Ok(found) => Ok(found.params()),
+        Err(Flow::Fail(f)) => Err(ToolError::new(f.reason, f.detail.unwrap_or_default())),
+        Err(Flow::Stop(reason)) => Err(ToolError::new(reason.as_str(), "the tab was lost while looking for the target")),
+    }
 }
 
 /// Reads the whole page of a tab the caller has locked and attached to.
@@ -531,12 +569,10 @@ impl<R: Relay> Ctx<'_, R> {
                     ),
                 ));
             }
-            let mut params = extra.clone();
-            params["op"] = json!(op);
-            params["backend"] = json!(resolved.backend);
-            if let Some((role, name)) = &resolved.identity {
-                params["identity"] = json!({ "role": role, "name": name });
-            }
+            let mut params = resolved.params();
+            let fields = params.as_object_mut().expect("object");
+            fields.extend(extra.as_object().expect("object").clone());
+            fields.insert("op".into(), json!(op));
             match self.call("act", params, &resolved.label) {
                 Ok(_) => return Ok(()),
                 Err(Flow::Fail(f)) if f.reason == "stale_ref" => {

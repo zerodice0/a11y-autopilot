@@ -1,5 +1,5 @@
-//! MCP tools of the browser relay: `browser_tabs`, `browser_observe` and
-//! `browser_run`.
+//! MCP tools of the browser relay: `browser_tabs`, `browser_observe`,
+//! `browser_run` and `browser_screenshot`.
 //!
 //! Each call opens its own connection to the relay host, so that two calls (or
 //! two MCP servers) never share a conversation, and closing the connection is
@@ -8,15 +8,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::ax::{render, render_diff, render_matches, Observed, RefTable, Rendered, Snapshot};
 use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
-use super::plan::{parse_run_args, parse_tab, TabRef, MAX_WAIT_MS};
+use super::plan::{parse_run_args, RunArgs, parse_tab, RunTab, TabRef, MAX_WAIT_MS};
 use super::policy;
-use super::protocol::TabInfo;
+use super::protocol::{code, TabInfo};
 use super::run::{self, RunConfig};
 use super::saved;
 use crate::cancel::CancelToken;
@@ -24,6 +25,8 @@ use crate::engine::ToolError;
 use crate::plans::{self, Kind, Store};
 use crate::policy::Policy;
 use crate::tools::{Content, ToolOutput};
+
+mod screenshot;
 
 /// Nodes `browser_observe` prints at most.
 const OBSERVE_MAX_NODES: usize = 800;
@@ -40,11 +43,14 @@ const CHANGES_MAX_BYTES: usize = 8 * 1024;
 /// How long a call waits for another run to give a tab back.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const SHORT_CALL: Duration = Duration::from_secs(15);
+/// How long a page opened in a new tab may take to load before the plan starts anyway.
+const LOAD_WAIT: Duration = Duration::from_secs(15);
 
 /// Added to the instructions the server gives its clients.
 pub const INSTRUCTIONS: &str = "Tabs of the user's own Chrome are reached through the a11y-autopilot Chrome extension: \
 browser_tabs lists them, browser_observe reads a tab's accessibility tree with [ref=bN] handles, and browser_run runs a whole plan \
-(click, fill, type, key, select, setFiles, wait) in one call. \
+(click, fill, type, key, select, setFiles, wait) in one call, in an open tab or, given url instead of tab, in a new tab behind the user's. \
+browser_screenshot returns a picture of a tab, for what the tree does not say (charts, images, layout). \
 Fast path: browser_tabs {\"query\":\"part of the title\"} returns the tab id and, when one tab matches, its page with refs; then act in one call and read \
 what changed on the page in its result, with no browser_observe in between (in a long table or list, browser_observe {\"tab\":123,\"query\":\"part of the text\"} finds the row with its refs): \
 browser_run {\"tab\":123,\"items\":[{\"id\":\"a\",\"steps\":[{\"op\":\"fill\",\"target\":{\"ref\":\"b11\"},\"value\":\"text\"},\
@@ -140,11 +146,12 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_run",
             "title": "Run a plan in a browser tab",
-            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected, forbidden_tab (the tab moved to a password manager's web app). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
+            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. Instead of `tab`, `url` opens a page in a new tab behind the user's, waits for it to load and runs the plan there (`items` may be empty); the tab stays open, also after a failure, and `tab` in the result names it for the next call. Nothing else navigates by address. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected, forbidden_tab (the tab moved to a password manager's web app). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
+                    "url": { "type": "string", "description": "http(s) page to open in a new tab behind the user's, instead of tab. Taken literally, without ${name}. Not together with saveAs." },
                     "items": {
                         "type": "array",
                         "description": "Independent units of work; each reports pass or fail on its own.",
@@ -161,10 +168,29 @@ pub fn definitions() -> Vec<Value> {
                     "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." },
                     "vars": { "type": "object", "description": "Values for ${name} templates." },
                     "saveAs": { "type": "string", "description": "Save a successful plan by name, or report notSaved." },
-                    "plan": { "type": "string", "description": "Run a saved plan on its unique open page, instead of tab and items (otherwise both are required)." }
+                    "plan": { "type": "string", "description": "Run a saved plan on its unique open page, instead of tab or url and items." }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
+        }),
+        json!({
+            "name": "browser_screenshot",
+            "title": "Take a picture of a browser tab",
+            "description": "Return a PNG of a tab of the user's Chrome, also when the tab is behind others: what its window shows, one element (`target`, scrolled into view) or the whole page (`fullPage`). Prefer browser_observe for text and controls; use this for charts, images and layout. The tab does not come to the front and the user's focus stays where it is. fullPage, and a target larger than the window, lay the page out at that size for a moment, and the page gets a resize event. The picture is shrunk to maxWidth x maxHeight. saveTo also writes it to a new file. A tab in a minimized window cannot be drawn (window_minimized).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
+                    "target": target_schema(),
+                    "fullPage": { "type": "boolean", "description": "The whole page instead of the part in the window. Not together with target." },
+                    "maxWidth": { "type": "integer", "minimum": 1, "maximum": screenshot::MAX_WIDTH, "description": "Default 1280." },
+                    "maxHeight": { "type": "integer", "minimum": 1, "maximum": screenshot::MAX_HEIGHT, "description": "Default 896, or 2000 with fullPage." },
+                    "saveTo": { "type": "string", "description": "Absolute path to a new .png file." },
+                    "image": { "type": "boolean", "description": "false: only write the file (default true)." }
+                },
+                "required": ["tab"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
     ]
 }
@@ -199,6 +225,10 @@ const PASS_THROUGH: &[&str] = &[
     "debugger_detached",
     "not_attached",
     "stale_node",
+    "stale_ref",
+    "not_visible",
+    "window_minimized",
+    "capture_failed",
 ];
 
 /// Adds what the page looks like to an answer, as a text of its own after the
@@ -256,6 +286,17 @@ fn tool_error(e: RelayError) -> ToolError {
         RelayError::Timeout(m) => ToolError::new("relay_timeout", m),
         RelayError::Cancelled => ToolError::new("cancelled", "the request was cancelled"),
         RelayError::Protocol(m) => ToolError::new("relay_error", m),
+        // A host or an extension from before the method existed. Reloading the extension
+        // makes Chrome start the installed host as well.
+        RelayError::Remote(r)
+            if r.code == "unknown_method" || (r.code == code::BAD_REQUEST && r.message.starts_with("unknown method")) =>
+        {
+            ToolError::new(
+                "extension_outdated",
+                "the extension Chrome runs is older than this a11y-autopilot and cannot do this; nothing was done. \
+Update the extension's directory, reload the extension at chrome://extensions and call again",
+            )
+        }
         RelayError::Remote(r) => match PASS_THROUGH.iter().find(|c| **c == r.code) {
             Some(code) => ToolError::new(code, r.message),
             None => ToolError::new("relay_error", format!("{}: {}", r.code, r.message)),
@@ -386,12 +427,63 @@ fn open_tab(
     Ok(())
 }
 
+/// Opens a page in a new tab behind the user's and returns the tab's id.
+fn create_tab(conn: &mut Conn, url: &str) -> Result<i64, ToolError> {
+    let mut url = url.to_string();
+    // The extension opens exactly the URL that was checked here. It answers any other
+    // spelling with the URL Chrome makes of it, which is checked in turn.
+    for _ in 0..2 {
+        policy::check_new_page(&url)?;
+        match conn.call("open", json!({ "url": url }), SHORT_CALL) {
+            Ok(answer) => {
+                return answer["tab"]
+                    .as_i64()
+                    .ok_or_else(|| ToolError::new("relay_error", "the extension opened a tab without naming it"));
+            }
+            Err(RelayError::Remote(e)) if e.code == "not_canonical" => {
+                let exact = e.detail.as_ref().and_then(|d| d["url"].as_str());
+                url = exact.unwrap_or_default().to_string();
+            }
+            Err(RelayError::Remote(e)) if e.code == "invalid_url" => {
+                return Err(ToolError::new("invalid_arguments", format!("url: {}", e.message)));
+            }
+            Err(RelayError::Timeout(m)) => {
+                return Err(ToolError::new("relay_timeout", format!("{m}; the tab may have opened, look with browser_tabs before trying again")));
+            }
+            Err(e) => return Err(tool_error(e)),
+        }
+    }
+    Err(ToolError::new("invalid_arguments", format!("url: Chrome does not keep {url:?} as it is")))
+}
+
+/// Waits until a new tab shows its page, but no longer than `limit`.
+fn loaded_tab(conn: &mut Conn, id: i64, limit: Duration) -> Result<TabInfo, ToolError> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let tabs = list_tabs(conn)?;
+        let tab = operable_tab(&tabs, &TabRef::Id(id))?;
+        if !tab.loading || Instant::now() >= deadline {
+            return Ok(tab.clone());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Says where the page is that an error left behind.
+fn left_open(tab: i64) -> impl Fn(ToolError) -> ToolError {
+    move |mut e| {
+        e.message.push_str(&format!("; the page was opened in tab {tab}, which stays open"));
+        e
+    }
+}
+
 pub struct Browser {
     client: Client,
     refs: Mutex<RefTable>,
     observed: Mutex<HashMap<i64, Observed>>,
     cfg: RunConfig,
     lock_wait: Duration,
+    load_wait: Duration,
     plans_dir: PathBuf,
     policy: Policy,
 }
@@ -404,6 +496,7 @@ impl Browser {
             observed: Mutex::new(HashMap::new()),
             cfg: RunConfig::default(),
             lock_wait: LOCK_WAIT,
+            load_wait: LOAD_WAIT,
             plans_dir: plans::default_dir(),
             policy: Policy::server(),
         }
@@ -415,6 +508,7 @@ impl Browser {
             "browser_tabs" => self.tabs(args, cancel),
             "browser_observe" => self.observe(args, cancel),
             "browser_run" => self.run(args, cancel, true),
+            "browser_screenshot" => self.screenshot(args, cancel),
             _ => return None,
         };
         Some(outcome.unwrap_or_else(|e| ToolOutput::error(&e)))
@@ -610,11 +704,15 @@ impl Browser {
         let plan = parse_run_args(replay.as_ref().unwrap_or(args), home.as_deref())
             .map_err(|message| ToolError::new("invalid_arguments", message))?;
         let save = store.request_save(args, Kind::Browser)?;
+        let spec = match &plan.tab {
+            RunTab::New(url) => return self.run_in_new_tab(url, &plan, cancel),
+            RunTab::Open(spec) => spec,
+        };
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
         let tabs = list_tabs(&mut conn)?;
         let tab = match page {
             Some(page) => allowed_tab(saved::resolve_page(&tabs, page)?)?,
-            None => operable_tab(&tabs, &plan.tab)?,
+            None => operable_tab(&tabs, spec)?,
         };
         if !plan.items.is_empty() {
             open_tab(&mut conn, tab, self.lock_wait, page)?;
@@ -643,6 +741,37 @@ impl Browser {
             draft.finish_run(report.total, report.done, report.stopped.is_some(), &mut result);
         }
         // A halted run did not do what was asked: flag it as an error result.
+        let out = json_output(result, report.stopped.is_some());
+        Ok(match page {
+            Some(page) => with_page(out, page),
+            None => out,
+        })
+    }
+
+    /// Runs a plan on a page it opens itself. The tab stays open whatever happens, so
+    /// that the user or a later run can go on in it.
+    fn run_in_new_tab(&self, url: &str, plan: &RunArgs, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+        policy::check_new_page(url)?;
+        let mut conn = self.client.connect(cancel).map_err(tool_error)?;
+        let id = create_tab(&mut conn, url)?;
+        let tab = loaded_tab(&mut conn, id, self.load_wait).map_err(left_open(id))?;
+        let opened = open_tab(&mut conn, &tab, self.lock_wait, None);
+        // Opening the page is all an empty plan asks for; it can be shown or not.
+        let unread = match opened {
+            Err(e) if plan.items.is_empty() => Some(format!("page not read: {}: {}\n", e.code, e.message)),
+            opened => opened.map(|()| None).map_err(left_open(id))?,
+        };
+        let report = run::run(&mut conn, &self.refs, id, plan, cancel, &self.cfg);
+        let page = report
+            .stopped
+            .is_none()
+            .then(|| unread.unwrap_or_else(|| self.page_after_run(&mut conn, &tab, cancel)));
+        drop(conn);
+        let mut result = report.to_json();
+        result["url"] = json!(tab.url);
+        if tab.loading {
+            result["loading"] = json!(true);
+        }
         let out = json_output(result, report.stopped.is_some());
         Ok(match page {
             Some(page) => with_page(out, page),

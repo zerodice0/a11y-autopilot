@@ -26,6 +26,31 @@ pub enum TabRef {
     Text(String),
 }
 
+/// Where `browser_run` works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTab {
+    Open(TabRef),
+    /// A new tab for this URL, which is taken as it is, without `${name}`.
+    New(String),
+}
+
+fn parse_run_tab(args: &Value) -> Result<RunTab, String> {
+    let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+    match given("url") {
+        None => parse_tab(args).map(RunTab::Open).map_err(|m| match given("tab") {
+            None => format!("{m}, or url to open a page in a new tab"),
+            Some(_) => m,
+        }),
+        Some(_) if given("tab").is_some() => Err("give tab or url, not both".to_string()),
+        // The tab a saved plan runs in is found by its page, without the query of the URL.
+        Some(_) if given("saveAs").is_some() => Err(
+            "saveAs: not allowed together with url; open the page first, then save a run in its tab".to_string(),
+        ),
+        Some(Value::String(url)) => Ok(RunTab::New(url.trim().to_string())),
+        Some(_) => Err("url: expected a string".to_string()),
+    }
+}
+
 /// Reads the `tab` argument: an integer, or a string that is a tab id or text
 /// to look for in titles and URLs.
 pub fn parse_tab(args: &Value) -> Result<TabRef, String> {
@@ -226,7 +251,7 @@ pub struct Item {
 
 #[derive(Debug, Clone)]
 pub struct RunArgs {
-    pub tab: TabRef,
+    pub tab: RunTab,
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
@@ -297,7 +322,7 @@ fn parse_target_fields(o: &Map<String, Value>, path: &str) -> Result<Option<Targ
 /// Reads the target of a step or expectation: `target` (a ref string or an
 /// object with `ref`, `selector` or `role`/`name`), or the same fields directly
 /// on `obj`.
-fn parse_target(obj: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
+pub fn parse_target(obj: &Map<String, Value>, path: &str) -> Result<Option<Target>, String> {
     match obj.get("target") {
         None | Some(Value::Null) => parse_target_fields(obj, path),
         Some(Value::String(s)) => parse_ref(s).map(|n| Some(Target::Ref(n))).ok_or_else(|| {
@@ -681,7 +706,7 @@ fn parse_item(v: &Value, index: usize, home: Option<&Path>, vars: &Map<String, V
 /// Parses the arguments of `browser_run`. `home` expands `~` in file paths.
 pub fn parse_run_args(v: &Value, home: Option<&Path>) -> Result<RunArgs, String> {
     let obj = v.as_object().ok_or("arguments must be an object")?;
-    let tab = parse_tab(v)?;
+    let tab = parse_run_tab(v)?;
     let empty = Map::new();
     let vars = match obj.get("vars") {
         None | Some(Value::Null) => &empty,
@@ -764,7 +789,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert_eq!(args.tab, TabRef::Text("app".into()));
+        assert_eq!(args.tab, RunTab::Open(TabRef::Text("app".into())));
         assert_eq!(args.settle_ms, Some(500));
         assert!(args.stop_on_mismatch);
         let steps = &args.items[0].steps;

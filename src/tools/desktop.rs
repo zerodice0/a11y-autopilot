@@ -40,7 +40,7 @@ pub fn call<B: Backend>(
     args: &Value,
     cancel: &CancelToken,
 ) -> Option<ToolOutput> {
-    if matches!(name, "browser_tabs" | "browser_observe" | "browser_run") {
+    if name.starts_with("browser_") {
         return crate::browser::tools::call(name, args, cancel);
     }
     let handler: fn(&Engine<B>, &Args<'_>, &CancelToken) -> ToolResult = match name {
@@ -417,13 +417,7 @@ fn screenshot<B: Backend>(engine: &Engine<B>, args: &Args<'_>, cancel: &CancelTo
     ])?;
     let target = Target::parse(args, true)?;
     let image = args.boolean("image")?.unwrap_or(true);
-    let save = args.nonempty("saveTo")?.map(record::absolute).transpose()?;
-    if let Some(path) = save {
-        if path.extension().and_then(|e| e.to_str()) != Some("png") {
-            return Err(invalid("saveTo must name a new .png file"));
-        }
-        crate::engine::record::require_new(path)?;
-    }
+    let save = args.new_png()?;
     let region = args.get("region").map(Args::region).transpose()?;
     let max_size = (
         args.uint("maxWidth", 1, 3840)?

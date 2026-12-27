@@ -1,29 +1,40 @@
 //! Argument validation shared by the desktop tools.
 
+use std::path::Path;
+
 use serde_json::{Map, Value};
 
 use crate::engine::capture::{FramePoint, FrameRegion};
 use crate::engine::frames::parse_frame;
+use crate::engine::record::require_new;
 use crate::engine::ToolError;
 
-pub(super) fn invalid(message: impl Into<String>) -> ToolError {
+pub(crate) fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::new("invalid_arguments", message)
 }
 
-pub(super) struct Args<'a> {
+pub(super) fn absolute(path: &str) -> Result<&Path, ToolError> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(invalid("saveTo must be an absolute path"));
+    }
+    Ok(path)
+}
+
+pub(crate) struct Args<'a> {
     values: &'a Map<String, Value>,
     prefix: &'a str,
 }
 
 impl<'a> Args<'a> {
-    pub(super) fn parse(value: &'a Value, prefix: &'a str) -> Result<Self, ToolError> {
+    pub(crate) fn parse(value: &'a Value, prefix: &'a str) -> Result<Self, ToolError> {
         let values = value
             .as_object()
             .ok_or_else(|| invalid(format!("{prefix}: expected an object")))?;
         Ok(Self { values, prefix })
     }
 
-    pub(super) fn only(&self, fields: &[&str]) -> Result<(), ToolError> {
+    pub(crate) fn only(&self, fields: &[&str]) -> Result<(), ToolError> {
         if let Some(key) = self.values.keys().find(|k| !fields.contains(&k.as_str())) {
             return Err(self.error(key, "unknown argument"));
         }
@@ -38,11 +49,11 @@ impl<'a> Args<'a> {
         }
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<&'a Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
         self.values.get(key).filter(|v| !v.is_null())
     }
 
-    pub(super) fn within_json_bytes(&self, limit: usize) -> bool {
+    pub(crate) fn within_json_bytes(&self, limit: usize) -> bool {
         struct Budget(usize);
         impl std::io::Write for Budget {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -57,7 +68,7 @@ impl<'a> Args<'a> {
         serde_json::to_writer(Budget(limit), self.values).is_ok()
     }
 
-    pub(super) fn text(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
+    pub(crate) fn text(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
         self.get(key)
             .map(|v| {
                 v.as_str()
@@ -66,7 +77,7 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
-    pub(super) fn nonempty(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
+    pub(crate) fn nonempty(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
         self.text(key)?
             .map(|s| {
                 if s.trim().is_empty() {
@@ -78,7 +89,19 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
-    pub(super) fn boolean(&self, key: &str) -> Result<Option<bool>, ToolError> {
+    /// `saveTo` of a tool that writes one picture: a new .png file.
+    pub(crate) fn new_png(&self) -> Result<Option<&'a Path>, ToolError> {
+        let Some(path) = self.nonempty("saveTo")?.map(absolute).transpose()? else {
+            return Ok(None);
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            return Err(invalid("saveTo must name a new .png file"));
+        }
+        require_new(path)?;
+        Ok(Some(path))
+    }
+
+    pub(crate) fn boolean(&self, key: &str) -> Result<Option<bool>, ToolError> {
         self.get(key)
             .map(|v| {
                 v.as_bool()
@@ -87,7 +110,7 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
-    pub(super) fn uint(&self, key: &str, min: u64, max: u64) -> Result<Option<u64>, ToolError> {
+    pub(crate) fn uint(&self, key: &str, min: u64, max: u64) -> Result<Option<u64>, ToolError> {
         self.get(key)
             .map(|v| {
                 v.as_u64()
@@ -104,14 +127,14 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
-    pub(super) fn number(&self, key: &str) -> Result<f64, ToolError> {
+    pub(crate) fn number(&self, key: &str) -> Result<f64, ToolError> {
         self.get(key)
             .and_then(Value::as_f64)
             .filter(|n| n.is_finite())
             .ok_or_else(|| self.error(key, "required finite number"))
     }
 
-    pub(super) fn menu_path(&self) -> Result<Vec<String>, ToolError> {
+    pub(crate) fn menu_path(&self) -> Result<Vec<String>, ToolError> {
         let Some(path) = self.get("path") else {
             return Ok(Vec::new());
         };
@@ -155,13 +178,13 @@ impl<'a> Args<'a> {
         })
     }
 
-    pub(super) fn point(value: &'a Value) -> Result<FramePoint, ToolError> {
+    pub(crate) fn point(value: &'a Value) -> Result<FramePoint, ToolError> {
         let args = Args::parse(value, "at")?;
         args.only(&["x", "y", "frame"])?;
         args.frame_point()
     }
 
-    pub(super) fn region(value: &'a Value) -> Result<FrameRegion, ToolError> {
+    pub(crate) fn region(value: &'a Value) -> Result<FrameRegion, ToolError> {
         let args = Args::parse(value, "region")?;
         args.only(&["x", "y", "width", "height", "frame"])?;
         let width = args.number("width")?;

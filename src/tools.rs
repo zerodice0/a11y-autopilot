@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::engine::ToolError;
 
 mod annotate;
-mod args;
+pub(crate) mod args;
 mod desktop;
 mod gesture;
 mod schema;
@@ -163,9 +163,44 @@ pub fn base64_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// Decodes standard Base64 text; `None` when it is not that.
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    let mut bits = 0u32;
+    let mut count = 0;
+    for c in text {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_decoding_reverses_the_encoding() {
+        for len in 0..6u8 {
+            let bytes: Vec<u8> = (0..len).map(|i| 250 - i * 61).collect();
+            assert_eq!(base64_decode(&base64_encode(&bytes)), Some(bytes));
+        }
+        assert_eq!(base64_decode("Zg-_"), None);
+    }
 
     #[test]
     fn base64_matches_the_standard_alphabet_and_padding() {

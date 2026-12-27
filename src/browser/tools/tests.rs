@@ -108,6 +108,7 @@ fn tab(id: i64, title: &str, url: &str) -> TabInfo {
         title: title.into(),
         url: url.into(),
         active: false,
+        loading: false,
     }
 }
 
@@ -116,10 +117,10 @@ fn other(id: i64, title: &str, url: &str) -> Value {
 }
 
 #[test]
-fn three_browser_tools_are_defined_with_object_schemas() {
+fn the_browser_tools_are_defined_with_object_schemas() {
     let defs = definitions();
     let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["browser_tabs", "browser_observe", "browser_run"]);
+    assert_eq!(names, ["browser_tabs", "browser_observe", "browser_run", "browser_screenshot"]);
     for d in &defs {
         assert_eq!(d["inputSchema"]["type"], "object");
         assert!(d["description"].as_str().unwrap().len() > 100);
@@ -749,6 +750,171 @@ fn a_plan_with_no_items_attaches_nothing() {
 }
 
 #[test]
+fn a_url_opens_a_new_tab_and_the_plan_runs_there() {
+    let mut p = page();
+    p.loading = 3;
+    let stack = stack("open", p);
+    let out = stack.call("browser_run", json!({"url": "https://a.example/book?q=${x}", "items": [
+        {"id": 1, "steps": [{"op": "fill", "target": {"selector": "#t"}, "value": "$${name}"}]},
+    ]}));
+    let report = structured(&out);
+    assert_eq!((&report["done"], &report["tab"]), (&json!(1), &json!(105)), "{report}");
+    assert_eq!(report["url"], "https://a.example/book?q=${x}");
+    assert!(report.get("loading").is_none(), "{report}");
+    assert_eq!(stack.page().named("재생 시각(초)").value.as_deref(), Some("${name}"));
+    // Nobody has seen this page yet: all of it is shown, not a difference.
+    let shown = page_of(&out);
+    assert!(shown.starts_with("tab 105 ") && shown.contains("- button \"원본\" [ref=b"), "{shown}");
+    stack.wait_for_log("release", 1);
+}
+
+#[test]
+fn an_empty_plan_only_opens_and_shows_the_page() {
+    let mut p = page();
+    p.loading = usize::MAX;
+    let mut stack = stack("open-empty", p);
+    stack.browser.load_wait = Duration::from_millis(20);
+    let out = stack.call("browser_run", json!({"url": "https://a.example/", "items": []}));
+    let report = structured(&out);
+    assert_eq!((&report["total"], &report["tab"], &report["loading"]), (&json!(0), &json!(105), &json!(true)), "{report}");
+    assert!(page_of(&out).contains("[ref=b") && !out.is_error);
+    assert_eq!(stack.page().acts, 0);
+}
+
+#[test]
+fn a_failed_plan_leaves_its_new_tab_open() {
+    let stack = stack("open-fails", page());
+    let out = stack.call("browser_run", json!({"url": "https://a.example/", "stopOnMismatch": true, "items": [
+        {"id": 1, "steps": [{"op": "click", "target": {"selector": "#none"}}]}, {"id": 2},
+    ]}));
+    let report = structured(&out);
+    assert_eq!((&report["failures"][0]["reason"], &report["notRun"], &report["tab"]), (&json!("not_found"), &json!(1), &json!(105)));
+    let out = stack.call("browser_run", json!({"tab": 105, "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}]}));
+    assert_eq!(structured(&out)["done"], 1);
+}
+
+#[test]
+fn what_may_not_be_opened_is_refused_before_a_tab_opens() {
+    let mut p = page();
+    p.canonical = Some("https://vault.bitwarden.com/");
+    let stack = stack("open-refused", p);
+    let run = |url: &str| error_code(&stack.call("browser_run", json!({"url": url, "items": []})));
+    assert_eq!(run("https://my.1password.com/"), "forbidden_tab");
+    assert_eq!(stack.page().count("open"), 0);
+    // Chrome reads this as an address that is off limits.
+    assert_eq!(run("https://vault%2Ebitwarden.com/"), "forbidden_tab");
+    assert_eq!(stack.page().tab, 5);
+    stack.page().canonical = Some("https://me@a.example/");
+    assert_eq!(run("https:///me@a.example/"), "invalid_arguments");
+    assert_eq!(stack.page().tab, 5);
+    stack.page().canonical = Some("https://a.example/");
+    assert!(!stack.call("browser_run", json!({"url": "HTTPS://A.example", "items": []})).is_error);
+    assert_eq!(stack.page().url, "https://a.example/");
+}
+
+#[test]
+fn a_page_that_leads_off_limits_is_neither_read_nor_operated() {
+    let mut p = page();
+    p.after_open = Some(|p| p.url = "https://vault.bitwarden.com/".into());
+    let stack = stack("open-redirect", p);
+    let out = stack.call("browser_run", json!({"url": "https://a.example/", "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}]}));
+    assert_eq!(error_code(&out), "forbidden_tab");
+    assert!(text(&out).contains("tab 105, which stays open"), "{}", text(&out));
+    let p = stack.page();
+    assert_eq!((p.count("attach"), p.acts), (0, 0));
+}
+
+#[test]
+fn an_extension_from_before_a_method_says_to_reload_it() {
+    let mut p = page();
+    p.old = true;
+    let stack = stack("old-extension", p);
+    for (tool, args) in [
+        ("browser_run", json!({"url": "https://a.example/", "items": []})),
+        ("browser_screenshot", json!({"tab": 5})),
+    ] {
+        let out = stack.call(tool, args);
+        assert_eq!(error_code(&out), "extension_outdated");
+        assert!(text(&out).contains("chrome://extensions"));
+    }
+    let host = tool_error(RelayError::Remote(crate::browser::protocol::RemoteError::new("bad_request", "unknown method 'open'")));
+    assert_eq!(host.code, "extension_outdated");
+}
+
+/// A picture whose pixels tell where they are, and do not compress to nothing.
+fn picture(width: u32, height: u32) -> Vec<u8> {
+    let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, y as u8, (x * y * 31) as u8, 255])).collect();
+    crate::image::Pixels::new(width, height, rgba).unwrap().to_png().unwrap()
+}
+
+fn image(out: &ToolOutput) -> crate::image::Pixels {
+    let Content::Image { data, .. } = &out.content[0] else { panic!("expected an image") };
+    crate::image::Pixels::from_png(data).unwrap()
+}
+
+#[test]
+fn a_screenshot_arrives_in_parts_and_is_shrunk_to_the_limits() {
+    let mut p = page();
+    p.shot = (picture(200, 100), json!({"width": 200, "height": 100}));
+    let stack = stack("shot", p);
+    let out = stack.call("browser_screenshot", json!({"tab": 5}));
+    assert!(matches!(&out.content[0], Content::Image { data, .. } if *data == stack.page().shot.0), "passed on as it is");
+    assert!(stack.page().count("part") > 1);
+    let line = |out: &ToolOutput| match &out.content[1] { Content::Text(t) => t.clone(), _ => panic!("expected text") };
+    assert_eq!(line(&out), "tab 5 · url http://127.0.0.1:8765/ · 200x100 px");
+    let out = stack.call("browser_screenshot", json!({"tab": 5, "maxWidth": 50}));
+    assert_eq!((image(&out).width, image(&out).height), (50, 25));
+    assert!(line(&out).contains("shrunk from 200x100"), "{}", line(&out));
+    stack.call("browser_screenshot", json!({"tab": 5, "fullPage": true}));
+    let asked = stack.page().log.iter().rfind(|l| l.starts_with("screenshot:")).unwrap().clone();
+    assert!(asked.contains("\"fullPage\":true") && asked.contains("\"maxHeight\":2000"), "{asked}");
+    stack.wait_for_log("release", 3);
+}
+
+#[test]
+fn a_screenshot_of_an_element_is_cut_out_in_device_pixels_and_can_be_saved() {
+    let mut p = page();
+    p.shot = (picture(200, 100), json!({
+        "width": 20, "height": 10, "pixelRatio": 2, "crop": {"x": 10, "y": 5, "width": 20, "height": 10}
+    }));
+    let stack = stack("shot-target", p);
+    let tree = text(&stack.call("browser_observe", json!({"tab": 5})));
+    let reference = tree.lines().find(|l| l.contains("\"제거 결과\"")).unwrap().split_once("[ref=").unwrap().1.split_once(']').unwrap().0;
+    let path = stack.socket.with_file_name("button.png");
+    let args = json!({"tab": 5, "target": {"ref": reference}, "saveTo": path});
+    let out = stack.call("browser_screenshot", args.clone());
+    let cut = image(&out);
+    assert_eq!((cut.width, cut.height, &cut.rgba[..2]), (40, 20, &[20, 10][..]));
+    assert_eq!(out.structured.as_ref().unwrap()["path"], json!(path));
+    assert_eq!(crate::image::Pixels::from_png(&std::fs::read(&path).unwrap()).unwrap(), cut);
+    let asked = stack.page().log.iter().rfind(|l| l.starts_with("screenshot:")).unwrap().clone();
+    assert!(asked.contains("\"backend\":7") && asked.contains("\"role\":\"button\""), "{asked}");
+    assert_eq!(error_code(&stack.call("browser_screenshot", args)), "file_exists");
+    std::fs::remove_file(&path).unwrap();
+    let out = stack.call("browser_screenshot", json!({"tab": 5, "saveTo": path, "image": false}));
+    assert_eq!((out.content.len(), structured(&out)["width"].clone()), (1, json!(40)));
+    let missing = stack.call("browser_screenshot", json!({"tab": 5, "target": {"selector": "#none"}}));
+    assert_eq!(error_code(&missing), "not_found");
+}
+
+#[test]
+fn no_picture_leaves_a_page_that_is_off_limits() {
+    let mut p = page();
+    p.other_tabs = vec![other(6, "Vault", "https://vault.bitwarden.com/")];
+    p.shot = (picture(20, 10), json!({"urls": ["https://vault.bitwarden.com/", "http://127.0.0.1:8765/"]}));
+    let stack = stack("shot-vault", p);
+    assert_eq!(error_code(&stack.call("browser_screenshot", json!({"tab": 6}))), "forbidden_tab");
+    assert_eq!(stack.page().count("attach"), 0);
+    let path = stack.socket.with_file_name("vault.png");
+    for urls in [["https://vault.bitwarden.com/", "http://a/"], ["http://a/", "https://vault.bitwarden.com/"]] {
+        stack.page().shot.1["urls"] = json!(urls);
+        let out = stack.call("browser_screenshot", json!({"tab": 5, "saveTo": path}));
+        assert_eq!(error_code(&out), "forbidden_tab");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn a_busy_tab_fails_the_call_without_touching_the_page() {
     let stack = stack("busy", page());
     // Someone else is working in the tab.
@@ -831,6 +997,20 @@ fn bad_arguments_are_reported_before_anything_is_contacted() {
     for (tool, args, needle) in [
         ("browser_run", json!({"items": []}), "tab: required"),
         ("browser_run", json!({"tab": 1}), "items"),
+        ("browser_run", json!({"items": []}), "or url"),
+        ("browser_run", json!({"tab": 1, "url": "https://a.example/", "items": []}), "not both"),
+        ("browser_run", json!({"url": "https://a.example/", "items": [], "saveAs": "x"}), "saveAs"),
+        ("browser_run", json!({"url": "https://a.example/"}), "items"),
+        ("browser_run", json!({"url": "file:///etc/passwd", "items": []}), "http"),
+        ("browser_run", json!({"url": "https://me:pw@a.example/", "items": []}), "password"),
+        ("browser_run", json!({"plan": "x", "url": "https://a.example/"}), "url: not allowed"),
+        ("browser_screenshot", json!({}), "tab: required"),
+        ("browser_screenshot", json!({"tab": 1, "fullPage": true, "target": {"selector": "a"}}), "not both"),
+        ("browser_screenshot", json!({"tab": 1, "saveTo": "a.png"}), "absolute"),
+        ("browser_screenshot", json!({"tab": 1, "saveTo": "/a.jpg"}), ".png"),
+        ("browser_screenshot", json!({"tab": 1, "image": false}), "saveTo"),
+        ("browser_screenshot", json!({"tab": 1, "maxWidth": 0}), "maxWidth"),
+        ("browser_screenshot", json!({"tab": 1, "format": "jpeg"}), "unknown argument"),
         (
             "browser_run",
             json!({"tab": 1, "items": [{"steps": [{"op": "click"}]}]}),

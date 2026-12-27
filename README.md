@@ -979,7 +979,7 @@ macOS의 권한은 서버를 띄운 앱(터미널 등)에 속하고, 사용자�
 
 ## 브라우저 릴레이 (Chrome 확장)
 
-사용자가 로그인해 둔 실제 Chrome의 탭을 읽고 조작하는 도구(`browser_tabs`, `browser_observe`, `browser_run`)입니다. Chrome 136부터 기본 프로필에서는 `--remote-debugging-port`가 무시되므로 CDP 포트로 접속하는 방식은 쓸 수 없습니다. 그래서 이 저장소의 Chrome 확장(`extension/`)이 `chrome.debugger`로 탭에 붙고, Native Messaging으로 이 바이너리와 이어집니다. `desktop_*` 도구와 달리 접근성 API가 아니라 Chrome의 디버거 인터페이스로 페이지에 입력 이벤트를 보냅니다. 운영체제의 키보드·포인터 입력은 쓰지 않으며, 대상 탭이 뒤에 있어도 됩니다. 이 도구들에는 손쉬운 사용 같은 운영체제 권한이 필요하지 않습니다.
+사용자가 로그인해 둔 실제 Chrome의 탭을 읽고 조작하는 도구(`browser_tabs`, `browser_observe`, `browser_run`, `browser_screenshot`)입니다. Chrome 136부터 기본 프로필에서는 `--remote-debugging-port`가 무시되므로 CDP 포트로 접속하는 방식은 쓸 수 없습니다. 그래서 이 저장소의 Chrome 확장(`extension/`)이 `chrome.debugger`로 탭에 붙고, Native Messaging으로 이 바이너리와 이어집니다. `desktop_*` 도구와 달리 접근성 API가 아니라 Chrome의 디버거 인터페이스로 페이지에 입력 이벤트를 보냅니다. 운영체제의 키보드·포인터 입력은 쓰지 않으며, 대상 탭이 뒤에 있어도 됩니다. 이 도구들에는 손쉬운 사용 같은 운영체제 권한이 필요하지 않습니다.
 
 ```
 MCP 서버 ──Unix 소켓──▶ 네이티브 호스트 ──stdio 프레임──▶ Chrome 확장 ──chrome.debugger──▶ 탭
@@ -991,13 +991,15 @@ omp·pi가 실행            Chrome이 실행                      MV3 서비스
 - 확장이 `connectNative`를 부르면 Chrome이 이 바이너리를 호스트로 실행합니다. 첫 인자의 확장 id가 고정 id와 다르면 아무것도 하지 않고 끝납니다.
 - 소켓 연결 하나가 탭 하나의 사용권입니다. 같은 탭을 두 서버가 동시에 조작하지 못하며, 나중에 온 호출은 최대 10초 기다린 뒤 `tab_busy`를 돌려줍니다. 연결이 끊기면 사용권이 풀리고 디버거가 탭에서 떨어집니다.
 - 소켓이 하나이므로 호스트도 하나만 서비스합니다. 먼저 뜬 호스트가 소켓을 쥐고, 나중에 뜬 호스트(다른 Chrome 프로필 등)는 기다리다가 먼저 뜬 호스트가 끝나면 이어받습니다.
-- 계획의 의미(대상 해석, 신원 확인, 조건 대기, 실패 보고)는 이 바이너리가 처리합니다. 확장이 하는 일은 탭 목록, 디버거 연결과 해제, 트리 읽기, 요소 하나에 대한 동작으로 정해져 있고, 임의의 CDP 명령이나 스크립트는 받지 않습니다.
+- 계획의 의미(대상 해석, 신원 확인, 조건 대기, 실패 보고)는 이 바이너리가 처리합니다. 확장이 하는 일은 탭 목록, 새 탭 열기, 디버거 연결과 해제, 트리 읽기, 화면 찍기, 요소 하나에 대한 동작으로 정해져 있고, 임의의 CDP 명령이나 스크립트는 받지 않습니다.
 
 ### 설치
 
 1. `a11y-autopilot install`을 실행합니다. Chrome이 네이티브 호스트 매니페스트를 찾는 폴더에 `io.github.zerodice0.a11y_autopilot.json`을 씁니다. macOS는 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts`, Linux는 `${XDG_CONFIG_HOME:-~/.config}/google-chrome/NativeMessagingHosts`입니다. Chromium이나 Edge처럼 다른 브라우저는 `A11Y_AUTOPILOT_NATIVE_HOSTS_DIR`로 그 브라우저의 폴더를 지정합니다. 매니페스트에는 이 바이너리의 절대 경로와, 고정 확장 id 하나만 허용하는 `allowed_origins`가 들어 있습니다. 바이너리를 옮겼다면 다시 실행합니다.
 2. Chrome에서 `chrome://extensions`를 열고 개발자 모드를 켠 뒤 「압축해제된 확장 프로그램을 로드합니다」로 이 저장소의 `extension/` 폴더를 고릅니다. `install`이 끝에 그 폴더의 경로를 안내합니다.
 3. `a11y-autopilot status`의 `relay` 줄이 `connected (extension …)`이면 연결된 것입니다.
+
+바이너리를 새 버전으로 바꿨으면 `extension/` 폴더도 같은 버전으로 바꾸고 `chrome://extensions`에서 확장을 새로고침합니다. 확장과 호스트는 새로고침할 때까지 이전 버전으로 동작하며, 이전 버전에 없는 기능을 쓰면 `extension_outdated`가 나옵니다.
 
 Chrome은 네이티브 메시징 연결이 열려 있는 동안 확장의 서비스 워커를 유지합니다. 호스트가 끊기면 확장이 1초부터 30초까지 간격을 늘려 가며 다시 연결하고, 서비스 워커가 멈춘 경우를 위해 30초마다 알람으로 깨어나 연결을 확인합니다. `uninstall`은 매니페스트만 지웁니다. 확장은 `chrome://extensions`에서 직접 제거합니다. `status`는 릴레이 상태를 보여 주지만 종료 코드에는 반영하지 않습니다. 종료 코드는 지금까지처럼 데스크톱 권한만 따릅니다.
 
@@ -1011,7 +1013,7 @@ openssl rsa -in key.pem -pubout -outform DER | openssl dgst -sha256 -binary | he
 
 ### 도구 계약
 
-세 도구 모두 `tab`으로 탭을 고릅니다. `tab`은 `browser_tabs`가 돌려준 탭 id(정수)이거나 제목이나 URL에 포함된 글자입니다. 글자는 탭 하나에만 맞아야 하며, 둘 이상에 맞으면 `ambiguous_tab` 오류입니다.
+`browser_tabs`를 뺀 도구는 모두 `tab`으로 탭을 고릅니다. `tab`은 `browser_tabs`가 돌려준 탭 id(정수)이거나 제목이나 URL에 포함된 글자입니다. 글자는 탭 하나에만 맞아야 하며, 둘 이상에 맞으면 `ambiguous_tab` 오류입니다.
 
 #### `browser_tabs {query?}`
 
@@ -1071,7 +1073,7 @@ tab 1140900117 "주문 관리" · url http://127.0.0.1:52309/orders.html · 11 n
 - 페이지 제목은 찾는 대상이 아닙니다. 여러 요소에 나뉘어 있는 글자는 한 번에 찾지 못하므로 일부만 넣습니다.
 - `diff`와 함께 쓸 수 없고, `maxDepth`는 쓰지 않습니다. 찾은 뒤의 `diff`는 이때 읽은 화면 전체와 비교합니다.
 
-#### `browser_run {tab, items, vars?, saveAs?, settleMs?, stopOnMismatch?}` 또는 `browser_run {plan, vars?, settleMs?, stopOnMismatch?}`
+#### `browser_run {tab | url, items, vars?, saveAs?, settleMs?, stopOnMismatch?}` 또는 `browser_run {plan, vars?, settleMs?, stopOnMismatch?}`
 
 계획 전체를 한 번에 실행하고 실패한 항목만 돌려받습니다. 항목, `expect`, `settleMs`, `stopOnMismatch`는 `desktop_run`과 같고, 단계의 `op`와 대상이 다릅니다. 사내 웹앱에서 파일을 열고, 미리보기 모드를 바꾸고, 재생 시각을 정하는 작업은 이렇게 한 번에 실행합니다.
 
@@ -1139,6 +1141,30 @@ tab 1140900116 "Media tester" · diff against the previous observation (+0 -0 ~2
 - 비밀번호 입력란의 값은 여기에도 나오지 않습니다. 마지막 단계가 비밀번호 관리자 웹앱으로 이동시켰으면 화면을 보여 주지 않습니다.
 - `a11y-autopilot run`으로 실행하면 화면을 읽지 않습니다.
 
+##### 새 탭에서 실행하기
+
+`tab` 대신 `url`을 주면 그 페이지를 새 탭에서 열고, 불러온 뒤 `items`를 실행합니다. 새 탭은 사용자가 보고 있는 탭의 뒤에 열리며 앞으로 나오지 않습니다.
+
+```json
+{"url": "https://example.com/book", "stopOnMismatch": true, "items": [
+  {"id": "1 fill", "steps": [
+    {"op": "wait", "until": {"target": {"selector": "#name"}, "state": "exists"}, "timeoutMs": 10000},
+    {"op": "fill", "target": {"selector": "#name"}, "value": "Ada"}]}
+]}
+```
+
+```json
+{"tab": 1140900130, "url": "https://example.com/book", "done": 1, "total": 1, "ms": 41, "failures": []}
+```
+
+- 결과의 `tab`으로 다음 실행을 이어 갑니다. 단계가 실패하거나 실행이 멈춰도 탭을 닫지 않으므로, 사용자가 로그인한 뒤 같은 탭에서 이어 갈 수 있습니다.
+- `items`가 빈 배열이면 탭을 열고 화면만 돌려줍니다. 처음 보는 페이지이므로 바뀐 줄이 아니라 트리를 16 KiB까지 돌려줍니다.
+- 결과의 `url`은 불러온 뒤의 주소입니다. 로그인 페이지로 이동했는지 여기서 알 수 있습니다. 15초 안에 다 불러오지 못하면 `"loading": true`를 붙이고 그대로 실행합니다.
+- `http://`와 `https://` 주소만 받습니다. 사용자 이름이나 비밀번호가 든 주소, 비밀번호 관리자 웹앱, Chrome 웹 스토어는 탭을 열기 전에 거절합니다. 다르게 적은 주소(`https://vault%2Ebitwarden.com/` 등)도 Chrome이 해석한 주소로 확인합니다. 연 페이지가 비밀번호 관리자 웹앱으로 이동하면 읽거나 조작하지 않습니다.
+- 주소는 글자 그대로 쓰며 `${name}`을 바꾸지 않습니다. `tab`, `saveAs`, `plan`과 함께 쓸 수 없습니다. 반복할 작업이면 결과의 `tab`에서 `saveAs`로 한 번 더 실행해 저장합니다.
+
+##### 실패와 중단
+
 | 실패 사유 | 의미 |
 | --- | --- |
 | `stale_ref` | 동작 직전에 읽은 역할이나 이름이 ref를 읽었을 때와 달라졌거나, 요소가 사라졌습니다. |
@@ -1170,7 +1196,7 @@ tab 1140900116 "Media tester" · diff against the previous observation (+0 -0 ~2
 | 오류 | 의미 |
 | --- | --- |
 | `browser_unavailable` | 확장이 연결되어 있지 않습니다. Chrome이 꺼져 있거나, 확장을 로드하지 않았거나, 호스트 매니페스트가 없습니다. 메시지에 설치 순서를 안내합니다. |
-| `extension_disconnected`, `extension_not_ready`, `extension_outdated` | 호출 도중 연결이 끊겼거나, 확장이 아직 준비되지 않았거나, 확장의 프로토콜 버전이 이 서버와 다릅니다(확장을 다시 로드합니다). |
+| `extension_disconnected`, `extension_not_ready`, `extension_outdated` | 호출 도중 연결이 끊겼거나, 확장이 아직 준비되지 않았거나, 확장이 이 서버보다 오래됐습니다(확장 폴더를 갱신하고 새로고침합니다). |
 | `no_tab`, `ambiguous_tab` | `tab`에 맞는 탭이 없거나 둘 이상입니다. 후보를 메시지에 적습니다. |
 | `forbidden_tab` | 비밀번호 관리자 웹앱의 탭입니다. |
 | `restricted_tab` | `chrome://` 페이지, 다른 확장의 페이지, `view-source:`, Chrome 웹 스토어처럼 Chrome이 확장에 디버깅을 허용하지 않는 탭입니다. |
@@ -1179,11 +1205,33 @@ tab 1140900116 "Media tester" · diff against the previous observation (+0 -0 ~2
 | `relay_timeout`, `relay_error` | 확장이 30초 안에 응답하지 않았거나, 응답을 해석하지 못했습니다. |
 | `invalid_arguments` | 인자가 올바르지 않습니다. 메시지에 잘못된 위치를 적습니다. |
 
+#### `browser_screenshot {tab, target?, fullPage?, maxWidth?, maxHeight?, saveTo?, image?}`
+
+탭의 PNG 이미지를 돌려줍니다. 차트, 이미지, 배치처럼 트리로 알 수 없는 것을 볼 때 씁니다. 다른 탭 뒤에 있는 탭도 찍으며, 탭을 앞으로 가져오거나 사용자의 포커스를 옮기지 않습니다.
+
+```
+tab 1140900116 · url http://127.0.0.1:52309/browser_page.html · 1280x720 px
+```
+
+| 인자 | 설명 |
+| --- | --- |
+| `target` | 요소 하나만 찍습니다. `browser_run`의 대상과 같습니다. 화면 밖에 있으면 스크롤해서 보이게 합니다. |
+| `fullPage` | `true`이면 창에 보이는 부분이 아니라 페이지 전체를 찍습니다. `target`과 함께 쓸 수 없습니다. |
+| `maxWidth`, `maxHeight` | 이미지의 최대 크기입니다. 더 크면 비율을 유지하며 줄입니다. 기본값은 1280과 896이고 `fullPage`이면 높이가 2000입니다. 3840과 16384까지 쓸 수 있습니다. |
+| `saveTo`, `image` | `desktop_screenshot`과 같습니다. 다만 `image: false`는 `saveTo`와 함께 써야 합니다. |
+
+- `saveTo`를 주면 `{"tab", "url", "width", "height", "shows", "path"}` 객체가 함께 나옵니다. `shows`는 이미지에 담긴 부분의 크기(CSS 픽셀)입니다.
+- `fullPage`와 창보다 큰 `target`은 페이지를 잠시 그 크기로 배치해서 찍습니다. 이때 페이지에 `resize` 이벤트가 일어날 수 있습니다.
+- 최소화된 창의 탭은 Chrome이 그리지 않아 찍을 수 없습니다. 창을 되돌리지 않고 `window_minimized`로 거절합니다. `browser_observe`와 `browser_run`은 그대로 쓸 수 있습니다.
+- Chrome이 12초 안에 페이지를 그리지 못하면 `capture_failed`, 요소에 보이는 영역이 없으면 `not_visible`입니다. 다른 실행이 그 탭을 쓰고 있으면 끝나기를 10초까지 기다립니다.
+- 비밀번호 관리자 웹앱의 탭은 `forbidden_tab`으로 거절합니다. 찍기 전과 후의 주소를 모두 확인하므로, 찍는 동안 그런 주소로 이동하면 이미지를 돌려주지도 저장하지도 않습니다.
+- 이미지에는 페이지에 보이는 것이 그대로 담깁니다. 페이지가 비밀번호를 가리지 않고 보여 주고 있으면 이미지에도 보입니다.
+
 ### 안전 장치
 
 - **고정된 확장 하나만 허용합니다.** 호스트 매니페스트의 `allowed_origins`에는 위의 확장 id 하나만 있고, 호스트도 실행 인자의 origin을 한 번 더 확인합니다.
 - **같은 사용자의 프로세스만 연결합니다.** 소켓 파일은 0600이고 연결할 때 상대 프로세스의 uid를 확인합니다. 웹페이지가 닿을 수 있는 포트는 없습니다.
-- **확장의 기능은 고정되어 있습니다.** 호출자가 보낸 스크립트나 CDP 명령은 실행하지 않습니다. 페이지에서 실행하는 함수는 확장에 들어 있는 고정된 글자뿐이며, 호출자의 입력은 인자로만 넘깁니다. 페이지를 이동하는 기능은 없습니다.
+- **확장의 기능은 고정되어 있습니다.** 호출자가 보낸 스크립트나 CDP 명령은 실행하지 않습니다. 페이지에서 실행하는 함수는 확장에 들어 있는 고정된 글자뿐이며, 호출자의 입력은 인자로만 넘깁니다. 주소로 페이지를 여는 것은 `browser_run`의 `url`뿐이며, 새 탭에서 엽니다.
 - **비밀번호 입력란은 읽지도 쓰지도 않습니다.** Chrome은 접근성 값을 점(•)으로 가려서 보내지만 그 점의 수로 길이가 드러납니다. 그래서 확장이 비밀번호 입력란을 찾아 값과 하위 노드를 없애고 역할을 `securetextfield`로 바꿔 보내며, 서버도 이런 노드의 값을 버립니다. `fill`, `type`, 글자 키는 대상이 비밀번호 입력란이면 거절합니다.
 - **비밀번호 관리자 웹앱은 거절합니다.** Bitwarden, 1Password, LastPass, Dashlane, Keeper, NordPass, Enpass, RoboForm, Google 비밀번호 관리자, Proton Pass의 주소(하위 도메인 포함)를 가진 탭은 `browser_tabs`에서 빼고 관찰과 조작을 모두 거절합니다(`forbidden_tab`). 실행 중에 이동하는 경우도 막기 위해 페이지에 동작을 보내기 직전과 페이지에서 읽은 직후마다 탭의 주소를 확인하고, 해당하면 실행을 멈춥니다. 주소를 확인한 직후의 수 밀리초 사이에 이동이 끝나는 경우까지는 막지 못합니다. 목록은 `src/browser/policy.rs`에 있습니다.
 - **Chrome의 알림이 남습니다.** 탭에 디버거가 붙어 있는 동안 Chrome이 「이 브라우저를 디버깅하고 있습니다」 막대를 보여 줍니다. 사용자가 막대에서 취소하면 실행이 멈춥니다. 디버거는 탭을 읽거나 실행한 직후에 떼어 내며, 호출이 끝나지 않고 연결이 끊겨도 호스트가 대신 뗍니다.
@@ -1192,7 +1240,7 @@ tab 1140900116 "Media tester" · diff against the previous observation (+0 -0 ~2
 ### 한계
 
 - `<iframe>` 안의 내용은 트리에 들어가지 않고 조작할 수도 없습니다.
-- 페이지를 이동하는 기능은 없습니다. 조작할 페이지는 사용자가 탭에 열어 둡니다.
+- 열려 있는 탭을 다른 주소로 이동시키는 기능은 없습니다. 다른 페이지는 `browser_run`의 `url`로 새 탭에서 엽니다.
 - 입력은 Chrome의 디버거 인터페이스로 페이지에 보내므로 운영체제 수준의 입력이 아닙니다. 주소창, 확장 프로그램 메뉴, 운영체제의 파일 선택 창 같은 브라우저 바깥 화면은 조작하지 못합니다. 파일은 `setFiles`로 선택 창을 거치지 않고 지정합니다.
 - `fill`은 `input`과 `change` 이벤트를 일으킵니다. 사용자가 이어서 그 입력란을 벗어나면 브라우저가 `change`를 한 번 더 일으킬 수 있습니다. `type`은 항상 끝에 덧붙입니다.
 - `key`는 US 자판 기준입니다. 한글처럼 US 자판에 없는 글자는 `type`으로 글자를 삽입합니다.
@@ -1566,6 +1614,7 @@ src/
     run.rs                계획 실행: 대상 해석, 신원 확인, 조건 대기
     policy.rs             제한된 탭과 거절하는 웹앱
     tools.rs              browser_tabs, browser_observe, browser_run
+    tools/screenshot.rs   browser_screenshot
     fake.rs               테스트용 가짜 확장
   setup/                  install, uninstall, status 명령(Linux: 데스크톱 항목과 권한 저장, Java 연결, macOS: 권한 확인, 두 플랫폼: Chrome 호스트 매니페스트)
 assets/                   Java 접근성을 켜는 에이전트(소스와 jar)

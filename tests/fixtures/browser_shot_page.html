@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<title>Shot page</title>
+<!-- A page longer than the window, with flat colours at known places for screenshots.
+     ?vault leaves for a password manager's address (mapped to this computer) at once. -->
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .screen { height: 100vh; background: #0000ff; }
+  #red { display: block; width: 300px; height: 80px; margin: 40px; border: 0; background: #ff0000; }
+  #tall { width: 400px; height: 2600px; background: linear-gradient(#00ff00 50%, #ffff00 50%); }
+  #noise { display: block; }
+  #none { display: none; }
+</style>
+<div class="screen"></div>
+<button id="red" aria-label="빨간 상자"></button>
+<div id="tall"></div>
+<canvas id="noise" width="1200" height="800"></canvas>
+<div id="none">x</div>
+<script>
+  if (location.search === '?vault') location.href = `http://vault.enpass.io:${location.port}/browser_page.html`;
+  // Pixels that do not compress, for a picture larger than one native message.
+  const context = document.getElementById('noise').getContext('2d');
+  const image = context.createImageData(1200, 800);
+  for (let i = 0; i < image.data.length; i++) image.data[i] = i % 4 === 3 ? 255 : Math.random() * 256;
+  context.putImageData(image, 0, 0);
+  window.seen = [];
+  for (const type of ['focus', 'blur', 'resize', 'scroll']) addEventListener(type, () => seen.push(type));
+  document.addEventListener('visibilitychange', () => seen.push(document.visibilityState));
+</script>
+</html>

@@ -8,8 +8,8 @@
 //!
 //! Clients and the host talk over the relay socket with the same framing and
 //! the same envelope. The host answers `hello` and `lock` itself and forwards
-//! the other methods (`tabs`, `attach`, `release`, `snapshot`, `read`, `query`,
-//! `act`) to the extension. A method that names a `tab` is only forwarded while
+//! the other methods (`tabs`, `open`, `attach`, `release`, `snapshot`, `read`,
+//! `query`, `act`, `screenshot`, `screenshotPart`) to the extension. A method that names a `tab` is only forwarded while
 //! the client holds that tab's lease; a lease ends when its client disconnects.
 
 use serde_json::{json, Value};
@@ -97,6 +97,8 @@ pub struct TabInfo {
     pub title: String,
     pub url: String,
     pub active: bool,
+    /// Whether the page is still on its way.
+    pub loading: bool,
 }
 
 impl TabInfo {
@@ -107,6 +109,7 @@ impl TabInfo {
             title: v.get("title").and_then(Value::as_str)?.to_string(),
             url: v.get("url").and_then(Value::as_str)?.to_string(),
             active: v.get("active").and_then(Value::as_bool).unwrap_or(false),
+            loading: v.get("loading").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 
@@ -234,27 +237,8 @@ mod tests {
         out
     }
 
-    fn base64_decode(text: &str) -> Vec<u8> {
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = Vec::new();
-        let mut bits = 0u32;
-        let mut count = 0;
-        for c in text.bytes().filter(|c| *c != b'=') {
-            let value = ALPHABET.iter().position(|a| *a == c).expect("base64 text") as u32;
-            bits = (bits << 6) | value;
-            count += 6;
-            if count >= 8 {
-                count -= 8;
-                out.push((bits >> count) as u8);
-                bits &= (1 << count) - 1;
-            }
-        }
-        out
-    }
-
     #[test]
-    fn the_test_helpers_match_known_answers() {
+    fn the_test_helper_matches_known_answers() {
         let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(
             hex(sha256(b"abc")),
@@ -264,7 +248,6 @@ mod tests {
             hex(sha256(b"")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        assert_eq!(base64_decode("Zm9vYmE="), b"fooba");
     }
 
     #[test]
@@ -273,7 +256,7 @@ mod tests {
         // every hex digit as a letter from a to p.
         let manifest: Value =
             serde_json::from_str(include_str!("../../extension/manifest.json")).unwrap();
-        let key = base64_decode(manifest["key"].as_str().expect("the manifest has a key"));
+        let key = crate::tools::base64_decode(manifest["key"].as_str().unwrap()).unwrap();
         let id: String = sha256(&key)[..16]
             .iter()
             .flat_map(|b| [b >> 4, b & 0xf])

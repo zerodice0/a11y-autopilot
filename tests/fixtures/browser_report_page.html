@@ -14,6 +14,7 @@
   <button type="button" id="endless">계속 바꾸기</button>
   <button type="button" id="swap">목록 바꾸기</button>
   <button type="button" id="leave">다른 페이지로</button>
+  <button type="button" id="vault">금고로</button>
   <button type="button" id="quit">탭 닫기</button>
 </p>
 <table><tbody id="rows"></tbody></table>
@@ -32,6 +33,8 @@ $('late').onclick = () => setTimeout(() => { $('message').textContent = '늦은 
 $('endless').onclick = () => { let n = 0; setInterval(() => { $('message').textContent = `${++n}번째`; }, 30); };
 $('swap').onclick = () => fill('반품');
 $('leave').onclick = () => { location.href = 'browser_page.html'; };
+// A password manager's address; the live check maps the host to this machine.
+$('vault').onclick = () => { location.href = `http://vault.enpass.io:${location.port}/browser_page.html`; };
 $('quit').onclick = () => window.close();
 </script>
 </body>

@@ -22,6 +22,14 @@ const MAX_REFS: usize = 200_000;
 /// that does not fit is listed with the first of these that makes it fit.
 const FAN_OUTS: [usize; 8] = [usize::MAX, 200, 100, 50, 25, 12, 6, 3];
 
+/// Roles that hold what belongs together: a match inside one is listed with all of it.
+const UNIT_ROLES: [&str; 6] = ["row", "listitem", "treeitem", "article", "dialog", "alertdialog"];
+/// A unit with more nodes than this is not listed whole for a match inside it.
+const UNIT_MAX_NODES: usize = 60;
+/// Siblings listed before and after a match that is in no unit. Pages build rows
+/// out of plain elements too, and those leave no trace in the tree.
+const SIBLINGS: (usize, usize) = (2, 5);
+
 /// Role of a password field. Its value is never read and it is never written.
 pub const SECURE_ROLE: &str = "securetextfield";
 
@@ -388,6 +396,79 @@ impl View {
         self.pick(max_depth, FAN_OUTS[FAN_OUTS.len() - 1], max_nodes)
     }
 
+    /// Chooses the nodes whose name or value contains `text`, ignoring case and
+    /// spacing, with what they belong to and the way down from the page root. The
+    /// root itself does not count: its name is the title of the page.
+    fn find_text(&self, snapshot: &Snapshot, text: &str, max_nodes: usize) -> Found {
+        let fold = |s: &str| normalize_space(s).to_lowercase();
+        let wanted = fold(text);
+        let mut shown = vec![false; self.entries.len()];
+        let (mut count, mut matches, mut unlisted) = (0, 0, 0);
+        // The entries from the root down to the current one.
+        let mut path: Vec<usize> = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            path.truncate(entry.depth);
+            path.push(i);
+            let node = &snapshot.nodes[entry.node];
+            let hit = [&node.name, &node.value]
+                .into_iter()
+                .flatten()
+                .any(|t| fold(t).contains(&wanted));
+            if entry.depth == 0 || !hit {
+                continue;
+            }
+            matches += 1;
+            let unit = path
+                .iter()
+                .rev()
+                .find(|&&e| UNIT_ROLES.contains(&snapshot.nodes[self.entries[e].node].role.as_str()))
+                .map(|&e| self.subtree(e))
+                .filter(|unit| unit.len() <= UNIT_MAX_NODES);
+            let mut wanted_nodes: Vec<usize> = path.clone();
+            match unit {
+                Some(unit) => wanted_nodes.extend(unit),
+                None => {
+                    let own = self.subtree(i);
+                    if own.len() <= UNIT_MAX_NODES {
+                        wanted_nodes.extend(own);
+                    }
+                    let siblings = &self.entries[path[path.len() - 2]].children;
+                    let at = siblings.partition_point(|&s| s < i);
+                    let from = at.saturating_sub(SIBLINGS.0);
+                    let to = (at + 1 + SIBLINGS.1).min(siblings.len());
+                    wanted_nodes.extend(&siblings[from..to]);
+                }
+            }
+            wanted_nodes.retain(|&e| !shown[e]);
+            wanted_nodes.sort_unstable();
+            wanted_nodes.dedup();
+            // Once one match does not fit, later ones are only counted.
+            if unlisted > 0 || count + wanted_nodes.len() > max_nodes {
+                unlisted += usize::from(!shown[i]);
+                continue;
+            }
+            count += wanted_nodes.len();
+            for e in wanted_nodes {
+                shown[e] = true;
+            }
+        }
+        let selection = Selection {
+            hidden: vec![0; shown.len()],
+            shown,
+            count,
+            truncated: false,
+            fan_out: None,
+        };
+        Found { selection, matches, unlisted }
+    }
+
+    /// An entry and everything below it. Entries are in document order.
+    fn subtree(&self, i: usize) -> std::ops::Range<usize> {
+        let depth = self.entries[i].depth;
+        let below = self.entries[i + 1..].iter().take_while(|e| e.depth > depth).count();
+        i..i + 1 + below
+    }
+
     /// Walks the view in document order, listing at most `fan_out` children of
     /// each node and at most `cap` nodes in all.
     fn pick(&self, max_depth: usize, fan_out: usize, cap: usize) -> Selection {
@@ -427,6 +508,15 @@ impl View {
             fan_out: (fan_out != usize::MAX).then_some(fan_out),
         }
     }
+}
+
+/// What a search for a text lists.
+struct Found {
+    selection: Selection,
+    /// Nodes that contain the text.
+    matches: usize,
+    /// Matches left out because the listing was full.
+    unlisted: usize,
 }
 
 struct Selection {
@@ -568,6 +658,43 @@ pub fn render(
 ) -> Rendered {
     let view = View::build(snapshot);
     let selection = view.select(max_depth.unwrap_or(usize::MAX), max_nodes);
+    render_selection(snapshot, &view, &selection, tab, refs)
+}
+
+/// The parts of a page that contain a text.
+pub struct TextMatches {
+    pub rendered: Rendered,
+    /// Nodes that contain the text.
+    pub matches: usize,
+    /// Matches left out to fit the node limit.
+    pub unlisted: usize,
+}
+
+/// Renders only the parts of a snapshot that contain `text`: a whole table row,
+/// list item or dialog where the match is in one.
+pub fn render_matches(
+    snapshot: &Snapshot,
+    tab: i64,
+    refs: &mut RefTable,
+    text: &str,
+    max_nodes: usize,
+) -> TextMatches {
+    let view = View::build(snapshot);
+    let found = view.find_text(snapshot, text, max_nodes);
+    TextMatches {
+        rendered: render_selection(snapshot, &view, &found.selection, tab, refs),
+        matches: found.matches,
+        unlisted: found.unlisted,
+    }
+}
+
+fn render_selection(
+    snapshot: &Snapshot,
+    view: &View,
+    selection: &Selection,
+    tab: i64,
+    refs: &mut RefTable,
+) -> Rendered {
     enum Visit {
         Entry(usize),
         Note(usize),
@@ -1004,6 +1131,104 @@ mod tests {
         let text: Vec<&str> = rendered.lines.iter().map(|l| l.text.as_str()).collect();
         assert!(text.iter().any(|l| l.contains("\"L1I2\"")), "{text:?}");
         assert!(!text.iter().any(|l| l.contains("\"L5\"")), "{text:?}");
+    }
+
+    fn table_page(rows: usize) -> Snapshot {
+        let mut nodes = vec![
+            json!({"parent": null, "backend": 1, "role": "RootWebArea", "name": "Orders 12"}),
+            json!({"parent": 0, "backend": 2, "role": "heading", "name": "Orders"}),
+            json!({"parent": 0, "backend": 3, "role": "table"}),
+        ];
+        for i in 0..rows {
+            let (row, backend) = (nodes.len(), 100 + 10 * i);
+            nodes.push(json!({"parent": 2, "backend": backend, "role": "row"}));
+            nodes.push(json!({"parent": row, "backend": backend + 1, "role": "cell", "name": format!("{}", 1000 + i)}));
+            nodes.push(json!({"parent": row, "backend": backend + 2, "role": "cell", "name": if i % 2 == 0 { "Kim  Haneul" } else { "Yun Gaon" }}));
+            nodes.push(json!({"parent": row, "backend": backend + 3, "role": "cell"}));
+            nodes.push(json!({"parent": row + 3, "backend": backend + 4, "role": "button"}));
+        }
+        snapshot(Value::Array(nodes))
+    }
+
+    fn matches(snapshot: &Snapshot, text: &str, max_nodes: usize) -> (TextMatches, Vec<String>) {
+        let found = render_matches(snapshot, 5, &mut RefTable::default(), text, max_nodes);
+        let lines = found
+            .rendered
+            .lines
+            .iter()
+            .map(|l| format!("{}{}", "  ".repeat(l.depth), l.text))
+            .collect();
+        (found, lines)
+    }
+
+    #[test]
+    fn a_text_is_found_with_the_whole_row_it_is_in() {
+        let (found, lines) = matches(&table_page(500), "1437", 300);
+        assert_eq!((found.matches, found.unlisted), (1, 0));
+        assert_eq!(
+            lines,
+            [
+                "- rootwebarea \"Orders 12\" [ref=b1]",
+                "  - table [ref=b2]",
+                "    - row [ref=b3]",
+                "      - cell \"1437\" [ref=b4]",
+                "      - cell \"Yun Gaon\" [ref=b5]",
+                "      - cell [ref=b6]",
+                "        - button [ref=b7]",
+            ]
+        );
+        // Case and spacing do not matter, and the page title is not a match.
+        assert_eq!(matches(&table_page(4), "kim haneul", 300).0.matches, 2);
+        let (none, lines) = matches(&table_page(4), "orders 12", 300);
+        assert_eq!(none.matches, 0);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn matches_that_do_not_fit_are_counted_and_no_row_is_listed_in_part() {
+        let (found, lines) = matches(&table_page(100), "kim", 32);
+        assert_eq!((found.matches, found.unlisted), (50, 44));
+        assert_eq!(found.rendered.shown, 32);
+        assert_eq!(lines.iter().filter(|l| l.contains("- button")).count(), 6);
+    }
+
+    #[test]
+    fn a_match_outside_any_row_is_listed_with_its_neighbours() {
+        let mut nodes = vec![json!({"parent": null, "backend": 1, "role": "RootWebArea", "name": "P"})];
+        for i in 0..20 {
+            nodes.push(json!({"parent": 0, "backend": 10 + 2 * i, "role": "StaticText", "name": format!("order {i}.")}));
+            nodes.push(json!({"parent": 0, "backend": 11 + 2 * i, "role": "button", "name": format!("cancel {i}.")}));
+        }
+        let (found, lines) = matches(&snapshot(Value::Array(nodes)), "order 7.", 300);
+        assert_eq!(found.matches, 1);
+        let text = lines.join("\n");
+        for part in ["order 6.", "cancel 6.", "order 7.", "cancel 7.", "cancel 9."] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(lines.len(), 9, "{text}");
+    }
+
+    #[test]
+    fn a_unit_too_large_to_list_gives_way_to_the_match_itself() {
+        let mut nodes = vec![
+            json!({"parent": null, "backend": 1, "role": "RootWebArea", "name": "P"}),
+            json!({"parent": 0, "backend": 2, "role": "dialog", "name": "Pick a city"}),
+        ];
+        for i in 0..200 {
+            nodes.push(json!({"parent": 1, "backend": 10 + i, "role": "button", "name": format!("city {i}.")}));
+        }
+        let page = snapshot(Value::Array(nodes));
+        let (_, lines) = matches(&page, "city 150.", 300);
+        assert_eq!(lines.len(), 2 + 8, "{lines:?}");
+        // The dialog's own name matches: it is named without its 200 buttons.
+        let (_, lines) = matches(&page, "pick a", 300);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn the_value_of_a_password_field_is_never_a_match() {
+        assert_eq!(matches(&page(), "•", 300).0.matches, 0);
+        assert_eq!(matches(&page(), "비밀번호", 300).0.matches, 1);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::ax::{render, render_diff, Observed, RefTable, Rendered, Snapshot};
+use super::ax::{render, render_diff, render_matches, Observed, RefTable, Rendered, Snapshot};
 use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
 use super::plan::{parse_run_args, parse_tab, TabRef, MAX_WAIT_MS};
 use super::policy;
@@ -27,6 +27,8 @@ use crate::tools::{Content, ToolOutput};
 
 /// Nodes `browser_observe` prints at most.
 const OBSERVE_MAX_NODES: usize = 800;
+/// Nodes a search for a text lists at most: a few dozen table rows.
+const QUERY_MAX_NODES: usize = 300;
 /// Nodes the extension reads for `browser_observe`; what it prints is a
 /// trimmed view of these.
 const OBSERVE_READ_NODES: usize = 10_000;
@@ -44,7 +46,7 @@ pub const INSTRUCTIONS: &str = "Tabs of the user's own Chrome are reached throug
 browser_tabs lists them, browser_observe reads a tab's accessibility tree with [ref=bN] handles, and browser_run runs a whole plan \
 (click, fill, type, key, select, setFiles, wait) in one call. \
 Fast path: browser_tabs {\"query\":\"part of the title\"} returns the tab id and, when one tab matches, its page with refs; then act in one call and read \
-what changed on the page in its result, with no browser_observe in between: \
+what changed on the page in its result, with no browser_observe in between (in a long table or list, browser_observe {\"tab\":123,\"query\":\"part of the text\"} finds the row with its refs): \
 browser_run {\"tab\":123,\"items\":[{\"id\":\"a\",\"steps\":[{\"op\":\"fill\",\"target\":{\"ref\":\"b11\"},\"value\":\"text\"},\
 {\"op\":\"select\",\"target\":{\"ref\":\"b17\"},\"label\":\"Option\"},{\"op\":\"click\",\"target\":{\"ref\":\"b24\"}}]}]}. They send input events to the page itself, not to the operating system, \
 and they refuse the web apps of password managers.";
@@ -122,12 +124,13 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_observe",
             "title": "Observe a browser tab",
-            "description": "Return a tab's accessibility tree as text, one node per line: `- role \"name\" [ref=bN]: \"value\" (checked) (pressed) (expanded) (selected) (disabled) (focused) (level 2)`. A ref stays the same while the node keeps its role and name. Structural wrappers and text that only repeats a parent's name are left out. diff=true returns only lines added (+), removed (-) or changed (~) since this tab was last read, by browser_observe, by browser_tabs or after a browser_run. At most 800 nodes are listed: on a bigger page, long lists show only their first children and say how many are not shown. Values of password fields are never returned. Chrome shows its \"debugging this browser\" bar while the tab is read. Content of iframes is not included.",
+            "description": "Return a tab's accessibility tree as text, one node per line: `- role \"name\" [ref=bN]: \"value\" (checked) (pressed) (expanded) (selected) (disabled) (focused) (level 2)`. A ref stays the same while the node keeps its role and name. Structural wrappers and text that only repeats a parent's name are left out. diff=true returns only lines added (+), removed (-) or changed (~) since this tab was last read, by browser_observe, by browser_tabs or after a browser_run. At most 800 nodes are listed: on a bigger page, long lists show only their first children and say how many are not shown. query=\"text\" searches the whole page instead and lists only the nodes whose name or value contains the text (case-insensitive), each with the table row, list item or dialog it is in, so the buttons next to it have refs too. Values of password fields are never returned. Chrome shows its \"debugging this browser\" bar while the tab is read. Content of iframes is not included.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
-                    "maxDepth": { "type": "integer", "minimum": 0, "description": "Deepest level to list (the page root is level 0). Not used by diff." },
+                    "maxDepth": { "type": "integer", "minimum": 0, "description": "Deepest level to list (the page root is level 0). Not used by diff and query." },
+                    "query": { "type": "string", "description": "Only list the parts of the page that contain this text, e.g. an order number in a long table. Not together with diff." },
                     "diff": { "type": "boolean", "description": "Only report changes since this tab was last read." }
                 },
                 "required": ["tab"]
@@ -137,7 +140,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_run",
             "title": "Run a plan in a browser tab",
-            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected. Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
+            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected, forbidden_tab (the tab moved to a password manager's web app). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -221,9 +224,9 @@ fn page_text(tab: &TabInfo, snapshot: &Snapshot, rendered: &Rendered, limit: usi
         out.push('\n');
     }
     let more = if limit < OBSERVE_MAX_NODES {
-        "call browser_observe for a longer listing"
+        "call browser_observe with query to find a text in it, or without for a longer listing"
     } else {
-        "pass a smaller maxDepth for the outline"
+        "pass query to find a text in it, or a smaller maxDepth for the outline"
     };
     if let Some(fan_out) = rendered.fan_out {
         out.push_str(&format!(
@@ -537,6 +540,14 @@ impl Browser {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Ok(ToolOutput::invalid("diff: expected a boolean")),
         };
+        let query = match args.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(q)) if !q.trim().is_empty() => Some(q.trim()),
+            Some(_) => return Ok(ToolOutput::invalid("query: expected a text to look for")),
+        };
+        if diff && query.is_some() {
+            return Ok(ToolOutput::invalid("give query or diff, not both"));
+        }
 
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
         let tabs = list_tabs(&mut conn)?;
@@ -547,6 +558,9 @@ impl Browser {
         drop(conn);
 
         let (mut rendered, current, previous) = self.remember(tab.tab, &snapshot);
+        if let Some(query) = query {
+            return Ok(text_output(self.matches_text(tab, &snapshot, query)));
+        }
         let note = match previous {
             Some(prev) if diff => {
                 let title = if snapshot.title.is_empty() { &tab.title } else { &snapshot.title };
@@ -565,6 +579,21 @@ impl Browser {
             );
         }
         Ok(text_output(page_text(tab, &snapshot, &rendered, OBSERVE_MAX_NODES, note)))
+    }
+
+    /// The parts of a page that contain `query`.
+    fn matches_text(&self, tab: &TabInfo, snapshot: &Snapshot, query: &str) -> String {
+        let found = render_matches(snapshot, tab.tab, &mut self.refs.lock().unwrap(), query, QUERY_MAX_NODES);
+        let plural = if found.matches == 1 { "" } else { "es" };
+        let note = format!(" around {} match{plural} for {query:?}", found.matches);
+        let mut out = page_text(tab, snapshot, &found.rendered, OBSERVE_MAX_NODES, &note);
+        if found.matches == 0 {
+            out.push_str("nothing on the page has this text in one element; try a shorter part of it\n");
+        }
+        if found.unlisted > 0 {
+            out.push_str(&format!("… {} more matches not listed; search for a more specific text\n", found.unlisted));
+        }
+        out
     }
 
     /// Runs a plan. `show_page` adds what changed on the page, for a model that

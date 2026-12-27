@@ -324,6 +324,37 @@ fn a_closed_tab_or_a_lost_extension_stops_the_run() {
 }
 
 #[test]
+fn a_tab_that_moves_to_a_password_manager_stops_the_run() {
+    fn leave(page: &mut FakePage) {
+        page.url = "https://vault.bitwarden.com/#/vault".into();
+    }
+    let click = json!({"op": "click", "target": {"role": "button", "name": "제거 결과"}});
+    // Whatever comes next, by whatever kind of target, sends and reports nothing.
+    for (next, requests) in [
+        (json!({"steps": [{"op": "click", "target": {"role": "button", "name": "원본"}}]}), 0),
+        (json!({"steps": [{"op": "fill", "target": {"selector": "#t"}, "value": 1}]}), 1),
+        (json!({"steps": [{"op": "type", "text": "x"}]}), 0),
+        (json!({"steps": [{"op": "key", "key": "Enter"}]}), 0),
+        (json!({"steps": [{"op": "wait", "until": {"target": {"selector": "#t"}, "state": "gone"}}]}), 1),
+        (json!({"expect": {"target": {"selector": "#t"}, "equals": "x"}}), 1),
+    ] {
+        let mut page = page();
+        page.after_act = Some(leave);
+        let report = execute(
+            &mut page,
+            json!({"tab": 5, "items": [{"id": "a", "steps": [click]}, next, {"id": "c", "steps": [click]}]}),
+        );
+        assert_eq!(report.stopped.as_ref().expect("the run stopped").reason, StopReason::ForbiddenTab, "{next}");
+        assert_eq!((report.done, report.failures.len()), (1, 0), "{next}");
+        assert_eq!(page.count("act:"), 1, "{next}: {:?}", page.log);
+        assert_eq!(page.count("query"), requests, "{next}: {:?}", page.log);
+        let json = report.to_json();
+        assert_eq!(json["stopped"]["reason"], "forbidden_tab");
+        assert_eq!(json["notRun"], 2);
+    }
+}
+
+#[test]
 fn cancelling_stops_before_the_next_step() {
     let cancel = CancelToken::new();
     let mut page = page();

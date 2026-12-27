@@ -133,6 +133,7 @@ class Chrome:
             "--disable-background-networking",
             "--password-store=basic",
             "--use-mock-keychain",
+            "--host-resolver-rules=MAP vault.enpass.io 127.0.0.1",
         ]
         if not headed:
             args.append("--headless=new")
@@ -427,6 +428,11 @@ def scenario_page_reports(c, client, chrome, base_url):
     def click(name):
         return {"op": "click", "target": {"role": "button", "name": name}}
 
+    found = tree(client, tab, query="주문 137")
+    c.check("a query finds a row the listing leaves out, with its button", "주문 137" not in page and "around 1 match for" in found and '- cell "고객 137"' in found and '- button "수정"' in found and "주문 136" not in found, found[:400])
+    ref = ref_of(found, "button", "수정")
+    report, _, _ = go({"op": "click", "target": {"ref": ref}})
+    c.check("a ref from a query works in a run", report["done"] == 1, json.dumps(report, ensure_ascii=False))
     report, page, extra = go(click("대화상자 열기"))
     log(f"        reading the page took {extra:.0f} ms more than the run")
     c.check("a dialog that hides a long table: the new dialog is listed within 8 KiB", report["done"] == 1 and "+ dialog" in page and '+ button "닫기"' in page and len(page.encode()) < 9 * 1024, f"{len(page.encode())} bytes: {page[:300]}")
@@ -449,6 +455,18 @@ def scenario_page_reports(c, client, chrome, base_url):
         chrome.close_tab(target["id"])
     except OSError:
         pass
+    target = chrome.open_tab(f"{base_url}/browser_report_page.html?vault")
+    time.sleep(1)
+    data, _, _ = with_page(client, "browser_tabs", {"query": "?vault"})
+    tab = data["tabs"][0]["tab"]
+    report, page, is_error = with_page(client, "browser_run", {"tab": tab, "items": [
+        {"id": "leave", "steps": [click("금고로"), {"op": "wait", "ms": 1000}, {"op": "fill", "target": {"selector": "#memo"}, "value": "x"}]},
+        {"id": "next", "steps": [click("원본")]},
+    ]})
+    arrived = [t["url"] for t in chrome.targets() if t["id"] == target["id"]]
+    c.check("the tab did move to the password manager's address", arrived and arrived[0].startswith("http://vault.enpass.io:"), str(arrived))
+    c.check("a run whose tab moves to a password manager stops before the next step", is_error and report.get("stopped") == {"reason": "forbidden_tab", "item": "leave", "step": 2} and report["notRun"] == 2 and not page, f"{report} {page[:200]}")
+    chrome.close_tab(target["id"])
     target = chrome.open_tab(f"{base_url}/browser_report_page.html?closing")
     time.sleep(1)
     data, _, _ = with_page(client, "browser_tabs", {"query": "?closing"})

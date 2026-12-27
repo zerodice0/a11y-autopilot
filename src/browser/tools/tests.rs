@@ -297,6 +297,27 @@ fn observe_diff_reports_what_changed_since_the_last_observation() {
 }
 
 #[test]
+fn observe_with_a_query_lists_what_contains_the_text_and_its_refs_work() {
+    let stack = stack("query", page());
+    let out = text(&stack.call("browser_observe", json!({"tab": 5, "query": " 제거 "})));
+    assert!(out.contains("around 1 match for \"제거\""), "{out}");
+    assert!(out.contains("- button \"원본\"") && !out.contains("spinbutton"), "{out}");
+    let line = out.lines().find(|l| l.contains("\"제거 결과\"")).unwrap();
+    let reference = line.split("[ref=").nth(1).unwrap().split(']').next().unwrap();
+    let run = stack.call("browser_run", json!({"tab": 5, "items": [{"steps": [{"op": "click", "target": reference}]}]}));
+    assert!(page_of(&run).contains("~ button \"제거 결과\""), "{}", page_of(&run));
+
+    let none = text(&stack.call("browser_observe", json!({"tab": 5, "query": "없는 글자"})));
+    assert!(none.contains("0 matches") && none.contains("try a shorter part"), "{none}");
+    // A search is a read of the page: a later diff has it to compare with.
+    let same = text(&stack.call("browser_observe", json!({"tab": 5, "diff": true})));
+    assert!(same.contains("no changes"), "{same}");
+    for wrong in [json!({"tab": 5, "query": ""}), json!({"tab": 5, "query": 7}), json!({"tab": 5, "query": "a", "diff": true})] {
+        assert_eq!(error_code(&stack.call("browser_observe", wrong)), "invalid_arguments");
+    }
+}
+
+#[test]
 fn observe_and_run_refuse_what_cannot_or_must_not_be_operated() {
     let mut p = page();
     p.other_tabs = vec![
@@ -543,7 +564,7 @@ fn a_long_page_and_a_long_change_are_shortened_with_a_note() {
     let stack = stack("long", p);
     let page = page_of(&stack.call("browser_tabs", json!({"query": "tester"})));
     assert!(page.len() <= PAGE_MAX_BYTES, "{} bytes", page.len());
-    assert!(page.contains("more children not shown") && page.contains("call browser_observe for a longer listing"), "{page}");
+    assert!(page.contains("more children not shown") && page.contains("call browser_observe with query"), "{page}");
     let page = page_of(&stack.call("browser_run", click("제거 결과")));
     assert!(page.len() < CHANGES_MAX_BYTES + 500, "{} bytes", page.len());
     assert!(page.contains("(+701 -701 ~1,") && page.contains("+ status \"3000 끝\"") && page.contains("more such lines not shown"), "{page}");

@@ -20,7 +20,7 @@ use super::ax::{
 use super::client::{Relay, RelayError, RelayEvent};
 use super::policy;
 use super::plan::{Condition, Expect, Item, Op, RunArgs, SelectBy, StateCheck, Step, Target};
-use super::protocol::RemoteError;
+use super::protocol::{RemoteError, TabInfo};
 use crate::cancel::CancelToken;
 
 #[derive(Clone, Debug)]
@@ -68,6 +68,8 @@ pub enum StopReason {
     Detached,
     /// The browser extension went away.
     ExtensionDisconnected,
+    /// The tab moved to a page the browser tools refuse.
+    ForbiddenTab,
 }
 
 impl StopReason {
@@ -78,6 +80,7 @@ impl StopReason {
             StopReason::TabClosed => "tab_closed",
             StopReason::Detached => "debugger_detached",
             StopReason::ExtensionDisconnected => "extension_disconnected",
+            StopReason::ForbiddenTab => "forbidden_tab",
         }
     }
 
@@ -423,13 +426,40 @@ impl<R: Relay> Ctx<'_, R> {
         }
     }
 
-    /// One request to the extension about this tab.
+    /// One request to the extension about this tab. An action (or a timer, or the
+    /// user) may have taken the tab to a page that is off limits: nothing is sent
+    /// to such a page, and nothing read from it is used.
     fn call(&mut self, method: &str, mut params: Value, label: &str) -> Result<Value, Flow> {
         self.check_stop()?;
+        let acts = method == "act";
+        if acts {
+            self.check_page()?;
+        }
         params["tab"] = json!(self.tab);
-        self.relay
-            .call(method, params, self.cfg.call_timeout)
-            .map_err(|e| flow_of(e, label))
+        let answer = self.relay.call(method, params, self.cfg.call_timeout);
+        if !acts {
+            self.check_page()?;
+        }
+        answer.map_err(|e| flow_of(e, label))
+    }
+
+    /// Stops the run when the tab shows a page the browser tools refuse.
+    fn check_page(&mut self) -> Result<(), Flow> {
+        let answer = self
+            .relay
+            .call("tabs", json!({}), self.cfg.call_timeout)
+            .map_err(|e| flow_of(e, "the tab"))?;
+        let tabs = answer.get("tabs").and_then(Value::as_array);
+        let tab = tabs
+            .into_iter()
+            .flatten()
+            .filter_map(TabInfo::from_json)
+            .find(|t| t.tab == self.tab)
+            .ok_or(Flow::Stop(StopReason::TabClosed))?;
+        match policy::forbidden_reason(&tab.url) {
+            Some(_) => Err(Flow::Stop(StopReason::ForbiddenTab)),
+            None => Ok(()),
+        }
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), Flow> {

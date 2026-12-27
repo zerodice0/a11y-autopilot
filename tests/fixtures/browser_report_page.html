@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Report page</title>
+</head>
+<body>
+<!-- A page for the live checks of what browser_run and browser_tabs say about a page: a long
+     table, a modal dialog that hides it, late and endless changes, and a way out. -->
+<h1>Report page</h1>
+<p>
+  <button type="button" id="open">대화상자 열기</button>
+  <button type="button" id="late">늦게 바꾸기</button>
+  <button type="button" id="endless">계속 바꾸기</button>
+  <button type="button" id="swap">목록 바꾸기</button>
+  <button type="button" id="leave">다른 페이지로</button>
+  <button type="button" id="quit">탭 닫기</button>
+</p>
+<table><tbody id="rows"></tbody></table>
+<dialog id="dialog" aria-label="확인"><button type="button" id="close">닫기</button></dialog>
+<p id="message" role="status"></p>
+<script>
+const $ = (id) => document.getElementById(id);
+const fill = (word) => {
+  $('rows').innerHTML = Array.from({ length: 180 }, (_, i) =>
+    `<tr><td>${word} ${i}</td><td>고객 ${i}</td><td><button type="button">수정</button></td></tr>`).join('');
+};
+fill('주문');
+$('open').onclick = () => $('dialog').showModal();
+$('close').onclick = () => { $('dialog').close(); $('message').textContent = '대화상자를 닫았습니다'; };
+$('late').onclick = () => setTimeout(() => { $('message').textContent = '늦은 결과'; }, 60);
+$('endless').onclick = () => { let n = 0; setInterval(() => { $('message').textContent = `${++n}번째`; }, 30); };
+$('swap').onclick = () => fill('반품');
+$('leave').onclick = () => { location.href = 'browser_page.html'; };
+$('quit').onclick = () => window.close();
+</script>
+</body>
+</html>

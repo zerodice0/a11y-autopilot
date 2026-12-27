@@ -188,6 +188,13 @@ def tree(client, tab, **options):
     return text
 
 
+def with_page(client, name, args):
+    """Like `tool`, plus the text about the page that follows the JSON."""
+    result, _ = client.call(name, args, 90)
+    texts = [c["text"] for c in result["content"] if c["type"] == "text"]
+    return json.loads(texts[0]), texts[1] if len(texts) > 1 else "", result.get("isError", False)
+
+
 def reasons(report):
     return [f["reason"] for f in report.get("failures", [])]
 
@@ -398,6 +405,56 @@ def scenario_waits(c, client, tab):
         ],
     )
     c.check("a plan waits for a message to appear and to go away", report.get("done") == 1 and not report.get("failures"), json.dumps(report, ensure_ascii=False)[:600])
+
+
+def scenario_page_reports(c, client, chrome, base_url):
+    # A page of its own that the shared client has never read.
+    target = chrome.open_tab(f"{base_url}/browser_report_page.html")
+    deadline, data, page = time.monotonic() + 15, {"tabs": []}, ""
+    while time.monotonic() < deadline and "[ref=" not in page:
+        data, page, _ = with_page(client, "browser_tabs", {"query": "Report page"})
+        time.sleep(0.3)
+    if not c.check("a query that leaves one tab also returns its tree", "[ref=" in page and '- button "목록 바꾸기"' in page, page[:400]):
+        return
+    c.check("the page listed with the tabs is kept to 16 KiB and says what it leaves out", len(page.encode()) <= 16 * 1024 and "more children not shown" in page, f"{len(page.encode())} bytes")
+    tab = data["tabs"][0]["tab"]
+
+    def go(*steps):
+        started = time.monotonic()
+        report, page, _ = with_page(client, "browser_run", {"tab": tab, "items": [{"id": "x", "steps": list(steps)}]})
+        return report, page, (time.monotonic() - started) * 1000 - report.get("ms", 0)
+
+    def click(name):
+        return {"op": "click", "target": {"role": "button", "name": name}}
+
+    report, page, extra = go(click("대화상자 열기"))
+    log(f"        reading the page took {extra:.0f} ms more than the run")
+    c.check("a dialog that hides a long table: the new dialog is listed within 8 KiB", report["done"] == 1 and "+ dialog" in page and '+ button "닫기"' in page and len(page.encode()) < 9 * 1024, f"{len(page.encode())} bytes: {page[:300]}")
+    ref = ref_of(page.replace("+ ", "- "), "button", "닫기")
+    report, page, _ = go({"op": "click", "target": {"ref": ref}})
+    c.check("a ref from a run's page works in the next run", report["done"] == 1, json.dumps(report, ensure_ascii=False))
+    c.check("a message at the end of a page that came back is not cut off", "대화상자를 닫았습니다" in page and len(page.encode()) < 9 * 1024, page[-400:])
+    c.check("what is new comes before the table that is back", page.find("대화상자를 닫았습니다") < page.find("+ table"), page[:400])
+    report, page, _ = go(click("늦게 바꾸기"))
+    c.check("a change that takes a moment is in the page", "+ statictext \"늦은 결과\"" in page, page[:400])
+    report, page, _ = go(click("없는 단추"))
+    c.check("a failed item still comes with the page", reasons(report) == ["not_found"] and "no changes" in page, page[:300])
+    report, page, extra = go(click("계속 바꾸기"))
+    c.check("a page that never stops changing is reported after about a second", "still be loading or changing" in page and 800 < extra < 3000, f"{extra:.0f} ms: {page[-200:]}")
+    report, page, _ = go(click("다른 페이지로"))
+    c.check("a run that leaves the page lists the new one", "the tab shows a new page" in page and '- heading "Media tester"' in page and "목록 바꾸기" not in page and "hunter2" not in page and "•" not in page, page[:400])
+    report, page, _ = go({"op": "type", "target": {"selector": "#memo"}, "text": "a"})
+    c.check("the next run compares with the new page", "~ textbox \"메모\"" in page, page[:400])
+    try:
+        chrome.close_tab(target["id"])
+    except OSError:
+        pass
+    target = chrome.open_tab(f"{base_url}/browser_report_page.html?closing")
+    time.sleep(1)
+    data, _, _ = with_page(client, "browser_tabs", {"query": "?closing"})
+    tab = data["tabs"][0]["tab"]
+    report, page, _ = go(click("탭 닫기"))
+    c.check("a tab that closes itself: the run stands or is halted, and says so", (report["done"] == 1 and "page not read after the run" in page) or report.get("stopped", {}).get("reason") == "tab_closed", f"{report} {page[:200]}")
 
 
 def scenario_concurrency(c, client, tab, second):
@@ -625,6 +682,8 @@ def main():
             scenario_failures(checks, client, tab)
             log("waits")
             scenario_waits(checks, client, tab)
+            log("page reports")
+            scenario_page_reports(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
             log("concurrency")
             scenario_concurrency(checks, client, tab, second)
             log("a big page")

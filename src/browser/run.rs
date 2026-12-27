@@ -18,6 +18,7 @@ use super::ax::{
     SECURE_ROLE,
 };
 use super::client::{Relay, RelayError, RelayEvent};
+use super::policy;
 use super::plan::{Condition, Expect, Item, Op, RunArgs, SelectBy, StateCheck, Step, Target};
 use super::protocol::RemoteError;
 use crate::cancel::CancelToken;
@@ -32,6 +33,13 @@ pub struct RunConfig {
     pub snapshot_max_nodes: usize,
     /// Longest one request to the extension may take.
     pub call_timeout: Duration,
+    /// After a run: how long the page must stay the same to count as settled.
+    pub page_quiet: Duration,
+    /// After a run: how long a page that keeps changing is waited for.
+    pub page_limit: Duration,
+    /// Longest one read of the page may take when the read only accompanies
+    /// another answer.
+    pub page_timeout: Duration,
 }
 
 impl Default for RunConfig {
@@ -41,6 +49,9 @@ impl Default for RunConfig {
             poll_interval: Duration::from_millis(50),
             snapshot_max_nodes: 10_000,
             call_timeout: Duration::from_secs(30),
+            page_quiet: Duration::from_millis(120),
+            page_limit: Duration::from_secs(1),
+            page_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -297,6 +308,57 @@ pub fn run<R: Relay>(
     }
     report.ms = started.elapsed().as_millis() as u64;
     report
+}
+
+/// Reads the whole page of a tab the caller has locked and attached to.
+pub fn read_page<R: Relay>(
+    relay: &mut R,
+    tab: i64,
+    max_nodes: usize,
+    timeout: Duration,
+) -> Result<Snapshot, RelayError> {
+    let answer = relay.call("snapshot", json!({ "tab": tab, "maxNodes": max_nodes }), timeout)?;
+    Snapshot::from_json(&answer)
+        .map_err(|e| RelayError::Protocol(format!("unreadable snapshot: {e}")))
+}
+
+/// Reads the page once two reads in a row agree, so that what an action set off
+/// is in it. A page that keeps changing, or that is still empty, is returned as
+/// it is at `page_limit`, with `true`. The error says why there is no page.
+pub fn settled_page<R: Relay>(
+    relay: &mut R,
+    tab: i64,
+    cancel: &CancelToken,
+    cfg: &RunConfig,
+) -> Result<(Snapshot, bool), String> {
+    let deadline = Instant::now() + cfg.page_limit;
+    let mut last: Option<Snapshot> = None;
+    loop {
+        let read = read_page(relay, tab, cfg.snapshot_max_nodes, cfg.page_timeout);
+        let problem = match read.map_err(|e| flow_of(e, "the page")) {
+            Ok(page) => {
+                policy::check_page(&page.url)?;
+                if page.nodes.len() > 1 && last.as_ref() == Some(&page) {
+                    return Ok((page, false));
+                }
+                last = Some(page);
+                None
+            }
+            Err(Flow::Stop(reason)) => return Err(reason.as_str().to_string()),
+            // A page cannot be read while the tab moves to another one.
+            Err(Flow::Fail(f)) => {
+                last = None;
+                f.detail
+            }
+        };
+        if Instant::now() >= deadline {
+            return last.map(|page| (page, true)).ok_or(problem.unwrap_or_default());
+        }
+        if cancel.is_cancelled() {
+            return Err(StopReason::Cancelled.as_str().to_string());
+        }
+        thread::sleep(cfg.page_quiet);
+    }
 }
 
 fn state_holds(check: StateCheck, s: &States) -> bool {

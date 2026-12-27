@@ -99,6 +99,12 @@ pub struct FakePage {
     pub redraw_on_next_act: bool,
     /// Called when an `act` arrives.
     pub on_act: Option<Box<dyn FnMut() + Send>>,
+    /// What an `act` that was carried out sets off on the page.
+    pub after_act: Option<fn(&mut FakePage)>,
+    /// What happens on the page before each `snapshot`.
+    pub on_snapshot: Option<fn(&mut FakePage)>,
+    /// Answer every `snapshot` with this error.
+    pub snapshot_error: Option<RemoteError>,
     /// Answer every `act` with this error.
     pub act_error: Option<RemoteError>,
     /// `read` requests after which "제거 결과" turns pressed on its own.
@@ -138,6 +144,9 @@ pub fn page() -> FakePage {
         detach_after_acts: None,
         redraw_on_next_act: false,
         on_act: None,
+        after_act: None,
+        on_snapshot: None,
+        snapshot_error: None,
         act_error: None,
         press_after_reads: None,
         other_tabs: Vec::new(),
@@ -260,6 +269,12 @@ impl FakePage {
             }
             "snapshot" => {
                 self.log.push("snapshot".into());
+                if let Some(happen) = self.on_snapshot {
+                    happen(self);
+                }
+                if let Some(e) = &self.snapshot_error {
+                    return Err(e.clone());
+                }
                 let nodes: Vec<Value> = self.nodes.iter().map(|n| n.to_json(true)).collect();
                 Ok(json!({"url": self.url, "title": "Media tester", "nodes": nodes}))
             }
@@ -295,6 +310,9 @@ impl FakePage {
             }
             "act" => {
                 let result = self.act(params);
+                if let (Ok(_), Some(happen)) = (&result, self.after_act) {
+                    happen(self);
+                }
                 if self
                     .detach_after_acts
                     .as_ref()

@@ -246,7 +246,7 @@ pub fn state_summary(s: &States) -> String {
 }
 
 /// A page's accessibility tree as read by the extension.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub url: String,
     pub title: String,
@@ -624,32 +624,93 @@ pub fn render(
 #[derive(Clone, Debug, Default)]
 pub struct Observed {
     pub lines: Vec<(u32, String)>,
-    pub truncated: bool,
+    /// Some nodes were left out to fit the node limit.
+    pub shortened: bool,
+    pub url: String,
+    /// DOM node of the page root; a new document has a new one.
+    root: Option<i64>,
+    /// The latest reference handed out by then: an added line with an older one
+    /// was on the page before and is back.
+    newest_ref: u32,
 }
 
 impl Observed {
-    pub fn from_rendered(rendered: &Rendered) -> Self {
+    pub fn new(snapshot: &Snapshot, rendered: &Rendered, refs: &RefTable) -> Self {
         Observed {
+            newest_ref: refs.next,
+            url: snapshot.url.clone(),
+            root: snapshot.nodes.first().and_then(|n| n.backend),
             lines: rendered
                 .lines
                 .iter()
                 .filter_map(|l| l.ref_id.map(|r| (r, l.text.clone())))
                 .collect(),
-            truncated: rendered.truncated,
+            shortened: rendered.truncated || rendered.fan_out.is_some(),
         }
+    }
+
+    /// Whether both observations are of one document, so that comparing them
+    /// line by line says something. Another site may reuse node ids.
+    pub fn same_document(&self, other: &Observed) -> bool {
+        fn origin(url: &str) -> impl Iterator<Item = &str> {
+            url.split('/').take(3)
+        }
+        self.root == other.root && origin(&self.url).eq(origin(&other.url))
+    }
+}
+
+/// Appends `lines`, leaving out the middle when they take more than `max`
+/// bytes: what a page adds first or last (a dialog, a status message) says more
+/// than the middle of a long list.
+fn push_lines(out: &mut String, lines: &[String], max: usize) {
+    let fits = |lines: &mut dyn Iterator<Item = &String>, max: usize| {
+        let mut left = max;
+        lines
+            .take_while(|l| {
+                let fits = l.len() < left;
+                left = left.saturating_sub(l.len() + 1);
+                fits
+            })
+            .count()
+    };
+    let (head, tail) = if fits(&mut lines.iter(), max) == lines.len() {
+        (lines.len(), 0)
+    } else {
+        (fits(&mut lines.iter(), max / 2), fits(&mut lines.iter().rev(), max / 2))
+    };
+    for l in &lines[..head] {
+        out.push_str(l);
+        out.push('\n');
+    }
+    if head + tail < lines.len() {
+        out.push_str(&format!("… {} more such lines not shown\n", lines.len() - head - tail));
+    }
+    for l in &lines[lines.len() - tail..] {
+        out.push_str(l);
+        out.push('\n');
     }
 }
 
 /// The report of `diff: true`: lines added (+), changed (~) and removed (-)
-/// since the previous observation.
-pub fn render_diff(tab: i64, title: &str, prev: &Observed, cur: &Observed) -> String {
+/// since the previous observation, what is new to the page before what is back
+/// on it. Past `max_bytes`, lines that went or came back give way first: they say
+/// nothing that was not read before, and a dialog can hide a whole page.
+pub fn render_diff(
+    tab: i64,
+    title: &str,
+    prev: &Observed,
+    cur: &Observed,
+    max_bytes: usize,
+) -> String {
     let old: HashMap<u32, &str> = prev.lines.iter().map(|(r, t)| (*r, t.as_str())).collect();
     let new: HashSet<u32> = cur.lines.iter().map(|(r, _)| *r).collect();
     let strip = |t: &str| t.strip_prefix("- ").unwrap_or(t).to_string();
     let mut added = Vec::new();
+    let mut back = Vec::new();
     let mut changed = Vec::new();
     for (r, t) in &cur.lines {
         match old.get(r) {
+            None if *r <= prev.newest_ref => back.push(format!("+ {}", strip(t))),
             None => added.push(format!("+ {}", strip(t))),
             Some(o) if *o != t.as_str() => changed.push(format!("~ {}", strip(t))),
             Some(_) => {}
@@ -663,19 +724,21 @@ pub fn render_diff(tab: i64, title: &str, prev: &Observed, cur: &Observed) -> St
         .collect();
     let mut out = format!(
         "tab {tab} {title:?} · diff against the previous observation (+{} -{} ~{}, {} nodes now)\n",
-        added.len(),
+        added.len() + back.len(),
         removed.len(),
         changed.len(),
         cur.lines.len()
     );
-    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+    if added.is_empty() && back.is_empty() && removed.is_empty() && changed.is_empty() {
         out.push_str("no changes\n");
     }
-    for l in added.iter().chain(changed.iter()).chain(removed.iter()) {
-        out.push_str(l);
-        out.push('\n');
+    let groups = [added, changed, back, removed];
+    let size = |group: &Vec<String>| group.iter().map(|l| l.len() + 1).sum::<usize>();
+    let fits = groups.iter().map(size).sum::<usize>() <= max_bytes;
+    for (group, eighths) in groups.iter().zip([4, 2, 1, 1]) {
+        push_lines(&mut out, group, if fits { usize::MAX } else { max_bytes / 8 * eighths });
     }
-    if prev.truncated || cur.truncated {
+    if prev.shortened || cur.shortened {
         out.push_str("note: a tree was cut by the node limit, so added/removed lines may only reflect that cut\n");
     }
     out
@@ -993,8 +1056,9 @@ mod tests {
         let diff = render_diff(
             5,
             "T",
-            &Observed::from_rendered(&before),
-            &Observed::from_rendered(&after),
+            &Observed::new(&page(), &before, &refs),
+            &Observed::new(&changed, &after, &refs),
+            usize::MAX,
         );
         assert!(diff.contains("(+1 -1 ~1,"), "{diff}");
         assert!(diff.contains("+ dialog \"새 창\""), "{diff}");
@@ -1004,10 +1068,38 @@ mod tests {
         let same = render_diff(
             5,
             "T",
-            &Observed::from_rendered(&after),
-            &Observed::from_rendered(&after),
+            &Observed::new(&changed, &after, &refs),
+            &Observed::new(&changed, &after, &refs),
+            usize::MAX,
         );
         assert!(same.contains("no changes"), "{same}");
+    }
+
+    #[test]
+    fn a_long_diff_keeps_its_ends_and_every_kind_of_change_within_the_limit() {
+        let line = |r: u32, t: &str| (r, format!("- statictext \"{t}\" [ref=b{r}]"));
+        let lines = |ids: std::ops::Range<u32>, t: &str| -> Vec<_> {
+            ids.map(|i| line(i, &format!("{t} {i}"))).collect()
+        };
+        let mut prev = Observed { lines: lines(0..500, "old"), ..Observed::default() };
+        prev.lines.push(line(9000, "0 saved"));
+        let mut cur = Observed { lines: lines(1000..1500, "new"), ..Observed::default() };
+        cur.lines.push(line(9000, "1 saved"));
+        let diff = render_diff(5, "T", &prev, &cur, 3000);
+        assert!(diff.len() < 3300, "{} bytes", diff.len());
+        assert!(diff.contains("(+500 -500 ~1,"), "{diff}");
+        for part in ["+ statictext \"new 1000\"", "+ statictext \"new 1499\"", "~ statictext \"1 saved\"", "- statictext \"old 0\"", "- statictext \"old 499\"", "more such lines not shown"] {
+            assert!(diff.contains(part), "{part}: {diff}");
+        }
+        assert!(!diff.contains("new 1250"), "{diff}");
+
+        // Lines that were read before and are back come after what is new.
+        cur.lines.push(line(20_000, "saved"));
+        prev.newest_ref = 10_000;
+        let diff = render_diff(5, "T", &prev, &cur, 3000);
+        assert!(diff.contains("(+501 -500 ~1,"), "{diff}");
+        let at = |part: &str| diff.find(part).unwrap_or_else(|| panic!("{part}: {diff}"));
+        assert!(at("\"saved\"") < at("\"1 saved\"") && at("\"1 saved\"") < at("\"new 1000\""), "{diff}");
     }
 
     #[test]

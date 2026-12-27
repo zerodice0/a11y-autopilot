@@ -12,6 +12,9 @@ fn cfg() -> RunConfig {
         poll_interval: Duration::from_millis(5),
         snapshot_max_nodes: 6000,
         call_timeout: Duration::from_secs(5),
+        page_quiet: Duration::from_millis(5),
+        page_limit: Duration::from_millis(100),
+        page_timeout: Duration::from_secs(5),
     }
 }
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::ax::{render, render_diff, Observed, RefTable, Snapshot};
+use super::ax::{render, render_diff, Observed, RefTable, Rendered, Snapshot};
 use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
 use super::plan::{parse_run_args, parse_tab, TabRef, MAX_WAIT_MS};
 use super::policy;
@@ -30,6 +30,11 @@ const OBSERVE_MAX_NODES: usize = 800;
 /// Nodes the extension reads for `browser_observe`; what it prints is a
 /// trimmed view of these.
 const OBSERVE_READ_NODES: usize = 10_000;
+/// Size at which a page listed along with another answer is shortened. The whole
+/// 800 nodes of a long table would cost more than the read they save.
+const PAGE_MAX_BYTES: usize = 16 * 1024;
+/// Size at which the changes listed after a run are shortened.
+const CHANGES_MAX_BYTES: usize = 8 * 1024;
 /// How long a call waits for another run to give a tab back.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const SHORT_CALL: Duration = Duration::from_secs(15);
@@ -37,7 +42,11 @@ const SHORT_CALL: Duration = Duration::from_secs(15);
 /// Added to the instructions the server gives its clients.
 pub const INSTRUCTIONS: &str = "Tabs of the user's own Chrome are reached through the a11y-autopilot Chrome extension: \
 browser_tabs lists them, browser_observe reads a tab's accessibility tree with [ref=bN] handles, and browser_run runs a whole plan \
-(click, fill, type, key, select, setFiles, wait) in one call. They send input events to the page itself, not to the operating system, \
+(click, fill, type, key, select, setFiles, wait) in one call. \
+Fast path: browser_tabs {\"query\":\"part of the title\"} returns the tab id and, when one tab matches, its page with refs; then act in one call and read \
+what changed on the page in its result, with no browser_observe in between: \
+browser_run {\"tab\":123,\"items\":[{\"id\":\"a\",\"steps\":[{\"op\":\"fill\",\"target\":{\"ref\":\"b11\"},\"value\":\"text\"},\
+{\"op\":\"select\",\"target\":{\"ref\":\"b17\"},\"label\":\"Option\"},{\"op\":\"click\",\"target\":{\"ref\":\"b24\"}}]}]}. They send input events to the page itself, not to the operating system, \
 and they refuse the web apps of password managers.";
 
 fn target_schema() -> Value {
@@ -101,7 +110,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_tabs",
             "title": "List browser tabs",
-            "description": "List the open tabs of the user's Chrome as {tab, title, url, active, window}, through the a11y-autopilot Chrome extension. Use a tab id as `tab` in browser_observe and browser_run. `query` keeps the tabs whose title or URL contains it (case-insensitive). Tabs of password manager web apps are never listed. Fails with browser_unavailable, and says how to set the relay up, when no extension is connected.",
+            "description": "List the open tabs of the user's Chrome as {tab, title, url, active, window}, through the a11y-autopilot Chrome extension. Use a tab id as `tab` in browser_observe and browser_run. `query` keeps the tabs whose title or URL contains it (case-insensitive). When it leaves exactly one tab, that tab's tree with refs follows the JSON, as browser_observe prints it (long lists shortened further), so do not call browser_observe after it; Chrome shows its \"debugging this browser\" bar while the tab is read. Tabs of password manager web apps are never listed. Fails with browser_unavailable, and says how to set the relay up, when no extension is connected.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -113,13 +122,13 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_observe",
             "title": "Observe a browser tab",
-            "description": "Return a tab's accessibility tree as text, one node per line: `- role \"name\" [ref=bN]: \"value\" (checked) (pressed) (expanded) (selected) (disabled) (focused) (level 2)`. A ref stays the same while the node keeps its role and name. Structural wrappers and text that only repeats a parent's name are left out. diff=true returns only lines added (+), removed (-) or changed (~) since the previous observe of this tab. At most 800 nodes are listed: on a bigger page, long lists show only their first children and say how many are not shown. Values of password fields are never returned. Chrome shows its \"debugging this browser\" bar while the tab is read. Content of iframes is not included.",
+            "description": "Return a tab's accessibility tree as text, one node per line: `- role \"name\" [ref=bN]: \"value\" (checked) (pressed) (expanded) (selected) (disabled) (focused) (level 2)`. A ref stays the same while the node keeps its role and name. Structural wrappers and text that only repeats a parent's name are left out. diff=true returns only lines added (+), removed (-) or changed (~) since this tab was last read, by browser_observe, by browser_tabs or after a browser_run. At most 800 nodes are listed: on a bigger page, long lists show only their first children and say how many are not shown. Values of password fields are never returned. Chrome shows its \"debugging this browser\" bar while the tab is read. Content of iframes is not included.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
-                    "maxDepth": { "type": "integer", "minimum": 0, "description": "Deepest level to list (the page root is level 0)." },
-                    "diff": { "type": "boolean", "description": "Only report changes since the previous observe of this tab." }
+                    "maxDepth": { "type": "integer", "minimum": 0, "description": "Deepest level to list (the page root is level 0). Not used by diff." },
+                    "diff": { "type": "boolean", "description": "Only report changes since this tab was last read." }
                 },
                 "required": ["tab"]
             },
@@ -128,7 +137,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_run",
             "title": "Run a plan in a browser tab",
-            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected. Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
+            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. There is no navigation. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected. Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -188,6 +197,52 @@ const PASS_THROUGH: &[&str] = &[
     "not_attached",
     "stale_node",
 ];
+
+/// Adds what the page looks like to an answer, as a text of its own after the
+/// JSON. The structured result goes: a client that prefers it would not show the
+/// page, and one that shows both would show the page twice if it were in there.
+fn with_page(mut out: ToolOutput, page: String) -> ToolOutput {
+    out.structured = None;
+    out.content.push(Content::Text(page));
+    out
+}
+
+/// The text of an observation, headed by the tab it is of. `limit` is the node
+/// limit it was rendered with.
+fn page_text(tab: &TabInfo, snapshot: &Snapshot, rendered: &Rendered, limit: usize, note: &str) -> String {
+    let title = if snapshot.title.is_empty() { &tab.title } else { &snapshot.title };
+    let url = if snapshot.url.is_empty() { &tab.url } else { &snapshot.url };
+    let mut out = format!("tab {} {title:?} · url {url} · {} nodes{note}\n", tab.tab, rendered.shown);
+    for line in &rendered.lines {
+        for _ in 0..line.depth {
+            out.push_str("  ");
+        }
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    let more = if limit < OBSERVE_MAX_NODES {
+        "call browser_observe for a longer listing"
+    } else {
+        "pass a smaller maxDepth for the outline"
+    };
+    if let Some(fan_out) = rendered.fan_out {
+        out.push_str(&format!(
+            "… the page has more than {limit} nodes: no node lists more than {fan_out} children (see \"more children not shown\"); \
+{more}, or target elements by role and name\n"
+        ));
+    }
+    if rendered.truncated {
+        out.push_str(&format!(
+            "… truncated at {limit} nodes: the rest of the page is not listed; {more}\n"
+        ));
+    }
+    if snapshot.cut {
+        out.push_str(
+            "… the page has more nodes than the relay reads; what is listed is the beginning of the page\n",
+        );
+    }
+    out
+}
 
 fn tool_error(e: RelayError) -> ToolError {
     match e {
@@ -356,7 +411,7 @@ impl Browser {
         let outcome = match name {
             "browser_tabs" => self.tabs(args, cancel),
             "browser_observe" => self.observe(args, cancel),
-            "browser_run" => self.run(args, cancel),
+            "browser_run" => self.run(args, cancel, true),
             _ => return None,
         };
         Some(outcome.unwrap_or_else(|e| ToolOutput::error(&e)))
@@ -373,20 +428,92 @@ impl Browser {
         let (visible, hidden): (Vec<&TabInfo>, Vec<&TabInfo>) = tabs
             .iter()
             .partition(|t| policy::forbidden_reason(&t.url).is_none());
-        let listed: Vec<Value> = visible
-            .iter()
+        let listed: Vec<&TabInfo> = visible
+            .into_iter()
             .filter(|t| {
                 query.is_none_or(|q| {
                     q.trim().is_empty() || contains_ci(&t.title, q) || contains_ci(&t.url, q)
                 })
             })
-            .map(|t| t.to_json())
             .collect();
-        let mut out = json!({ "tabs": listed });
+        let mut out = json!({ "tabs": listed.iter().map(|t| t.to_json()).collect::<Vec<_>>() });
         if !hidden.is_empty() {
             out["hiddenTabs"] = json!(hidden.len());
         }
-        Ok(json_output(out, false))
+        let out = json_output(out, false);
+        Ok(match listed[..] {
+            [tab] if query.is_some_and(|q| !q.trim().is_empty()) => {
+                // The list is the answer; a page that cannot be read does not fail it.
+                let page = self
+                    .page_of(&mut conn, tab)
+                    .unwrap_or_else(|e| format!("page not read: {}: {}\n", e.code, e.message));
+                with_page(out, page)
+            }
+            _ => out,
+        })
+    }
+
+    /// The tree of a tab, without waiting for a run that is using it.
+    fn page_of(&self, conn: &mut Conn, tab: &TabInfo) -> Result<String, ToolError> {
+        open_tab(conn, allowed_tab(tab)?, Duration::ZERO, None)?;
+        let snapshot = self.read(conn, tab, self.cfg.page_timeout)?;
+        let (rendered, _, _) = self.remember(tab.tab, &snapshot);
+        Ok(self.short_page(tab, &snapshot, rendered, ""))
+    }
+
+    fn read(&self, conn: &mut Conn, tab: &TabInfo, timeout: Duration) -> Result<Snapshot, ToolError> {
+        let snapshot = run::read_page(conn, tab.tab, OBSERVE_READ_NODES, timeout).map_err(tool_error)?;
+        // The tab may have moved on since it was chosen.
+        policy::check_page(&snapshot.url).map_err(|m| ToolError::new("forbidden_tab", m))?;
+        Ok(snapshot)
+    }
+
+    /// Renders a page in full and keeps it as what this tab was last seen to
+    /// show. Returns the rendering, its lines and the previous observation.
+    fn remember(&self, tab: i64, snapshot: &Snapshot) -> (Rendered, Observed, Option<Observed>) {
+        let mut refs = self.refs.lock().unwrap();
+        let rendered = render(snapshot, tab, &mut refs, None, OBSERVE_MAX_NODES);
+        let current = Observed::new(snapshot, &rendered, &refs);
+        drop(refs);
+        let previous = self.observed.lock().unwrap().insert(tab, current.clone());
+        (rendered, current, previous)
+    }
+
+    /// The text of a page in about `PAGE_MAX_BYTES`, with long lists shortened
+    /// until it fits.
+    fn short_page(&self, tab: &TabInfo, snapshot: &Snapshot, rendered: Rendered, note: &str) -> String {
+        let mut limit = OBSERVE_MAX_NODES;
+        let mut text = page_text(tab, snapshot, &rendered, limit, note);
+        while text.len() > PAGE_MAX_BYTES && limit > 50 {
+            limit /= 2;
+            let shorter = render(snapshot, tab.tab, &mut self.refs.lock().unwrap(), None, limit);
+            text = page_text(tab, snapshot, &shorter, limit, note);
+        }
+        text
+    }
+
+    /// What changed on the page since the tab was last read.
+    fn page_after_run(&self, conn: &mut Conn, tab: &TabInfo, cancel: &CancelToken) -> String {
+        let (snapshot, changing) = match run::settled_page(conn, tab.tab, cancel, &self.cfg) {
+            Ok(settled) => settled,
+            Err(why) => return format!("page not read after the run: {why}\n"),
+        };
+        let (rendered, current, previous) = self.remember(tab.tab, &snapshot);
+        let mut out = match previous {
+            Some(prev) if prev.same_document(&current) => {
+                let mut diff = render_diff(tab.tab, &snapshot.title, &prev, &current, CHANGES_MAX_BYTES);
+                if prev.url != current.url {
+                    diff.push_str(&format!("url is now {}\n", current.url));
+                }
+                diff
+            }
+            Some(_) => self.short_page(tab, &snapshot, rendered, " · the tab shows a new page"),
+            None => self.short_page(tab, &snapshot, rendered, ""),
+        };
+        if changing {
+            out.push_str("note: the page may still be loading or changing\n");
+        }
+        out
     }
 
     fn observe(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
@@ -415,84 +542,34 @@ impl Browser {
         let tabs = list_tabs(&mut conn)?;
         let tab = operable_tab(&tabs, &spec)?;
         open_tab(&mut conn, tab, self.lock_wait, None)?;
-        let answer = conn
-            .call(
-                "snapshot",
-                json!({ "tab": tab.tab, "maxNodes": OBSERVE_READ_NODES }),
-                self.cfg.call_timeout,
-            )
-            .map_err(tool_error)?;
+        let snapshot = self.read(&mut conn, tab, self.cfg.call_timeout)?;
         // The debugger goes off the tab as soon as it has been read.
         drop(conn);
-        let snapshot = Snapshot::from_json(&answer)
-            .map_err(|e| ToolError::new("relay_error", format!("unreadable snapshot: {e}")))?;
 
-        let rendered = render(
-            &snapshot,
-            tab.tab,
-            &mut self.refs.lock().unwrap(),
-            max_depth,
-            OBSERVE_MAX_NODES,
-        );
-        let current = Observed::from_rendered(&rendered);
-        let previous = self
-            .observed
-            .lock()
-            .unwrap()
-            .insert(tab.tab, current.clone());
-
-        let title = if snapshot.title.is_empty() {
-            &tab.title
-        } else {
-            &snapshot.title
-        };
-        let url = if snapshot.url.is_empty() {
-            &tab.url
-        } else {
-            &snapshot.url
-        };
-        let mut out = String::new();
-        if diff {
-            if let Some(prev) = previous {
-                return Ok(text_output(render_diff(tab.tab, title, &prev, &current)));
+        let (mut rendered, current, previous) = self.remember(tab.tab, &snapshot);
+        let note = match previous {
+            Some(prev) if diff => {
+                let title = if snapshot.title.is_empty() { &tab.title } else { &snapshot.title };
+                return Ok(text_output(render_diff(tab.tab, title, &prev, &current, usize::MAX)));
             }
-            out.push_str(&format!(
-                "tab {} {title:?} · url {url} · {} nodes · no previous observation, full tree\n",
-                tab.tab, rendered.shown
-            ));
-        } else {
-            out.push_str(&format!(
-                "tab {} {title:?} · url {url} · {} nodes\n",
-                tab.tab, rendered.shown
-            ));
-        }
-        for line in &rendered.lines {
-            for _ in 0..line.depth {
-                out.push_str("  ");
-            }
-            out.push_str(&line.text);
-            out.push('\n');
-        }
-        if let Some(fan_out) = rendered.fan_out {
-            out.push_str(&format!(
-                "… the page has more than {OBSERVE_MAX_NODES} nodes: no node lists more than {fan_out} children (see \"more children not shown\"); \
-pass a smaller maxDepth for the outline, or target elements by role and name\n"
-            ));
-        }
-        if rendered.truncated {
-            out.push_str(&format!(
-                "… truncated at {OBSERVE_MAX_NODES} nodes: the rest of the page is not listed; pass a smaller maxDepth to see a shallower level completely\n"
-            ));
-        }
-        if snapshot.cut {
-            out.push_str(
-                "… the page has more nodes than the relay reads; what is listed is the beginning of the page\n",
+            None if diff => " · no previous observation, full tree",
+            _ => "",
+        };
+        if max_depth.is_some() {
+            rendered = render(
+                &snapshot,
+                tab.tab,
+                &mut self.refs.lock().unwrap(),
+                max_depth,
+                OBSERVE_MAX_NODES,
             );
         }
-        Ok(text_output(out))
+        Ok(text_output(page_text(tab, &snapshot, &rendered, OBSERVE_MAX_NODES, note)))
     }
 
-    fn run(&self, args: &Value, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+    /// Runs a plan. `show_page` adds what changed on the page, for a model that
+    /// is going to act on it.
+    fn run(&self, args: &Value, cancel: &CancelToken, show_page: bool) -> Result<ToolOutput, ToolError> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let store = Store::new(&self.plans_dir);
         let replay = store.recall(args, Kind::Browser)?;
@@ -515,15 +592,21 @@ pass a smaller maxDepth for the outline, or target elements by role and name\n"
         }
         let draft = save.map(|request| request.draft(self.policy, || {
             saved::portable(args, tab, &self.refs, || {
-                let answer = conn.call(
-                    "snapshot",
-                    json!({ "tab": tab.tab, "maxNodes": self.cfg.snapshot_max_nodes }),
-                    self.cfg.call_timeout,
-                ).map_err(|e| tool_error(e).message)?;
-                Snapshot::from_json(&answer).map_err(|e| format!("unreadable snapshot: {e}"))
+                run::read_page(&mut conn, tab.tab, self.cfg.snapshot_max_nodes, self.cfg.call_timeout)
+                    .map_err(|e| tool_error(e).message)
             })
         }));
+        let show_page = show_page && !plan.items.is_empty();
+        if show_page && !self.observed.lock().unwrap().contains_key(&tab.tab) {
+            // Something to compare with. Without it the whole page is listed.
+            if let Ok(before) = self.read(&mut conn, tab, self.cfg.page_timeout) {
+                self.remember(tab.tab, &before);
+            }
+        }
         let report = run::run(&mut conn, &self.refs, tab.tab, &plan, cancel, &self.cfg);
+        // A halted run has lost the tab or was told to stop: it does not read on.
+        let page = (show_page && report.stopped.is_none())
+            .then(|| self.page_after_run(&mut conn, tab, cancel));
         // Closing the connection gives the tab back and takes the debugger off it.
         drop(conn);
         let mut result = report.to_json();
@@ -531,7 +614,11 @@ pass a smaller maxDepth for the outline, or target elements by role and name\n"
             draft.finish_run(report.total, report.done, report.stopped.is_some(), &mut result);
         }
         // A halted run did not do what was asked: flag it as an error result.
-        Ok(json_output(result, report.stopped.is_some()))
+        let out = json_output(result, report.stopped.is_some());
+        Ok(match page {
+            Some(page) => with_page(out, page),
+            None => out,
+        })
     }
 }
 
@@ -542,6 +629,11 @@ static BROWSER: LazyLock<Browser> =
 /// Executes a browser tool. Returns `None` for a name that is not one.
 pub fn call(name: &str, args: &Value, cancel: &CancelToken) -> Option<ToolOutput> {
     BROWSER.call(name, args, cancel)
+}
+
+/// Runs a saved plan for a shell, where nobody reads the page afterwards.
+pub fn replay(args: &Value, cancel: &CancelToken) -> ToolOutput {
+    BROWSER.run(args, cancel, false).unwrap_or_else(|e| ToolOutput::error(&e))
 }
 
 #[cfg(test)]

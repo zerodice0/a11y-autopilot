@@ -82,8 +82,11 @@ impl Stack {
     }
 }
 
+/// The JSON of an answer, which is its first text whether or not a page follows.
 fn structured(out: &ToolOutput) -> Value {
-    out.structured.clone().expect("a structured result")
+    let value = serde_json::from_str(&text(out)).expect("a JSON answer");
+    assert!(out.structured.as_ref().is_none_or(|s| *s == value));
+    value
 }
 
 fn text(out: &ToolOutput) -> String {
@@ -205,9 +208,9 @@ fn tabs_are_listed_filtered_and_password_managers_are_hidden() {
     assert_eq!(all["tabs"][0]["active"], true);
     assert!(all["tabs"][1].get("window").is_some());
 
-    let some = structured(&stack.call("browser_tabs", json!({"query": "DOCS"})));
+    let some = structured(&stack.call("browser_tabs", json!({"query": "TESTER"})));
     assert_eq!(some["tabs"].as_array().unwrap().len(), 1);
-    assert_eq!(some["tabs"][0]["tab"], 6);
+    assert_eq!(some["tabs"][0]["tab"], 5);
     let wrong = stack.call("browser_tabs", json!({"query": 3}));
     assert_eq!(error_code(&wrong), "invalid_arguments");
 }
@@ -399,11 +402,159 @@ fn refs_from_observe_work_in_a_later_run() {
             "expect": {"target": reference, "state": "pressed"}}]}),
     );
     assert_eq!(structured(&out)["done"], 1, "{}", text(&out));
-    assert_eq!(
-        stack.page().count("snapshot"),
-        1,
-        "refs need no new read of the page"
-    );
+    let page = stack.page();
+    let act = page.log.iter().position(|l| l.starts_with("act:")).unwrap();
+    let reads = page.log[..act].iter().filter(|l| *l == "snapshot").count();
+    assert_eq!(reads, 1, "refs need no new read of the page: {:?}", page.log);
+}
+
+/// The text a call adds about the page.
+fn page_of(out: &ToolOutput) -> String {
+    let Some(Content::Text(page)) = out.content.get(1) else {
+        panic!("no page in {}", text(out));
+    };
+    assert!(out.structured.is_none(), "a client would show the JSON alone or twice");
+    page.clone()
+}
+
+fn click(name: &str) -> Value {
+    json!({"tab": 5, "items": [{"steps": [{"op": "click", "target": {"role": "button", "name": name}}]}]})
+}
+
+#[test]
+fn a_query_that_leaves_one_tab_also_lists_its_page() {
+    let mut p = page();
+    p.other_tabs = vec![
+        other(6, "Media settings", "chrome://settings/"),
+        other(7, "Vault", "https://vault.bitwarden.com/"),
+    ];
+    let stack = stack("tabs-page", p);
+    let out = stack.call("browser_tabs", json!({"query": "tester"}));
+    let page = page_of(&out);
+    assert!(page.starts_with("tab 5 \"Media tester\" · url "), "{page}");
+    assert!(page.contains("- button \"제거 결과\" [ref=b") && !page.contains('•'), "{page}");
+    stack.wait_for_log("release", 1);
+
+    // Several tabs, none, or no query: only the list.
+    for args in [json!({"query": "media"}), json!({"query": "vault"}), json!({"query": " "}), json!({})] {
+        let out = stack.call("browser_tabs", args.clone());
+        assert_eq!(out.content.len(), 1, "{args}: {}", text(&out));
+    }
+    assert_eq!(stack.page().count("attach"), 1);
+
+    // The list stands when the page cannot be read.
+    let out = stack.call("browser_tabs", json!({"query": "settings"}));
+    assert_eq!(structured(&out)["tabs"][0]["tab"], 6);
+    assert!(!out.is_error && page_of(&out).starts_with("page not read: restricted_tab"), "{}", page_of(&out));
+    let mut holder = Client::new(&stack.socket).connect(&CancelToken::new()).unwrap();
+    holder.call("lock", json!({"tab": 5}), Duration::from_secs(5)).unwrap();
+    let out = stack.call("browser_tabs", json!({"query": "tester"}));
+    assert!(!out.is_error && page_of(&out).starts_with("page not read: tab_busy"), "{}", page_of(&out));
+}
+
+#[test]
+fn a_run_reports_what_changed_on_the_page_whether_or_not_its_items_passed() {
+    let stack = stack("run-page", page());
+    // Nothing was observed before: the run compares with the page it started on.
+    let out = stack.call("browser_run", click("제거 결과"));
+    let page = page_of(&out);
+    assert!(page.contains("(+0 -0 ~1,") && page.contains("~ button \"제거 결과\" [ref=b"), "{page}");
+    // The next one compares with that, not with the first page.
+    let out = stack.call("browser_run", json!({"tab": 5, "items": [
+        {"steps": [{"op": "fill", "target": {"selector": "#t"}, "value": 7}]},
+        {"steps": [{"op": "fill", "target": {"selector": "#pw"}, "value": "secret"}]},
+    ]}));
+    assert_eq!(structured(&out)["failures"][0]["reason"], "secure_field");
+    let page = page_of(&out);
+    assert!(page.contains("(+0 -0 ~1,") && page.contains(": \"7\""), "{page}");
+    assert!(!page.contains("secret") && !page.contains('•'), "{page}");
+    let same = text(&stack.call("browser_observe", json!({"tab": 5, "diff": true})));
+    assert!(same.contains("no changes"), "{same}");
+}
+
+#[test]
+fn a_run_that_leaves_the_page_lists_the_new_one_unless_it_is_off_limits() {
+    let mut p = page();
+    p.after_act = Some(|p| {
+        p.url = "http://127.0.0.1:8765/done".into();
+        p.redraw();
+        p.named("원본").name = "처음으로".into();
+    });
+    let first = stack("run-moves", p);
+    let page = page_of(&first.call("browser_run", click("제거 결과")));
+    assert!(page.contains("url http://127.0.0.1:8765/done") && page.contains("the tab shows a new page"), "{page}");
+    assert!(page.contains("- button \"처음으로\" [ref=b"), "{page}");
+
+    let mut p = crate::browser::fake::page();
+    p.after_act = Some(|p| {
+        p.url = "https://vault.bitwarden.com/".into();
+        p.named("원본").name = "은행 계정".into();
+    });
+    let second = stack("run-vault", p);
+    let out = second.call("browser_run", click("제거 결과"));
+    let page = page_of(&out);
+    assert!(!out.is_error && page.contains("off limits"), "{page}");
+    assert!(!page.contains("은행") && !page.contains("bitwarden"), "{page}");
+    let refused = second.call("browser_observe", json!({"tab": 5}));
+    assert_eq!(error_code(&refused), "forbidden_tab");
+}
+
+#[test]
+fn a_run_stands_when_the_page_cannot_be_read_or_never_settles() {
+    let mut p = page();
+    p.after_act = Some(|p| p.snapshot_error = Some(crate::browser::protocol::RemoteError::new("cdp_error", "Frame is gone")));
+    let mut broken = stack("run-unread", p);
+    broken.browser.cfg.page_limit = Duration::from_millis(50);
+    broken.browser.cfg.page_quiet = Duration::from_millis(5);
+    let out = broken.call("browser_run", click("제거 결과"));
+    assert_eq!(structured(&out)["done"], 1);
+    let page = page_of(&out);
+    assert!(!out.is_error && page.contains("page not read after the run") && page.contains("Frame is gone"), "{page}");
+    // A tab that closes behind the last step is not worth waiting for.
+    broken.page().snapshot_error = None;
+    broken.page().after_act = Some(|p| p.snapshot_error = Some(crate::browser::protocol::RemoteError::new("no_such_tab", "gone")));
+    let page = page_of(&broken.call("browser_run", click("원본")));
+    assert!(page.contains("page not read after the run: tab_closed"), "{page}");
+
+    let mut p = crate::browser::fake::page();
+    p.on_snapshot = Some(|p| {
+        let n = p.count("snapshot");
+        p.named("재생 시각(초)").value = Some(n.to_string());
+    });
+    let mut restless = stack("run-restless", p);
+    restless.browser.cfg.page_limit = Duration::from_millis(50);
+    restless.browser.cfg.page_quiet = Duration::from_millis(5);
+    let page = page_of(&restless.call("browser_run", click("제거 결과")));
+    assert!(page.contains("~ button \"제거 결과\"") && page.contains("still be loading or changing"), "{page}");
+}
+
+#[test]
+fn a_long_page_and_a_long_change_are_shortened_with_a_note() {
+    fn rows(p: &mut FakePage, from: i64) {
+        p.nodes.truncate(11);
+        for i in from..from + 700 {
+            p.nodes.push(crate::browser::fake::node(i, Some(0), "button", &format!("{i}번 주문을 취소하는 단추입니다"), ""));
+        }
+        p.nodes.push(crate::browser::fake::node(from + 700, Some(0), "status", &format!("{from} 끝"), ""));
+    }
+    let mut p = page();
+    rows(&mut p, 1000);
+    p.after_act = Some(|p| rows(p, 3000));
+    let stack = stack("long", p);
+    let page = page_of(&stack.call("browser_tabs", json!({"query": "tester"})));
+    assert!(page.len() <= PAGE_MAX_BYTES, "{} bytes", page.len());
+    assert!(page.contains("more children not shown") && page.contains("call browser_observe for a longer listing"), "{page}");
+    let page = page_of(&stack.call("browser_run", click("제거 결과")));
+    assert!(page.len() < CHANGES_MAX_BYTES + 500, "{} bytes", page.len());
+    assert!(page.contains("(+701 -701 ~1,") && page.contains("+ status \"3000 끝\"") && page.contains("more such lines not shown"), "{page}");
+}
+
+#[test]
+fn a_shell_replay_does_not_read_the_page() {
+    let stack = stack("shell", page());
+    let out = stack.browser.run(&click("원본"), &CancelToken::new(), false).unwrap();
+    assert_eq!(out.content.len(), 1);
+    assert_eq!(stack.page().count("snapshot"), 1, "only the lookup by name");
 }
 
 fn browser_run(stack: &Stack, args: Value) -> Value {
@@ -650,6 +801,7 @@ fn the_user_cancelling_the_debugging_bar_stops_the_run() {
     assert_eq!(report["stopped"]["item"], "b");
     assert_eq!(report["done"], 1);
     assert_eq!(report["notRun"], 1);
+    assert_eq!(out.content.len(), 1, "a halted run does not read on");
 }
 
 #[test]

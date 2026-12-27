@@ -56,7 +56,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
             engine.held.shutdown();
             output
         }
-        Kind::Browser => crate::browser::tools::call(tool, &call, &cancel),
+        Kind::Browser => Some(crate::browser::tools::replay(&call, &cancel)),
     };
     let result = output.and_then(|output| output.structured).expect("plan result is structured");
     println!("{result}");

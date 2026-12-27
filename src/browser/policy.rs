@@ -67,6 +67,15 @@ pub fn forbidden_reason(url: &str) -> Option<&'static str> {
         .then_some(FORBIDDEN_REASON)
 }
 
+/// Refuses to show a page that was just read when the tab has moved to a
+/// forbidden web app since it was chosen.
+pub fn check_page(url: &str) -> Result<(), String> {
+    match forbidden_reason(url) {
+        Some(reason) => Err(format!("the tab has moved to a page that is off limits: {reason}")),
+        None => Ok(()),
+    }
+}
+
 /// The host of an `http(s)`-style URL, without credentials and port, and the
 /// rest of the URL after it (starting at its `/`, `?` or `#`, or empty).
 fn split_url(url: &str) -> Option<(&str, &str)> {

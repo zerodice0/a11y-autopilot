@@ -23,7 +23,7 @@ use super::protocol::{code, reply, RemoteError, PROTOCOL_VERSION};
 
 /// Methods a client may have the extension run.
 const FORWARDED_METHODS: &[&str] = &[
-    "tabs", "open", "attach", "release", "snapshot", "read", "query", "act", "screenshot", "screenshotPart",
+    "tabs", "open", "navigate", "close", "attach", "release", "snapshot", "read", "query", "act", "screenshot", "screenshotPart",
 ];
 
 /// How long `hello` waits for an extension that has not reported in yet.

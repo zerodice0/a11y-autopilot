@@ -95,7 +95,7 @@ fn split_url(url: &str) -> Option<(&str, &str)> {
     (!host.is_empty()).then_some((host, path))
 }
 
-/// Why a page may not be opened in a new tab, if it may not.
+/// Why a page may not be opened by address, if it may not.
 pub fn check_new_page(url: &str) -> Result<(), ToolError> {
     let web = |scheme: &str| url.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme));
     if !web("http://") && !web("https://") {

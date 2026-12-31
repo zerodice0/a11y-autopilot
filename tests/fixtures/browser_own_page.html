@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Owned page test</title>
+<h1 id="page">Owned page</h1>
+<label>Draft <input id="draft"></label>
+<output id="anchor"></output>
+<script>
+const mode = location.search.slice(1);
+const draft = document.querySelector('#draft');
+document.querySelector('#page').textContent = `Owned page ${mode}`;
+function showAnchor() {
+  document.querySelector('#anchor').textContent = location.hash;
+}
+addEventListener('hashchange', showAnchor);
+showAnchor();
+
+if (mode === 'property') {
+  window.onbeforeunload = () => draft.value ? 'Unsaved draft' : undefined;
+} else {
+  addEventListener('beforeunload', (event) => {
+    if (mode === 'read' || (mode === 'prevent' && draft.value) || (mode === 'trusted' && event.isTrusted && draft.value)) {
+      event.preventDefault();
+    }
+    if (mode === 'return' && draft.value) event.returnValue = 'Unsaved draft';
+  });
+}
+</script>
+</html>

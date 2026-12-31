@@ -117,8 +117,11 @@ pub struct FakePage {
     pub other_tabs: Vec<Value>,
     /// How Chrome spells the URL that is opened next, when not as it was given.
     pub canonical: Option<&'static str>,
-    /// What happens to a page once it has been opened in a new tab.
+    /// What happens to a page once its address opens.
     pub after_open: Option<fn(&mut FakePage)>,
+    pub own: Option<bool>,
+    pub closed: bool,
+    pub close_error: Option<RemoteError>,
     /// Answers to `tabs` that still call the page loading.
     pub loading: usize,
     /// An extension from before `open` and `screenshot`.
@@ -166,6 +169,9 @@ pub fn page() -> FakePage {
         other_tabs: Vec::new(),
         canonical: None,
         after_open: None,
+        own: Some(false),
+        closed: false,
+        close_error: None,
         loading: 0,
         old: false,
         shot: (Vec::new(), json!({})),
@@ -268,9 +274,20 @@ impl FakePage {
         Ok(json!({}))
     }
 
+    fn tab_entry(&self) -> Value {
+        let mut entry = json!({
+            "tab": self.tab, "window": 1, "title": "Media tester",
+            "url": self.url, "active": self.tab == TAB, "loading": self.loading > 0
+        });
+        if let Some(own) = self.own {
+            entry["own"] = json!(own);
+        }
+        entry
+    }
+
     /// Answers a request the way the extension does.
     pub fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RemoteError> {
-        if self.old && matches!(method, "open" | "screenshot") {
+        if self.old && matches!(method, "open" | "screenshot") || self.own.is_none() && matches!(method, "navigate" | "close") {
             return Err(RemoteError::new("unknown_method", method));
         }
         if !matches!(method, "tabs" | "open") {
@@ -278,31 +295,53 @@ impl FakePage {
         }
         match method {
             "tabs" => {
-                let mut tabs = vec![json!({
-                    "tab": self.tab, "window": 1, "title": "Media tester",
-                    "url": self.url, "active": self.tab == TAB, "loading": self.loading > 0
-                })];
-                self.loading = self.loading.saturating_sub(1);
+                let mut tabs = Vec::new();
+                if !self.closed {
+                    tabs.push(self.tab_entry());
+                    self.loading = self.loading.saturating_sub(1);
+                }
                 tabs.extend(self.other_tabs.iter().cloned());
-                Ok(json!({ "tabs": tabs }))
+                let mut answer = json!({ "tabs": tabs });
+                if self.own.is_some() {
+                    answer["ownership"] = json!(true);
+                }
+                Ok(answer)
             }
-            "open" => {
+            "open" | "navigate" => {
+                if method == "navigate" && self.own != Some(true) {
+                    return Err(RemoteError::new("not_own_tab", "not opened by the extension"));
+                }
                 let url = params["url"].as_str().unwrap();
-                self.log.push(format!("open:{url}"));
+                self.log.push(format!("{method}:{url}"));
                 if let Some(exact) = self.canonical.filter(|c| *c != url) {
                     let mut e = RemoteError::new("not_canonical", "spelled differently");
                     e.detail = Some(json!({ "url": exact }));
                     return Err(e);
                 }
-                self.other_tabs.push(json!({
-                    "tab": self.tab, "window": 1, "title": "The user's tab", "url": self.url, "active": true
-                }));
-                self.tab += 100;
+                if method == "open" {
+                    if !self.closed {
+                        self.other_tabs.push(self.tab_entry());
+                    }
+                    self.tab += 100;
+                    self.own = self.own.map(|_| true);
+                    self.closed = false;
+                }
                 self.url = url.to_string();
                 if let Some(happen) = self.after_open {
                     happen(self);
                 }
                 Ok(json!({ "tab": self.tab }))
+            }
+            "close" => {
+                self.log.push("close".into());
+                if self.own != Some(true) {
+                    return Err(RemoteError::new("not_own_tab", "not opened by the extension"));
+                }
+                if let Some(error) = &self.close_error {
+                    return Err(error.clone());
+                }
+                self.closed = true;
+                Ok(json!({}))
             }
             "screenshot" => {
                 self.log.push(format!("screenshot:{params}"));

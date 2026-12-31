@@ -8,9 +8,10 @@
 //!
 //! Clients and the host talk over the relay socket with the same framing and
 //! the same envelope. The host answers `hello` and `lock` itself and forwards
-//! the other methods (`tabs`, `open`, `attach`, `release`, `snapshot`, `read`,
-//! `query`, `act`, `screenshot`, `screenshotPart`) to the extension. A method that names a `tab` is only forwarded while
-//! the client holds that tab's lease; a lease ends when its client disconnects.
+//! the other methods (`tabs`, `open`, `navigate`, `close`, `attach`, `release`,
+//! `snapshot`, `read`, `query`, `act`, `screenshot`, `screenshotPart`) to the
+//! extension. A method that names a `tab` is only forwarded while the client
+//! holds that tab's lease; a lease ends when its client disconnects.
 
 use serde_json::{json, Value};
 
@@ -99,6 +100,8 @@ pub struct TabInfo {
     pub active: bool,
     /// Whether the page is still on its way.
     pub loading: bool,
+    /// Absent in extensions from before tab ownership.
+    pub own: Option<bool>,
 }
 
 impl TabInfo {
@@ -110,6 +113,7 @@ impl TabInfo {
             url: v.get("url").and_then(Value::as_str)?.to_string(),
             active: v.get("active").and_then(Value::as_bool).unwrap_or(false),
             loading: v.get("loading").and_then(Value::as_bool).unwrap_or(false),
+            own: v.get("own").and_then(Value::as_bool),
         })
     }
 
@@ -275,7 +279,7 @@ mod tests {
             .collect();
         assert_eq!(
             permissions,
-            ["debugger", "tabs", "nativeMessaging", "alarms"]
+            ["debugger", "tabs", "nativeMessaging", "alarms", "storage"]
         );
     }
 }

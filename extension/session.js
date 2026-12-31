@@ -128,7 +128,7 @@ export function onEvent(tabId, listener) {
   };
 }
 
-export async function attach(tabId) {
+export async function attach(tabId, page = true) {
   if (attached.has(tabId)) return;
   let tab;
   try {
@@ -161,6 +161,7 @@ export async function attach(tabId) {
   }
   attached.add(tabId);
   lastDetach.delete(tabId);
+  if (!page) return;
   try {
     await send(tabId, 'DOM.enable');
     await send(tabId, 'Accessibility.enable');

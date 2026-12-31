@@ -98,6 +98,11 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        if self.path == "/browser_own_page.html?slow":
+            time.sleep(0.75)
+        super().do_GET()
+
 
 def serve_fixtures():
     directory = os.path.join(ROOT, "tests", "fixtures")
@@ -138,6 +143,8 @@ class Chrome:
             "--use-mock-keychain",
             "--host-resolver-rules=MAP vault.enpass.io 127.0.0.1",
         ]
+        if not IS_MAC:
+            args += ["--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist", "--enable-gpu-rasterization"]
         if not headed:
             args.append("--headless=new")
         args.append(page_url)
@@ -181,9 +188,12 @@ class Chrome:
     def evaluate(self, target, expression):
         return self.cdp(target["webSocketDebuggerUrl"], "Runtime.evaluate", expression=expression, returnByValue=True)["result"].get("value")
 
-    def window_state(self, target, state=None):
+    def browser_socket(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/version", timeout=5) as r:
-            browser = json.load(r)["webSocketDebuggerUrl"]
+            return json.load(r)["webSocketDebuggerUrl"]
+
+    def window_state(self, target, state=None):
+        browser = self.browser_socket()
         window = self.cdp(browser, "Browser.getWindowForTarget", targetId=target["id"])
         if state:
             self.cdp(browser, "Browser.setWindowBounds", windowId=window["windowId"], bounds={"windowState": state})
@@ -691,6 +701,141 @@ def scenario_new_tab(c, client, chrome, base_url):
     chrome.close_tab(front["id"])
 
 
+def scenario_own_tabs(c, client, second, chrome, base_url):
+    page_url = f"{base_url}/browser_own_page.html"
+    front = chrome.open_tab(f"{base_url}/browser_shot_page.html?owner-front")
+
+    def tabs(client=client):
+        data, _ = tool(client, "browser_tabs", {})
+        return {t["tab"]: t for t in data["tabs"]}
+
+    def current(mode):
+        return next(t for t in chrome.targets() if t["url"] == f"{page_url}?{mode}")
+
+    def open_page(mode, **params):
+        report, tree, _ = with_page(client, "browser_run", {"url": f"{page_url}?{mode}", "items": [], **params})
+        c.check(f"the tool opened {mode}", f"Owned page {mode}" in tree, f"{report} {tree[:150]}")
+        return report["tab"]
+
+    def type_draft(tab):
+        report, _ = run(client, tab, [{"steps": [{"op": "type", "target": {"selector": "#draft"}, "text": "my draft"}]}])
+        c.check("the tool typed the draft", report.get("done") == 1, str(report))
+
+    def refuse_close(tab):
+        report, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+        return report.get("closed") is False and report.get("notClosed") == "unsaved_changes"
+
+    try:
+        deadline = time.monotonic() + 5
+        while chrome.evaluate(front, "typeof seen === 'undefined'") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        chrome.evaluate(front, "seen.length = 0")
+        baseline = tabs()
+        user_tab = next(i for i, t in baseline.items() if t["url"].endswith("?owner-front"))
+        for change in ({"url": f"{page_url}?denied"}, {"close": True}):
+            out, error = tool(client, "browser_run", {"tab": user_tab, "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}], **change})
+            c.check(f"a user tab refuses {next(iter(change))} before running an item", error and out.get("error") == "not_own_tab", str(out))
+        after = tabs()
+        c.check("the user tab and its page were unchanged", after.keys() == baseline.keys()
+                and after[user_tab] == baseline[user_tab] and chrome.evaluate(front, "seen.length") == 0)
+
+        tab = open_page("first")
+        c.check("the tab is owned by this session only in its opener's list",
+                tabs()[tab].get("openedBy") == "this session" and tabs(second)[tab].get("openedBy") == "another session")
+        tip, _ = tool(client, "browser_run", {"url": f"{page_url}?extra", "items": [], "close": True})
+        c.check("opening another tab reports the earlier tab and can close the new one", tab in tip.get("openTabs", []) and tip.get("closed") is True, str(tip))
+
+        report, tree, _ = with_page(client, "browser_run", {"tab": tab, "url": f"{page_url}?first#new", "items": [
+            {"expect": {"target": {"selector": "#anchor"}, "equals": "#new"}},
+        ]})
+        c.check("hash-only navigation finishes in the same tab and returns the whole tree",
+                report.get("tab") == tab and report.get("done") == 1 and report.get("url", "").endswith("#new")
+                and not report.get("loading") and 'heading "Owned page first"' in tree, str(report))
+
+        started = time.monotonic()
+        report, tree, _ = with_page(client, "browser_run", {"tab": tab, "url": f"{page_url}?slow", "settleMs": 0, "items": [
+            {"expect": {"target": {"selector": "#page"}, "equals": "Owned page slow"}},
+        ]})
+        c.check("a slow response cannot run the plan against the old page",
+                report.get("tab") == tab and report.get("done") == 1 and report.get("url", "").endswith("?slow")
+                and time.monotonic() - started >= 0.75 and 'heading "Owned page slow"' in tree, str(report))
+
+        report, tree, _ = with_page(client, "browser_run", {"tab": tab, "url": f"{page_url}?third", "close": True, "items": [
+            {"steps": [{"op": "fill", "target": {"selector": "#draft"}, "value": "before closing"}]},
+        ]})
+        c.check("the third page is read before the same tab is closed", report.get("tab") == tab and report.get("closed") is True
+                and report.get("done") == 1 and 'heading "Owned page third"' in tree and "before closing" in tree, str(report))
+        after = tabs()
+        c.check("reusing and closing returns the tab count and active tab to their starting values",
+                after.keys() == baseline.keys() and after[user_tab]["active"])
+
+        for mode in ("property", "prevent", "return"):
+            tab = open_page(mode)
+            page = current(mode)
+            type_draft(tab)
+            out, error = tool(client, "browser_run", {"tab": tab, "url": f"{page_url}?denied", "items": []})
+            c.check(f"{mode} refuses navigation with unsaved changes", error and out.get("error") == "unsaved_changes", str(out))
+            c.check(f"{mode} refuses closing with unsaved changes", refuse_close(tab))
+            no_dialog = chrome.cdp(page["webSocketDebuggerUrl"], "Page.handleJavaScriptDialog", accept=False)
+            c.check(f"{mode} leaves the draft, no dialog and the user tab active",
+                    chrome.evaluate(page, "draft.value") == "my draft"
+                    and "No dialog" in no_dialog.get("error", {}).get("message", "")
+                    and tabs()[user_tab]["active"], str(no_dialog))
+            chrome.evaluate(page, "draft.value = ''")
+            out, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+            c.check(f"{mode} closes once there is no unsaved draft", out.get("closed") is True, str(out))
+
+        tab = open_page("allow")
+        type_draft(tab)
+        out, _ = tool(client, "browser_run", {"tab": tab, "url": f"{page_url}?allow-next", "items": []})
+        c.check("an activated page with a nonblocking listener navigates", out.get("url", "").endswith("?allow-next"), str(out))
+        type_draft(tab)
+        out, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+        c.check("an activated page with a nonblocking listener closes", out.get("closed") is True, str(out))
+
+        tab = open_page("read")
+        c.check("reading a page does not grant sticky activation", not chrome.evaluate(current("read"), "navigator.userActivation.hasBeenActive"))
+        out, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+        c.check("a read-only visit can close despite a blocking listener", out.get("closed") is True, str(out))
+
+        tab = open_page("trusted")
+        page = current("trusted")
+        type_draft(tab)
+        out, error = tool(client, "browser_run", {"tab": tab, "url": f"{page_url}?denied", "items": []})
+        c.check("a native beforeunload dialog is cancelled during navigation", error and out.get("error") == "unsaved_changes", str(out))
+        c.check("a native beforeunload dialog is cancelled during closing", refuse_close(tab))
+        no_dialog = chrome.cdp(page["webSocketDebuggerUrl"], "Page.handleJavaScriptDialog", accept=False)
+        c.check("the native dialog is gone and the draft is intact", chrome.evaluate(page, "draft.value") == "my draft"
+                and "No dialog" in no_dialog.get("error", {}).get("message", ""), str(no_dialog))
+        chrome.evaluate(page, "draft.value = ''")
+        chrome.cdp(front["webSocketDebuggerUrl"], "Page.bringToFront")
+        out, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+        c.check("the native-dialog fixture tab closes after clearing its draft", out.get("closed") is True, str(out))
+
+        tab = open_page("worker")
+        worker = next(t for t in chrome.targets() if t["type"] == "service_worker" and t["url"].endswith("/background.js"))
+        stopped = chrome.cdp(chrome.browser_socket(), "Target.closeTarget", targetId=worker["id"])
+        if not stopped.get("success"):
+            stopped = chrome.cdp(front["webSocketDebuggerUrl"], "ServiceWorker.stopAllWorkers")
+        deadline = time.monotonic() + 35
+        restarted = False
+        while time.monotonic() < deadline:
+            workers = [t for t in chrome.targets() if t["url"] == worker["url"] and t["id"] != worker["id"]]
+            if workers:
+                restarted = True
+                break
+            time.sleep(0.25)
+        c.check("CDP can restart the extension service worker", restarted, str(stopped))
+        # The new worker still has to connect to its host.
+        while tool(client, "browser_tabs", {})[1] and time.monotonic() < deadline:
+            time.sleep(0.25)
+        c.check("the tab's ownership survives the service worker restart", tabs().get(tab, {}).get("openedBy") == "this session")
+        out, _ = tool(second, "browser_run", {"tab": tab, "close": True, "items": []})
+        c.check("another session can close an owned tab after the restart", out.get("closed") is True, str(out))
+    finally:
+        chrome.close_tab(front["id"])
+
+
 def scenario_screenshot(c, client, chrome, base_url, work):
     def near(got, want):
         return got is not None and all(abs(a - b) <= 3 for a, b in zip(got, want))
@@ -912,6 +1057,8 @@ def main():
             scenario_big_page(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
             log("a page in a new tab")
             scenario_new_tab(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}")
+            log("reusing and closing tool-opened tabs")
+            scenario_own_tabs(checks, client, second, chrome, f"http://127.0.0.1:{server.server_address[1]}")
             log("screenshots")
             scenario_screenshot(checks, client, chrome, f"http://127.0.0.1:{server.server_address[1]}", work)
             log("tab closed under a run")

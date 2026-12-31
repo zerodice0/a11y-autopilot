@@ -109,6 +109,7 @@ fn tab(id: i64, title: &str, url: &str) -> TabInfo {
         url: url.into(),
         active: false,
         loading: false,
+        own: None,
     }
 }
 
@@ -784,11 +785,12 @@ fn an_empty_plan_only_opens_and_shows_the_page() {
 #[test]
 fn a_failed_plan_leaves_its_new_tab_open() {
     let stack = stack("open-fails", page());
-    let out = stack.call("browser_run", json!({"url": "https://a.example/", "stopOnMismatch": true, "items": [
+    let out = stack.call("browser_run", json!({"url": "https://a.example/", "stopOnMismatch": true, "close": true, "items": [
         {"id": 1, "steps": [{"op": "click", "target": {"selector": "#none"}}]}, {"id": 2},
     ]}));
     let report = structured(&out);
     assert_eq!((&report["failures"][0]["reason"], &report["notRun"], &report["tab"]), (&json!("not_found"), &json!(1), &json!(105)));
+    assert_eq!(report["closed"], false);
     let out = stack.call("browser_run", json!({"tab": 105, "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}]}));
     assert_eq!(structured(&out)["done"], 1);
 }
@@ -998,7 +1000,7 @@ fn bad_arguments_are_reported_before_anything_is_contacted() {
         ("browser_run", json!({"items": []}), "tab: required"),
         ("browser_run", json!({"tab": 1}), "items"),
         ("browser_run", json!({"items": []}), "or url"),
-        ("browser_run", json!({"tab": 1, "url": "https://a.example/", "items": []}), "not both"),
+        ("browser_run", json!({"tab": true, "url": "https://a.example/", "items": []}), "tab:"),
         ("browser_run", json!({"url": "https://a.example/", "items": [], "saveAs": "x"}), "saveAs"),
         ("browser_run", json!({"url": "https://a.example/"}), "items"),
         ("browser_run", json!({"url": "file:///etc/passwd", "items": []}), "http"),

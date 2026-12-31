@@ -86,7 +86,7 @@ impl StopReason {
     }
 
     /// The reason Chrome gives when it detaches a debugger.
-    fn from_detach(reason: &str) -> Self {
+    pub(super) fn from_detach(reason: &str) -> Self {
         match reason {
             "canceled_by_user" => StopReason::UserAbort,
             "target_closed" => StopReason::TabClosed,
@@ -318,6 +318,11 @@ pub fn run<R: Relay>(
                 });
                 break;
             }
+        }
+    }
+    if args.close && report.stopped.is_none() {
+        if let Err(Flow::Stop(reason)) = ctx.check_stop() {
+            report.stopped = Some(Stopped { reason, item: None, step: None });
         }
     }
     report.ms = started.elapsed().as_millis() as u64;

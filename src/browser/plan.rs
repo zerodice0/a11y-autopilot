@@ -32,6 +32,7 @@ pub enum RunTab {
     Open(TabRef),
     /// A new tab for this URL, which is taken as it is, without `${name}`.
     New(String),
+    Reuse(TabRef, String),
 }
 
 fn parse_run_tab(args: &Value) -> Result<RunTab, String> {
@@ -41,12 +42,17 @@ fn parse_run_tab(args: &Value) -> Result<RunTab, String> {
             None => format!("{m}, or url to open a page in a new tab"),
             Some(_) => m,
         }),
-        Some(_) if given("tab").is_some() => Err("give tab or url, not both".to_string()),
         // The tab a saved plan runs in is found by its page, without the query of the URL.
         Some(_) if given("saveAs").is_some() => Err(
             "saveAs: not allowed together with url; open the page first, then save a run in its tab".to_string(),
         ),
-        Some(Value::String(url)) => Ok(RunTab::New(url.trim().to_string())),
+        Some(Value::String(url)) => {
+            let url = url.trim().to_string();
+            match given("tab") {
+                Some(_) => parse_tab(args).map(|tab| RunTab::Reuse(tab, url)),
+                None => Ok(RunTab::New(url)),
+            }
+        }
         Some(_) => Err("url: expected a string".to_string()),
     }
 }
@@ -252,6 +258,7 @@ pub struct Item {
 #[derive(Debug, Clone)]
 pub struct RunArgs {
     pub tab: RunTab,
+    pub close: bool,
     pub items: Vec<Item>,
     pub settle_ms: Option<u64>,
     pub stop_on_mismatch: bool,
@@ -731,6 +738,7 @@ pub fn parse_run_args(v: &Value, home: Option<&Path>) -> Result<RunArgs, String>
     };
     Ok(RunArgs {
         tab,
+        close,
         items,
         settle_ms,
         stop_on_mismatch,

@@ -5,7 +5,7 @@
 //! two MCP servers) never share a conversation, and closing the connection is
 //! what gives a tab back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::thread;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::ax::{render, render_diff, render_matches, Observed, RefTable, Rendered, Snapshot};
-use super::client::{Client, Conn, Relay, RelayError, INSTALL_HINT};
+use super::client::{Client, Conn, Relay, RelayError, RelayEvent, INSTALL_HINT};
 use super::plan::{parse_run_args, RunArgs, parse_tab, RunTab, TabRef, MAX_WAIT_MS};
 use super::policy;
 use super::protocol::{code, TabInfo};
@@ -43,13 +43,14 @@ const CHANGES_MAX_BYTES: usize = 8 * 1024;
 /// How long a call waits for another run to give a tab back.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const SHORT_CALL: Duration = Duration::from_secs(15);
-/// How long a page opened in a new tab may take to load before the plan starts anyway.
+/// How long a page may take to load before the plan starts anyway.
 const LOAD_WAIT: Duration = Duration::from_secs(15);
 
 /// Added to the instructions the server gives its clients.
 pub const INSTRUCTIONS: &str = "Tabs of the user's own Chrome are reached through the a11y-autopilot Chrome extension: \
 browser_tabs lists them, browser_observe reads a tab's accessibility tree with [ref=bN] handles, and browser_run runs a whole plan \
-(click, fill, type, key, select, setFiles, wait) in one call, in an open tab or, given url instead of tab, in a new tab behind the user's. \
+(click, fill, type, key, select, setFiles, wait) in one call. `url` alone opens a tab behind the user's. For several pages in turn, \
+pass the returned `tab` with the next `url` and use `close: true` when done. Only tool-opened tabs can be navigated this way or closed. \
 browser_screenshot returns a picture of a tab, for what the tree does not say (charts, images, layout). \
 Fast path: browser_tabs {\"query\":\"part of the title\"} returns the tab id and, when one tab matches, its page with refs; then act in one call and read \
 what changed on the page in its result, with no browser_observe in between (in a long table or list, browser_observe {\"tab\":123,\"query\":\"part of the text\"} finds the row with its refs): \
@@ -118,7 +119,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_tabs",
             "title": "List browser tabs",
-            "description": "List the open tabs of the user's Chrome as {tab, title, url, active, window}, through the a11y-autopilot Chrome extension. Use a tab id as `tab` in browser_observe and browser_run. `query` keeps the tabs whose title or URL contains it (case-insensitive). When it leaves exactly one tab, that tab's tree with refs follows the JSON, as browser_observe prints it (long lists shortened further), so do not call browser_observe after it; Chrome shows its \"debugging this browser\" bar while the tab is read. Tabs of password manager web apps are never listed. Fails with browser_unavailable, and says how to set the relay up, when no extension is connected.",
+            "description": "List the open tabs of the user's Chrome as {tab, title, url, active, window}, through the a11y-autopilot Chrome extension. Tool-opened tabs have openedBy: \"this session\" or \"another session\"; leave tabs of another session alone unless they are yours. Use a tab id as `tab` in browser_observe and browser_run. `query` keeps the tabs whose title or URL contains it (case-insensitive). When it leaves exactly one tab, that tab's tree with refs follows the JSON, as browser_observe prints it (long lists shortened further), so do not call browser_observe after it; Chrome shows its \"debugging this browser\" bar while the tab is read. Tabs of password manager web apps are never listed. Fails with browser_unavailable, and says how to set the relay up, when no extension is connected.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -146,12 +147,30 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "browser_run",
             "title": "Run a plan in a browser tab",
-            "description": "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is a tab id from browser_tabs or part of the tab's title or URL (it must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles (a file input, or a button that opens a file chooser; ~ is expanded), wait. Instead of `tab`, `url` opens a page in a new tab behind the user's, waits for it to load and runs the plan there (`items` may be empty); the tab stays open, also after a failure, and `tab` in the result names it for the next call. Nothing else navigates by address. Input goes to the page through Chrome's debugger interface, not through the operating system; Chrome shows its \"debugging this browser\" bar while the run lasts, and the user pressing Cancel on it stops the run. Before every action the target's role and name are compared with what was read: a mismatch fails the item as stale_ref and nothing is sent. Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; only items that did not pass are listed. After the JSON comes what changed on the page since you last read it (+ added, ~ changed, - removed, with refs), or the new page when the tab moved to another one, so do not call browser_observe after it. The page is read when it stops changing, 1 s at most: for a slower result end the plan with a wait until or an expect. `stopped` appears when the run was halted: cancelled, user_abort (the user cancelled the debugging bar), tab_closed, debugger_detached, extension_disconnected, forbidden_tab (the tab moved to a password manager's web app). Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable.",
+            "description": concat!(
+                "Run a whole plan in a tab of the user's Chrome, without a model round trip per step. `tab` is an id from browser_tabs ",
+                "or part of its title or URL (must match exactly one tab). `items` is a list of {id, steps, expect}. Steps run in order; ",
+                "an item's `expect` is polled until it holds or settleMs passes. Ops: activate, click, fill, type, key, select, setFiles ",
+                "(a file input, or a button that opens a file chooser; ~ is expanded), wait. ",
+                "`url` alone opens a new tab behind the user's; `openTabs` lists earlier tabs from this session if still open. ",
+                "For several pages in turn, reuse the returned `tab` with the next `url` and use `close: true` when done. ",
+                "Only tabs opened by the tool can be navigated by address or closed. Leave tabs of another session alone unless they are yours. ",
+                "`items` may be empty. `close: true` closes only after success and reports `closed`; if closing fails, `notClosed` gives the reason. ",
+                "Input goes to the page through Chrome's debugger, not the operating system. The user pressing Cancel on Chrome's debugging bar stops the run. ",
+                "Before every action the target's role and name are checked; a mismatch fails the item as stale_ref and nothing is sent. ",
+                "Password fields are never read or written. Returns {tab, done, total, failures:[{id, step, op, reason, expected, actual, detail}], ms}; ",
+                "only items that did not pass are listed. After the JSON come page changes with refs, or the full tree for a new page or a call with `url`. ",
+                "The page is read before closing and after at most 1 s of settling: for slower changes end the plan with a wait until or an expect. ",
+                "`stopped` appears when the run was halted: cancelled, user_abort, tab_closed, debugger_detached, extension_disconnected, forbidden_tab. ",
+                "Failure reasons: stale_ref, not_found, ambiguous, unknown_ref, wrong_tab, disabled, secure_field, not_visible, obscured, action_unsupported, ",
+                "option_not_found, file_not_found, chooser_timeout, invalid_selector, expect_mismatch, wait_timeout, app_busy, backend_error. Content of iframes is not reachable."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": { "type": ["integer", "string"], "description": "Tab id from browser_tabs, or part of the tab's title or URL (it must match exactly one tab)." },
-                    "url": { "type": "string", "description": "http(s) page to open in a new tab behind the user's, instead of tab. Taken literally, without ${name}. Not together with saveAs." },
+                    "url": { "type": "string", "description": "HTTP(S) address to open. Pass tab to reuse a tool-opened tab; otherwise opens a new background tab. Taken literally, without ${name}. Not together with saveAs or plan." },
+                    "close": { "type": "boolean", "description": "Close the tool-opened tab after success (default false). With tab and empty items, just close it. Not together with saveAs or plan." },
                     "items": {
                         "type": "array",
                         "description": "Independent units of work; each reports pass or fail on its own.",
@@ -168,7 +187,7 @@ pub fn definitions() -> Vec<Value> {
                     "stopOnMismatch": { "type": "boolean", "description": "Stop at the first item that fails instead of continuing (default false)." },
                     "vars": { "type": "object", "description": "Values for ${name} templates." },
                     "saveAs": { "type": "string", "description": "Save a successful plan by name, or report notSaved." },
-                    "plan": { "type": "string", "description": "Run a saved plan on its unique open page, instead of tab or url and items." }
+                    "plan": { "type": "string", "description": "Run a saved plan on its unique open page, without tab, url, items or close." }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
@@ -229,6 +248,12 @@ const PASS_THROUGH: &[&str] = &[
     "not_visible",
     "window_minimized",
     "capture_failed",
+    "not_own_tab",
+    "unsaved_changes",
+    "unload_check_failed",
+    "navigation_failed",
+    "navigation_timeout",
+    "close_timeout",
 ];
 
 /// Adds what the page looks like to an answer, as a text of its own after the
@@ -291,11 +316,7 @@ fn tool_error(e: RelayError) -> ToolError {
         RelayError::Remote(r)
             if r.code == "unknown_method" || (r.code == code::BAD_REQUEST && r.message.starts_with("unknown method")) =>
         {
-            ToolError::new(
-                "extension_outdated",
-                "the extension Chrome runs is older than this a11y-autopilot and cannot do this; nothing was done. \
-Update the extension's directory, reload the extension at chrome://extensions and call again",
-            )
+            outdated_extension()
         }
         RelayError::Remote(r) => match PASS_THROUGH.iter().find(|c| **c == r.code) {
             Some(code) => ToolError::new(code, r.message),
@@ -304,15 +325,29 @@ Update the extension's directory, reload the extension at chrome://extensions an
     }
 }
 
+fn outdated_extension() -> ToolError {
+    ToolError::new(
+        "extension_outdated",
+        "the extension Chrome runs is older than this a11y-autopilot and cannot do this; nothing was done. \
+Update the extension's directory, reload the extension at chrome://extensions and call again",
+    )
+}
+
 fn list_tabs(conn: &mut Conn) -> Result<Vec<TabInfo>, ToolError> {
+    tabs_with_ownership(conn).map(|(tabs, _)| tabs)
+}
+
+fn tabs_with_ownership(conn: &mut Conn) -> Result<(Vec<TabInfo>, bool), ToolError> {
     let answer = conn
         .call("tabs", json!({}), SHORT_CALL)
         .map_err(tool_error)?;
-    Ok(answer
+    let tabs: Vec<_> = answer
         .get("tabs")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(TabInfo::from_json).collect())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    let supported = answer["ownership"] == true || tabs.iter().any(|t| t.own.is_some());
+    Ok((tabs, supported))
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -397,20 +432,52 @@ fn allowed_tab(tab: &TabInfo) -> Result<&TabInfo, ToolError> {
     }
 }
 
-/// Takes the tab's lease, waiting at most `lock_wait` for it, and puts the
-/// debugger on the tab.
+fn require_own(tab: &TabInfo) -> Result<(), ToolError> {
+    match tab.own {
+        Some(true) => Ok(()),
+        Some(false) => Err(ToolError::new(
+            "not_own_tab",
+            format!("tab {} was not opened by this extension; nothing was done", tab.tab),
+        )),
+        None => Err(outdated_extension()),
+    }
+}
+
+fn owned_tab<'a>(tabs: &'a [TabInfo], spec: &TabRef) -> Result<&'a TabInfo, ToolError> {
+    // Numeric targets can be checked without inspecting or exposing the page URL.
+    let id = match spec {
+        TabRef::Id(id) => Some(*id),
+        TabRef::Text(text) => text.trim().parse().ok(),
+    };
+    let tab = match id.and_then(|id| tabs.iter().find(|tab| tab.tab == id)) {
+        Some(tab) => tab,
+        None => resolve_tab(tabs, spec)?,
+    };
+    require_own(tab)?;
+    if let Some(reason) = policy::forbidden_reason(&tab.url) {
+        return Err(ToolError::new("forbidden_tab", format!("tab {}: {reason}", tab.describe())));
+    }
+    allowed_tab(tab)
+}
+
+fn lock_tab(conn: &mut Conn, tab: i64, lock_wait: Duration) -> Result<(), ToolError> {
+    conn.call(
+        "lock",
+        json!({ "tab": tab, "timeoutMs": lock_wait.as_millis() as u64 }),
+        lock_wait + SHORT_CALL,
+    )
+    .map_err(tool_error)?;
+    Ok(())
+}
+
+/// Takes the tab's lease and puts the debugger on the tab.
 fn open_tab(
     conn: &mut Conn,
     tab: &TabInfo,
     lock_wait: Duration,
     page: Option<&str>,
 ) -> Result<(), ToolError> {
-    conn.call(
-        "lock",
-        json!({ "tab": tab.tab, "timeoutMs": lock_wait.as_millis() as u64 }),
-        lock_wait + SHORT_CALL,
-    )
-    .map_err(tool_error)?;
+    lock_tab(conn, tab.tab, lock_wait)?;
     if let Some(page) = page {
         // A previous run may have held the lease while tabs changed.
         let tabs = list_tabs(conn)?;
@@ -427,19 +494,22 @@ fn open_tab(
     Ok(())
 }
 
-/// Opens a page in a new tab behind the user's and returns the tab's id.
-fn create_tab(conn: &mut Conn, url: &str) -> Result<i64, ToolError> {
+/// Opens a checked address behind the user's, or in a tab with a lease.
+fn open_address(conn: &mut Conn, tab: Option<i64>, url: &str, deadline: Instant) -> Result<Value, ToolError> {
     let mut url = url.to_string();
     // The extension opens exactly the URL that was checked here. It answers any other
     // spelling with the URL Chrome makes of it, which is checked in turn.
     for _ in 0..2 {
         policy::check_new_page(&url)?;
-        match conn.call("open", json!({ "url": url }), SHORT_CALL) {
-            Ok(answer) => {
-                return answer["tab"]
-                    .as_i64()
-                    .ok_or_else(|| ToolError::new("relay_error", "the extension opened a tab without naming it"));
+        let (method, params, timeout) = match tab {
+            Some(tab) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                ("navigate", json!({ "tab": tab, "url": url, "timeoutMs": wait.as_millis() }), wait + SHORT_CALL)
             }
+            None => ("open", json!({ "url": url }), SHORT_CALL),
+        };
+        match conn.call(method, params, timeout) {
+            Ok(answer) => return Ok(answer),
             Err(RelayError::Remote(e)) if e.code == "not_canonical" => {
                 let exact = e.detail.as_ref().and_then(|d| d["url"].as_str());
                 url = exact.unwrap_or_default().to_string();
@@ -448,7 +518,8 @@ fn create_tab(conn: &mut Conn, url: &str) -> Result<i64, ToolError> {
                 return Err(ToolError::new("invalid_arguments", format!("url: {}", e.message)));
             }
             Err(RelayError::Timeout(m)) => {
-                return Err(ToolError::new("relay_timeout", format!("{m}; the tab may have opened, look with browser_tabs before trying again")));
+                let change = if tab.is_some() { "the tab may have navigated" } else { "the tab may have opened" };
+                return Err(ToolError::new("relay_timeout", format!("{m}; {change}, look with browser_tabs before trying again")));
             }
             Err(e) => return Err(tool_error(e)),
         }
@@ -456,9 +527,8 @@ fn create_tab(conn: &mut Conn, url: &str) -> Result<i64, ToolError> {
     Err(ToolError::new("invalid_arguments", format!("url: Chrome does not keep {url:?} as it is")))
 }
 
-/// Waits until a new tab shows its page, but no longer than `limit`.
-fn loaded_tab(conn: &mut Conn, id: i64, limit: Duration) -> Result<TabInfo, ToolError> {
-    let deadline = Instant::now() + limit;
+/// Waits until the tab shows its page, but no longer than the deadline.
+fn loaded_tab(conn: &mut Conn, id: i64, deadline: Instant) -> Result<TabInfo, ToolError> {
     loop {
         let tabs = list_tabs(conn)?;
         let tab = operable_tab(&tabs, &TabRef::Id(id))?;
@@ -481,6 +551,7 @@ pub struct Browser {
     client: Client,
     refs: Mutex<RefTable>,
     observed: Mutex<HashMap<i64, Observed>>,
+    opened_tabs: Mutex<BTreeSet<i64>>,
     cfg: RunConfig,
     lock_wait: Duration,
     load_wait: Duration,
@@ -494,6 +565,7 @@ impl Browser {
             client,
             refs: Mutex::new(RefTable::default()),
             observed: Mutex::new(HashMap::new()),
+            opened_tabs: Mutex::new(BTreeSet::new()),
             cfg: RunConfig::default(),
             lock_wait: LOCK_WAIT,
             load_wait: LOAD_WAIT,
@@ -533,7 +605,17 @@ impl Browser {
                 })
             })
             .collect();
-        let mut out = json!({ "tabs": listed.iter().map(|t| t.to_json()).collect::<Vec<_>>() });
+        let entries: Vec<_> = {
+            let opened = self.opened_tabs.lock().unwrap();
+            listed.iter().map(|t| {
+                let mut entry = t.to_json();
+                if t.own == Some(true) {
+                    entry["openedBy"] = json!(if opened.contains(&t.tab) { "this session" } else { "another session" });
+                }
+                entry
+            }).collect()
+        };
+        let mut out = json!({ "tabs": entries });
         if !hidden.is_empty() {
             out["hiddenTabs"] = json!(hidden.len());
         }
@@ -589,14 +671,14 @@ impl Browser {
         text
     }
 
-    /// What changed on the page since the tab was last read.
-    fn page_after_run(&self, conn: &mut Conn, tab: &TabInfo, cancel: &CancelToken) -> String {
+    /// The whole page, or what changed since it was last read.
+    fn page_after_run(&self, conn: &mut Conn, tab: &TabInfo, cancel: &CancelToken, full: bool) -> String {
         let (snapshot, changing) = match run::settled_page(conn, tab.tab, cancel, &self.cfg) {
             Ok(settled) => settled,
             Err(why) => return format!("page not read after the run: {why}\n"),
         };
         let (rendered, current, previous) = self.remember(tab.tab, &snapshot);
-        let mut out = match previous {
+        let mut out = match previous.filter(|_| !full) {
             Some(prev) if prev.same_document(&current) => {
                 let mut diff = render_diff(tab.tab, &snapshot.title, &prev, &current, CHANGES_MAX_BYTES);
                 if prev.url != current.url {
@@ -705,17 +787,21 @@ impl Browser {
             .map_err(|message| ToolError::new("invalid_arguments", message))?;
         let save = store.request_save(args, Kind::Browser)?;
         let spec = match &plan.tab {
-            RunTab::New(url) => return self.run_in_new_tab(url, &plan, cancel),
+            RunTab::New(url) => return self.run_at_address(None, url, &plan, cancel),
+            RunTab::Reuse(spec, url) => return self.run_at_address(Some(spec), url, &plan, cancel),
             RunTab::Open(spec) => spec,
         };
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
         let tabs = list_tabs(&mut conn)?;
         let tab = match page {
             Some(page) => allowed_tab(saved::resolve_page(&tabs, page)?)?,
+            None if plan.close => owned_tab(&tabs, spec)?,
             None => operable_tab(&tabs, spec)?,
         };
         if !plan.items.is_empty() {
             open_tab(&mut conn, tab, self.lock_wait, page)?;
+        } else if plan.close {
+            lock_tab(&mut conn, tab.tab, self.lock_wait)?;
         }
         let draft = save.map(|request| request.draft(self.policy, || {
             saved::portable(args, tab, &self.refs, || {
@@ -733,10 +819,13 @@ impl Browser {
         let report = run::run(&mut conn, &self.refs, tab.tab, &plan, cancel, &self.cfg);
         // A halted run has lost the tab or was told to stop: it does not read on.
         let page = (show_page && report.stopped.is_none())
-            .then(|| self.page_after_run(&mut conn, tab, cancel));
+            .then(|| self.page_after_run(&mut conn, tab, cancel, false));
+        let mut result = report.to_json();
+        if plan.close {
+            self.finish_close(&mut conn, &report, &mut result);
+        }
         // Closing the connection gives the tab back and takes the debugger off it.
         drop(conn);
-        let mut result = report.to_json();
         if let Some(draft) = draft {
             draft.finish_run(report.total, report.done, report.stopped.is_some(), &mut result);
         }
@@ -748,27 +837,112 @@ impl Browser {
         })
     }
 
-    /// Runs a plan on a page it opens itself. The tab stays open whatever happens, so
-    /// that the user or a later run can go on in it.
-    fn run_in_new_tab(&self, url: &str, plan: &RunArgs, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
-        policy::check_new_page(url)?;
+    fn finish_close(&self, conn: &mut Conn, report: &run::RunReport, result: &mut Value) {
+        result["closed"] = json!(false);
+        if report.stopped.is_some() || report.done != report.total {
+            return;
+        }
+        let id = report.tab;
+        let closed = (|| {
+            let tabs = list_tabs(conn)?;
+            owned_tab(&tabs, &TabRef::Id(id))?;
+            while let Some(RelayEvent::Detached { tab, reason }) = conn.poll_event() {
+                if tab == id {
+                    return Err(ToolError::new(run::StopReason::from_detach(&reason).as_str(), reason));
+                }
+            }
+            conn.call("close", json!({ "tab": id }), SHORT_CALL).map_err(tool_error)?;
+            Ok::<(), ToolError>(())
+        })();
+        match closed {
+            Ok(()) => {
+                self.opened_tabs.lock().unwrap().remove(&id);
+                self.observed.lock().unwrap().remove(&id);
+                result["closed"] = json!(true);
+            }
+            Err(e) => result["notClosed"] = json!(e.code),
+        }
+    }
+
+    /// Reads a newly addressed page in full, whether the tab is new or reused.
+    fn run_at_address(&self, reuse: Option<&TabRef>, url: &str, plan: &RunArgs, cancel: &CancelToken) -> Result<ToolOutput, ToolError> {
+        if reuse.is_none() {
+            policy::check_new_page(url)?;
+        }
         let mut conn = self.client.connect(cancel).map_err(tool_error)?;
-        let id = create_tab(&mut conn, url)?;
-        let tab = loaded_tab(&mut conn, id, self.load_wait).map_err(left_open(id))?;
-        let opened = open_tab(&mut conn, &tab, self.lock_wait, None);
+        let mut prior = Vec::new();
+        let (id, deadline) = if let Some(spec) = reuse {
+            let tabs = list_tabs(&mut conn)?;
+            let tab = owned_tab(&tabs, spec)?;
+            policy::check_new_page(url)?;
+            lock_tab(&mut conn, tab.tab, self.lock_wait)?;
+            let current = list_tabs(&mut conn)?;
+            owned_tab(&current, &TabRef::Id(tab.tab))?;
+            let deadline = Instant::now() + self.load_wait;
+            if let Err(error) = open_address(&mut conn, Some(tab.tab), url, deadline) {
+                if error.code == "navigation_timeout" {
+                    // No new document was confirmed. Do not run against the old one.
+                    let mut result = error.to_json();
+                    result["tab"] = json!(tab.tab);
+                    result["loading"] = json!(true);
+                    if plan.close {
+                        result["closed"] = json!(false);
+                    }
+                    return Ok(json_output(result, true));
+                }
+                if matches!(error.code, "navigation_failed" | "debugger_detached" | "restricted_tab" | "relay_error") {
+                    let current = list_tabs(&mut conn)?;
+                    operable_tab(&current, &TabRef::Id(tab.tab))?;
+                }
+                return Err(error);
+            }
+            (tab.tab, deadline)
+        } else {
+            let earlier: Vec<_> = self.opened_tabs.lock().unwrap().iter().copied().collect();
+            if plan.close || !earlier.is_empty() {
+                let (tabs, supported) = tabs_with_ownership(&mut conn)?;
+                if plan.close && !supported {
+                    return Err(outdated_extension());
+                }
+                let mut opened = self.opened_tabs.lock().unwrap();
+                for id in earlier {
+                    if tabs.iter().any(|t| t.tab == id && t.own == Some(true)) {
+                        prior.push(id);
+                    } else {
+                        opened.remove(&id);
+                    }
+                }
+            }
+            let answer = open_address(&mut conn, None, url, Instant::now())?;
+            let id = answer["tab"].as_i64().ok_or_else(|| ToolError::new("relay_error", "the extension opened a tab without naming it"))?;
+            self.opened_tabs.lock().unwrap().insert(id);
+            lock_tab(&mut conn, id, self.lock_wait).map_err(left_open(id))?;
+            (id, Instant::now() + self.load_wait)
+        };
+        let left_open = |error| {
+            if reuse.is_none() { left_open(id)(error) } else { error }
+        };
+        let tab = loaded_tab(&mut conn, id, deadline).map_err(left_open)?;
+        let opened = conn.call("attach", json!({ "tab": id }), SHORT_CALL).map_err(tool_error);
         // Opening the page is all an empty plan asks for; it can be shown or not.
         let unread = match opened {
             Err(e) if plan.items.is_empty() => Some(format!("page not read: {}: {}\n", e.code, e.message)),
-            opened => opened.map(|()| None).map_err(left_open(id))?,
+            opened => opened.map(|_| None).map_err(left_open)?,
         };
         let report = run::run(&mut conn, &self.refs, id, plan, cancel, &self.cfg);
         let page = report
             .stopped
             .is_none()
-            .then(|| unread.unwrap_or_else(|| self.page_after_run(&mut conn, &tab, cancel)));
-        drop(conn);
+            .then(|| unread.unwrap_or_else(|| self.page_after_run(&mut conn, &tab, cancel, true)));
         let mut result = report.to_json();
+        if plan.close {
+            self.finish_close(&mut conn, &report, &mut result);
+        }
+        drop(conn);
         result["url"] = json!(tab.url);
+        if !prior.is_empty() {
+            result["openTabs"] = json!(prior);
+        }
         if tab.loading {
             result["loading"] = json!(true);
         }

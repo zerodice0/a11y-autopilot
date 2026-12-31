@@ -714,6 +714,14 @@ fn parse_item(v: &Value, index: usize, home: Option<&Path>, vars: &Map<String, V
 pub fn parse_run_args(v: &Value, home: Option<&Path>) -> Result<RunArgs, String> {
     let obj = v.as_object().ok_or("arguments must be an object")?;
     let tab = parse_run_tab(v)?;
+    let close = match obj.get("close") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if obj.get("saveAs").is_some_and(|v| !v.is_null()) => {
+            return Err("close: not allowed together with saveAs".to_string());
+        }
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err("close: expected a boolean".to_string()),
+    };
     let empty = Map::new();
     let vars = match obj.get("vars") {
         None | Some(Value::Null) => &empty,

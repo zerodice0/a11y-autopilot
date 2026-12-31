@@ -175,8 +175,9 @@ impl Store {
         let name = name.as_str().ok_or_else(|| invalid("plan: expected a string"))?;
         let call = call.as_object().expect("plan field");
         let given = || call.iter().filter(|(key, value)| *key != "plan" && !value.is_null());
-        if let Some((key, _)) = given().find(|(key, _)| {
-            matches!(key.as_str(), "items" | "saveAs") || (kind == Kind::Browser && matches!(key.as_str(), "tab" | "url"))
+        if let Some((key, _)) = given().find(|(key, value)| {
+            matches!(key.as_str(), "items" | "saveAs")
+                || (kind == Kind::Browser && (matches!(key.as_str(), "tab" | "url") || (*key == "close" && **value != false)))
         }) {
             return Err(invalid(format!("{key}: not allowed together with plan")));
         }

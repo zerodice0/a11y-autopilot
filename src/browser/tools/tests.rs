@@ -796,6 +796,174 @@ fn a_failed_plan_leaves_its_new_tab_open() {
 }
 
 #[test]
+fn an_owned_tab_can_be_reused_and_closed_after_reading_the_new_page() {
+    let stack = stack("reuse-close", page());
+    let opened = browser_run(&stack, json!({"url": "https://a.example/", "items": []}));
+    let id = &opened["tab"];
+    let out = stack.call("browser_run", json!({"tab": id, "url": "https://a.example/#next", "close": true, "items": [
+        {"steps": [{"op": "click", "target": {"selector": "#m-removed"}}]},
+    ]}));
+    let report = structured(&out);
+    assert_eq!(report["tab"], *id);
+    assert_eq!(report["url"], "https://a.example/#next");
+    assert_eq!(report["closed"], true);
+    assert_eq!(report["done"], 1);
+    assert!(page_of(&out).contains("- button \"제거 결과\"") && page_of(&out).contains("(pressed)"), "{}", page_of(&out));
+    let page = stack.page();
+    assert!(page.closed);
+    assert_eq!(page.count("open:"), 1);
+    assert_eq!(page.count("navigate:"), 1);
+    let read = page.log.iter().rposition(|s| s == "snapshot").unwrap();
+    let closed = page.log.iter().position(|s| s == "close").unwrap();
+    assert!(read < closed, "{:?}", page.log);
+}
+
+#[test]
+fn even_another_sessions_owned_tab_can_be_closed_without_reading_it() {
+    let mut p = page();
+    p.own = Some(true);
+    let stack = stack("empty-close", p);
+    let out = stack.call("browser_run", json!({"tab": 5, "close": true, "items": []}));
+    assert_eq!(structured(&out)["closed"], true);
+    assert_eq!(out.content.len(), 1);
+    let p = stack.page();
+    assert!(p.closed);
+    assert_eq!(p.count("snapshot"), 0);
+    assert_eq!(p.count("attach"), 0);
+}
+
+#[test]
+fn closing_a_new_tab_keeps_the_page_in_the_result() {
+    let stack = stack("new-close", page());
+    let out = stack.call("browser_run", json!({"url": "https://a.example/", "close": true, "items": []}));
+    assert_eq!(structured(&out)["closed"], true);
+    assert!(page_of(&out).contains("[ref=b"));
+    assert!(stack.page().closed);
+}
+
+#[test]
+fn close_failure_keeps_a_successful_plan_and_its_page() {
+    let mut p = page();
+    p.own = Some(true);
+    p.close_error = Some(crate::browser::protocol::RemoteError::new("unsaved_changes", "the page asks to stay"));
+    let stack = stack("close-refused", p);
+    let out = stack.call("browser_run", json!({"tab": 5, "close": true, "items": [
+        {"steps": [{"op": "click", "target": {"selector": "#m-removed"}}]},
+    ]}));
+    let report = structured(&out);
+    assert!(!out.is_error);
+    assert_eq!(report["done"], 1);
+    assert_eq!(report["closed"], false);
+    assert_eq!(report["notClosed"], "unsaved_changes");
+    assert!(page_of(&out).contains("(pressed)"));
+    assert!(!stack.page().closed);
+}
+
+#[test]
+fn a_stopped_run_never_closes_its_tab() {
+    let mut p = page();
+    p.own = Some(true);
+    p.detach_after_acts = Some((1, "canceled_by_user".into()));
+    let stack = stack("close-stopped", p);
+    let out = stack.call("browser_run", json!({"tab": 5, "close": true, "items": [
+        {"steps": [{"op": "click", "target": {"selector": "#m-removed"}}, {"op": "click", "target": {"selector": "#m-orig"}}]},
+    ]}));
+    let report = structured(&out);
+    assert!(out.is_error);
+    assert_eq!(report["stopped"]["reason"], "user_abort");
+    assert_eq!(report["closed"], false);
+    assert_eq!(stack.page().count("close"), 0);
+}
+
+#[test]
+fn changing_a_user_tab_or_a_tab_with_unknown_ownership_sends_no_action() {
+    for (name, own, code) in [
+        ("user-tab", Some(false), "not_own_tab"),
+        ("unknown-owner", None, "extension_outdated"),
+    ] {
+        let mut p = page();
+        p.own = own;
+        let stack = stack(name, p);
+        for change in [json!({"url": "https://a.example/"}), json!({"close": true})] {
+            let mut args = json!({"tab": 5, "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}]});
+            args.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(error_code(&stack.call("browser_run", args)), code);
+        }
+        if own.is_none() {
+            let out = stack.call("browser_run", json!({"url": "https://a.example/", "close": true, "items": [{}]}));
+            assert_eq!(error_code(&out), code);
+        }
+        assert!(stack.page().log.is_empty());
+        assert_eq!(browser_run(&stack, json!({"tab": 5, "items": [{"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}]}))["done"], 1);
+    }
+}
+
+#[test]
+fn tab_lists_distinguish_this_session_from_other_sessions() {
+    let mut p = page();
+    let mut another = other(6, "Earlier", "https://earlier.example/");
+    another["own"] = json!(true);
+    p.other_tabs.push(another);
+    let stack = stack("opened-by", p);
+    let first = browser_run(&stack, json!({"url": "https://a.example/", "items": []}));
+    assert!(first.get("openTabs").is_none());
+    let next = browser_run(&stack, json!({"url": "https://b.example/", "items": []}));
+    assert_eq!(next["openTabs"], json!([first["tab"]]));
+    let tabs = structured(&stack.call("browser_tabs", json!({})));
+    let row = |id| tabs["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == id).unwrap();
+    assert_eq!(row(json!(6))["openedBy"], "another session");
+    assert_eq!(row(first["tab"].clone())["openedBy"], "this session");
+    assert_eq!(row(next["tab"].clone())["openedBy"], "this session");
+    assert!(row(json!(5)).get("openedBy").is_none());
+}
+
+#[test]
+fn url_and_close_conflicts_are_refused_before_contacting_the_relay() {
+    let stack = stack("tab-argument-conflicts", page());
+    stack.hub.extension_closed();
+    for (args, field) in [
+        (json!({"tab": 5, "url": "https://a.example/", "saveAs": "one", "items": []}), "saveAs"),
+        (json!({"tab": 5, "close": true, "saveAs": "one", "items": []}), "close"),
+        (json!({"url": "https://a.example/", "plan": "one"}), "url"),
+        (json!({"close": true, "plan": "one"}), "close"),
+        (json!({"tab": 5, "close": 1, "items": []}), "close"),
+    ] {
+        let out = stack.call("browser_run", args);
+        assert_eq!(error_code(&out), "invalid_arguments");
+        assert!(text(&out).contains(field));
+    }
+    // Clients that fill in defaults send close: false along with anything.
+    for args in [json!({"tab": 5, "close": false, "saveAs": "one", "items": [{}]}), json!({"close": false, "plan": "one"})] {
+        assert_ne!(error_code(&stack.call("browser_run", args)), "invalid_arguments");
+    }
+}
+
+#[test]
+fn reusing_a_tab_checks_the_canonical_address_and_where_it_lands() {
+    let mut p = page();
+    p.own = Some(true);
+    p.canonical = Some("https://vault.bitwarden.com/");
+    let stack = stack("reuse-policy", p);
+    let navigate = |url| stack.call("browser_run", json!({"tab": 5, "url": url, "items": [
+        {"steps": [{"op": "click", "target": {"selector": "#m-orig"}}]}
+    ]}));
+    assert_eq!(error_code(&navigate("https://vault.bitwarden.com/")), "forbidden_tab");
+    assert!(stack.page().log.is_empty());
+    assert_eq!(error_code(&navigate("https://vault%2Ebitwarden.com/")), "forbidden_tab");
+    {
+        let mut p = stack.page();
+        assert_eq!(p.count("navigate:"), 1);
+        assert_eq!(p.url, "http://127.0.0.1:8765/");
+        p.canonical = None;
+        p.after_open = Some(|p| p.url = "https://vault.bitwarden.com/".into());
+    }
+    assert_eq!(error_code(&navigate("https://a.example/")), "forbidden_tab");
+    let p = stack.page();
+    assert_eq!(p.count("attach"), 0);
+    assert_eq!(p.acts, 0);
+}
+
+#[test]
 fn what_may_not_be_opened_is_refused_before_a_tab_opens() {
     let mut p = page();
     p.canonical = Some("https://vault.bitwarden.com/");

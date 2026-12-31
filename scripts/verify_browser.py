@@ -769,6 +769,15 @@ def scenario_own_tabs(c, client, second, chrome, base_url):
         c.check("reusing and closing returns the tab count and active tab to their starting values",
                 after.keys() == baseline.keys() and after[user_tab]["active"])
 
+        tab = open_page("unreachable")
+        out, error = tool(client, "browser_run", {"tab": tab, "url": "http://127.0.0.1:1/", "items": []})
+        c.check("an address that cannot be reached is reported", error and out.get("error") == "navigation_failed", str(out))
+        report, tree, _ = with_page(client, "browser_run", {"tab": tab, "url": f"{page_url}?recovered", "items": []})
+        c.check("the tab can go on from Chrome's error page", "Owned page recovered" in tree, str(report))
+        tool(client, "browser_run", {"tab": tab, "url": "http://127.0.0.1:1/", "items": []})
+        out, _ = tool(client, "browser_run", {"tab": tab, "close": True, "items": []})
+        c.check("a tab on Chrome's error page can be closed", out.get("closed") is True, str(out))
+
         for mode in ("property", "prevent", "return"):
             tab = open_page(mode)
             page = current(mode)
